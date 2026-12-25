@@ -9,7 +9,7 @@ struct ZeehoLiteApp: App {
         WindowGroup {
             RootContainerView()
                 .environmentObject(appState)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appState.appearanceMode.colorScheme)
                 .onOpenURL { url in
                     DiagnosticsStore.log("APP", "收到深链唤起：\(url.absoluteString)")
                     if appState.isLoggedIn {
@@ -32,28 +32,25 @@ private struct RootContainerView: View {
     var body: some View {
         ZStack(alignment: .top) {
             if appState.isLoggedIn {
+                // 1:1 复刻 Z-Link 四底栏布局：车辆 / 行程 / 参数 / 设置
                 TabView(selection: $selectedTab) {
                     HomeDashboardView()
                         .tabItem { Label("车辆", systemImage: "scooter") }
                         .tag(0)
 
-                    BLEAndBMSView()
-                        .tabItem { Label("蓝牙/BMS", systemImage: "wave.3.right") }
+                    RideAndLedgerView()
+                        .tabItem { Label("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
                         .tag(1)
 
-                    RideAndLedgerView()
-                        .tabItem { Label("行程", systemImage: "map") }
+                    ParametersHubView()
+                        .tabItem { Label("参数", systemImage: "square.grid.2x2") }
                         .tag(2)
 
-                    CheckInPointsView()
-                        .tabItem { Label("签到", systemImage: "calendar.badge.checkmark") }
-                        .tag(3)
-
                     CastAndSettingsView()
-                        .tabItem { Label("投屏/设置", systemImage: "airplayvideo") }
-                        .tag(4)
+                        .tabItem { Label("设置", systemImage: "gearshape") }
+                        .tag(3)
                 }
-                .tint(ZeehoTheme.cyan)
+                .tint(ZeehoTheme.blue)
                 .task {
                     await appState.bootstrap()
                 }
@@ -69,10 +66,9 @@ private struct RootContainerView: View {
                     .padding(.vertical, 10)
                     .background(
                         Capsule()
-                            .fill(Color(red: 18/255, green: 28/255, blue: 48/255).opacity(0.95))
-                            .overlay(Capsule().stroke(ZeehoTheme.cyan.opacity(0.45), lineWidth: 1))
+                            .fill(Color.black.opacity(0.86))
                     )
-                    .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                     .padding(.top, 12)
                     .padding(.horizontal, 20)
                     .transition(.move(edge: .top).combined(with: .opacity))

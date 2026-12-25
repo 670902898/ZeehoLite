@@ -23,16 +23,14 @@ final class CastSessionManager: ObservableObject {
     @Published private(set) var joiningWiFi = false
 
     enum Preset: String, CaseIterable, Identifiable {
-        case standard = "标准 1024×600 · 30fps"
-        case smooth = "省电 1024×600 · 24fps"
-        case compat = "兼容 800×480 · 20fps"
+        case standard = "AE3 Pro 6.2寸 流畅 (1024×600 · 30fps)"
+        case smooth = "AE3 Pro 6.2寸 省电 (1024×600 · 24fps)"
 
         var id: String { rawValue }
         var profile: CastVideoProfile {
             switch self {
             case .standard: return .standard
             case .smooth: return .smooth
-            case .compat: return .compat
             }
         }
     }

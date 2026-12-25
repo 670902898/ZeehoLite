@@ -2,38 +2,40 @@ import ReplayKit
 import SwiftUI
 import UIKit
 
-/// 仪表 Wi-Fi 投屏（PXC / MotoPlay）与全局设置/诊断日志页面
+/// Z-Link 第 4 底栏「设置」页：AE3 Pro 6.2 寸仪表投屏 + 高德 Key + 外观 + 诊断与账号
 struct CastAndSettingsView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var cast = CastSessionManager.shared
+    @ObservedObject private var navi = AmapNavigationManager.shared
     @ObservedObject private var diagnostics = DiagnosticsStore.shared
 
     @State private var showGatewaySheet = false
     @State private var showLogsSheet = false
     @State private var showLogoutConfirm = false
+    @State private var amapKeyDraft = ""
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
+                    amapKeyCard
                     castSection
-                    appGroupAndAccountSection
+                    appearanceAndAccountCard
                     toolsSection
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
             .background(ZeehoTheme.bg.ignoresSafeArea())
-            .navigationTitle("投屏与设置")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { cast.startMonitoring() }
+            .onAppear {
+                amapKeyDraft = navi.amapKey
+                cast.startMonitoring()
+            }
             .onDisappear { cast.stopMonitoring() }
-            .sheet(isPresented: $showGatewaySheet) {
-                GatewayConfigSheet()
-            }
-            .sheet(isPresented: $showLogsSheet) {
-                DiagnosticsLogSheet()
-            }
+            .sheet(isPresented: $showGatewaySheet) { GatewayConfigSheet() }
+            .sheet(isPresented: $showLogsSheet) { DiagnosticsLogSheet() }
             .confirmationDialog("确认退出当前极核账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) { appState.logout() }
                 Button("取消", role: .cancel) {}
@@ -41,98 +43,93 @@ struct CastAndSettingsView: View {
         }
     }
 
-    // MARK: - 仪表 Wi-Fi 投屏
+    // MARK: - 高德导航 Key 配置（免绑定 Bundle ID，全能签改包名同样可用）
+
+    private var amapKeyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("高德自绘导航 Key（Web 服务）", systemImage: "map.fill")
+                    .font(.headline.weight(.semibold))
+                Spacer()
+                StatusPill(text: navi.hasKey ? "已配置" : "未填写", color: navi.hasKey ? ZeehoTheme.green : ZeehoTheme.amber)
+            }
+
+            HStack(spacing: 8) {
+                TextField("粘贴高德开放平台 Web 服务 Key", text: $amapKeyDraft)
+                    .font(.subheadline.monospaced())
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(10)
+                    .background(ZeehoTheme.cardElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                Button("保存") {
+                    navi.amapKey = amapKeyDraft
+                    appState.showToast("高德导航 Key 已保存")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ZeehoTheme.blue)
+            }
+
+            Toggle("导航语音播报", isOn: $navi.voiceEnabled)
+                .tint(ZeehoTheme.blue)
+                .font(.subheadline)
+
+            Text("在 lbs.amap.com 控制台新建应用并添加「Web 服务」类型 Key；此方式不校验 iOS Bundle ID，全能签改包名也能稳定使用。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .dashboardCard()
+    }
+
+    // MARK: - AE3 Pro 6.2 寸仪表投屏（固定 1024×600）
 
     private var castSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("仪表 Wi-Fi 投屏 (PXC / 0x70000010)", systemImage: "airplayvideo")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
+                Label("AE3 Pro 仪表投屏 (1024×600)", systemImage: "airplayvideo")
+                    .font(.headline.weight(.semibold))
                 Spacer()
-                StatusPill(
-                    text: cast.isRouteReady ? "热点就绪" : "待连热点",
-                    color: cast.isRouteReady ? ZeehoTheme.green : ZeehoTheme.amber
-                )
+                StatusPill(text: cast.isRouteReady ? "热点就绪" : "待连热点", color: cast.isRouteReady ? ZeehoTheme.green : ZeehoTheme.amber)
             }
 
             Text(cast.statusText)
                 .font(.caption)
-                .foregroundStyle(ZeehoTheme.textSecondary)
+                .foregroundStyle(.secondary)
 
-            // Step 1: 车机热点连接
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("车机热点 SSID（如 ZEEHO-xxxx）", text: $cast.ssidInput)
-                        .font(.subheadline)
-                        .padding(10)
-                        .background(ZeehoTheme.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    Button {
-                        cast.refreshWiFiStatus()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .padding(10)
-                            .background(ZeehoTheme.cardElevated)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    SecureField("热点密码（默认 12345678）", text: $cast.passwordInput)
-                        .font(.subheadline)
-                        .padding(10)
-                        .background(ZeehoTheme.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                    TextField("仪表 IP", text: $cast.targetIP)
-                        .font(.subheadline.monospaced())
-                        .frame(width: 120)
-                        .padding(10)
-                        .background(ZeehoTheme.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-
+            HStack(spacing: 8) {
+                TextField("车机热点名（ZEEHO-xxxx）", text: $cast.ssidInput)
+                    .font(.subheadline)
+                    .padding(10)
+                    .background(ZeehoTheme.cardElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 Button {
-                    cast.joinVehicleWiFi()
+                    cast.refreshWiFiStatus()
                 } label: {
-                    HStack {
-                        if cast.joiningWiFi { ProgressView().tint(.black) }
-                        Label("步骤 1：连接车机 Wi-Fi 热点", systemImage: "wifi")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(ZeehoTheme.cyan.opacity(0.2))
-                    .foregroundStyle(ZeehoTheme.cyan)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    Image(systemName: "arrow.clockwise")
+                        .padding(10)
+                        .background(ZeehoTheme.cardElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .disabled(cast.joiningWiFi)
             }
 
-            // Step 2: 画质档位与签发投屏票据
-            Picker("推流画质", selection: $cast.selectedPreset) {
+            Picker("推流帧率", selection: $cast.selectedPreset) {
                 ForEach(CastSessionManager.Preset.allCases) { p in
                     Text(p.rawValue).tag(p)
                 }
             }
-            .pickerStyle(.menu)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(ZeehoTheme.cardElevated)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .pickerStyle(.segmented)
 
             HStack(spacing: 10) {
                 Button {
                     _ = cast.prepareBroadcastGrant()
                 } label: {
-                    Label("步骤 2：准备投屏", systemImage: "checkmark.shield.fill")
-                        .font(.subheadline.weight(.bold))
+                    Label("1. 准备投屏", systemImage: "checkmark.shield.fill")
+                        .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
-                        .background(ZeehoTheme.cyan)
-                        .foregroundStyle(.black)
+                        .background(ZeehoTheme.blue)
+                        .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
 
@@ -141,80 +138,83 @@ struct CastAndSettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
-                        .background(ZeehoTheme.red.opacity(0.2))
+                        .background(ZeehoTheme.red.opacity(0.14))
                         .foregroundStyle(ZeehoTheme.red)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
             }
 
-            // Step 3: 系统 ReplayKit 屏幕直播按钮
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("步骤 3：启动系统屏幕广播")
+                    Text("2. 启动系统屏幕直播")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                    Text("点击右侧圆钮并选择「ZeehoLite 投屏」，即可将高德/苹果地图等画面投上仪表")
+                    Text("连好车机 Wi-Fi 后点右侧按钮选「ZeehoLite 投屏」，即可投上高德自绘导航")
                         .font(.caption2)
-                        .foregroundStyle(ZeehoTheme.textSecondary)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 BroadcastPickerRepresentable(preferredExtension: cast.broadcastExtensionBundleID)
-                    .frame(width: 48, height: 48)
-                    .background(ZeehoTheme.cyan.opacity(0.18))
+                    .frame(width: 44, height: 44)
+                    .background(ZeehoTheme.blue.opacity(0.14))
                     .clipShape(Circle())
             }
-            .padding(12)
+            .padding(10)
             .background(ZeehoTheme.cardElevated)
             .clipShape(RoundedRectangle(cornerRadius: 12))
 
-            // 推流实时指标
             if let hb = cast.heartbeat, hb.isFresh {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    MetricTile(title: "状态", value: hb.phase, unit: "", accent: hb.isActive ? ZeehoTheme.green : ZeehoTheme.textSecondary)
-                    MetricTile(title: "已推帧数", value: "\(hb.sentFrames)", unit: "帧", accent: ZeehoTheme.cyan)
-                    MetricTile(title: "端口就绪", value: "\(hb.connectedPorts.count)/3", unit: "TCP")
+                    MetricTile(title: "状态", value: hb.phase, unit: "", accent: hb.isActive ? ZeehoTheme.green : .secondary)
+                    MetricTile(title: "已推帧数", value: "\(hb.sentFrames)", unit: "帧", accent: ZeehoTheme.blue)
+                    MetricTile(title: "端口", value: "\(hb.connectedPorts.count)/3", unit: "TCP")
                 }
             }
         }
         .dashboardCard()
     }
 
-    // MARK: - 账号与共享容器诊断
+    // MARK: - 外观与账号信息
 
-    private var appGroupAndAccountSection: some View {
+    private var appearanceAndAccountCard: some View {
         let res = AppGroupResolver.resolve()
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("账号与跨进程容器状态")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(ZeehoTheme.textSecondary)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("外观与账号")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
 
-            infoRow("登录账号", ZeehoAPIClient.shared.phone ?? "Token 导入登录")
+            Picker("外观主题", selection: $appState.appearanceMode) {
+                ForEach(AppState.AppearanceMode.allCases) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            infoRow("登录账号", ZeehoAPIClient.shared.phone ?? "Token 导入")
             infoRow("内部 UserID", ZeehoAPIClient.shared.userId ?? "未探测")
             infoRow("App Group", "\(res.identifier) (\(res.containerAvailable ? "可用" : "不可用"))")
-            infoRow("组来源", res.source)
         }
         .dashboardCard()
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack {
-            Text(title).font(.caption).foregroundStyle(ZeehoTheme.textSecondary)
+            Text(title).font(.caption).foregroundStyle(.secondary)
             Spacer()
-            Text(value).font(.caption.monospaced()).foregroundStyle(.white).lineLimit(1)
+            Text(value).font(.caption.monospaced()).foregroundStyle(.primary).lineLimit(1)
         }
     }
 
-    // MARK: - 工具与退出
+    // MARK: - 高级工具与退出
 
     private var toolsSection: some View {
         VStack(spacing: 10) {
             Button { showGatewaySheet = true } label: {
                 HStack {
-                    Label("网关签名与密钥配置", systemImage: "key.horizontal.fill")
+                    Label("网关签名与密钥配置", systemImage: "key.horizontal")
                     Spacer()
-                    Image(systemName: "chevron.right").font(.caption)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .dashboardCard(padding: 14)
             }
 
@@ -222,9 +222,9 @@ struct CastAndSettingsView: View {
                 HStack {
                     Label("实时诊断日志中心（\(diagnostics.entries.count) 条）", systemImage: "doc.text.magnifyingglass")
                     Spacer()
-                    Image(systemName: "chevron.right").font(.caption)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .dashboardCard(padding: 14)
             }
 
@@ -232,10 +232,10 @@ struct CastAndSettingsView: View {
                 showLogoutConfirm = true
             } label: {
                 Text("退出当前账号")
-                    .font(.headline)
+                    .font(.headline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
-                    .background(ZeehoTheme.red.opacity(0.18))
+                    .background(ZeehoTheme.red.opacity(0.14))
                     .foregroundStyle(ZeehoTheme.red)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
             }
@@ -243,17 +243,16 @@ struct CastAndSettingsView: View {
     }
 }
 
-/// 包装系统 RPSystemBroadcastPickerView（隐藏麦克风按钮，直接指向 ZeehoLiteBroadcast）
 struct BroadcastPickerRepresentable: UIViewRepresentable {
     let preferredExtension: String
 
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 48, height: 48))
+        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
         picker.preferredExtension = preferredExtension
         picker.showsMicrophoneButton = false
         for subview in picker.subviews {
             if let btn = subview as? UIButton {
-                btn.imageView?.tintColor = UIColor(red: 43/255, green: 212/255, blue: 242/255, alpha: 1)
+                btn.imageView?.tintColor = UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
             }
         }
         return picker
@@ -264,7 +263,6 @@ struct BroadcastPickerRepresentable: UIViewRepresentable {
     }
 }
 
-/// 网关签名参数编辑弹窗
 struct GatewayConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var cfg: GatewayConfig = ZeehoAPIClient.shared.config
@@ -290,9 +288,7 @@ struct GatewayConfigSheet: View {
                     }
                 }
                 Section {
-                    Button("恢复默认网关参数", role: .destructive) {
-                        cfg = .standard
-                    }
+                    Button("恢复默认网关参数", role: .destructive) { cfg = .standard }
                 }
             }
             .navigationTitle("网关与签名配置")
@@ -310,7 +306,6 @@ struct GatewayConfigSheet: View {
     }
 }
 
-/// 诊断日志查看与导出弹窗
 private struct DiagnosticsLogSheet: View {
     @ObservedObject private var diagnostics = DiagnosticsStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -319,28 +314,19 @@ private struct DiagnosticsLogSheet: View {
         NavigationStack {
             List {
                 ForEach(diagnostics.entries.reversed()) { entry in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.formattedLine)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(color(for: entry.level))
-                            .textSelection(.enabled)
-                    }
-                    .listRowBackground(ZeehoTheme.card)
+                    Text(entry.formattedLine)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(color(for: entry.level))
+                        .textSelection(.enabled)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(ZeehoTheme.bg.ignoresSafeArea())
             .navigationTitle("诊断日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("清空") { diagnostics.clear() }
-                }
+                ToolbarItem(placement: .topBarLeading) { Button("清空") { diagnostics.clear() } }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack {
-                        ShareLink(item: diagnostics.exportText()) {
-                            Image(systemName: "square.and.arrow.up")
-                        }
+                        ShareLink(item: diagnostics.exportText()) { Image(systemName: "square.and.arrow.up") }
                         Button("关闭") { dismiss() }
                     }
                 }
@@ -353,7 +339,7 @@ private struct DiagnosticsLogSheet: View {
         case .ok: return ZeehoTheme.green
         case .warn: return ZeehoTheme.amber
         case .error: return ZeehoTheme.red
-        case .info: return .white
+        case .info: return .primary
         }
     }
 }

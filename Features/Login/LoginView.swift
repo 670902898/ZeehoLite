@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 双模式登录页（手机号短信验证码 + 手动导入 Token）
+/// 双模式登录页（苹果极简白卡风：手机号短信验证码 + 手动导入 Token）
 struct LoginView: View {
     @EnvironmentObject private var appState: AppState
 
@@ -9,7 +9,7 @@ struct LoginView: View {
         case token = 1
 
         var title: String {
-            self == .sms ? "短信验证码" : "手动导入 Token"
+            self == .sms ? "短信验证码" : "导入 Token"
         }
     }
 
@@ -27,27 +27,24 @@ struct LoginView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 22) {
-                    // 顶部品牌头
                     VStack(spacing: 10) {
                         ZStack {
-                            Circle()
-                                .fill(ZeehoTheme.cyan.opacity(0.15))
-                                .frame(width: 76, height: 76)
-                            Image(systemName: "bolt.circle.fill")
-                                .font(.system(size: 46))
-                                .foregroundStyle(ZeehoTheme.cyan)
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(ZeehoTheme.blue.opacity(0.12))
+                                .frame(width: 72, height: 72)
+                            Image(systemName: "scooter")
+                                .font(.system(size: 34, weight: .semibold))
+                                .foregroundStyle(ZeehoTheme.blue)
                         }
                         Text("ZeehoLite")
-                            .font(.largeTitle.weight(.heavy))
-                            .foregroundStyle(.white)
-                        Text("极核精简原生客户端 · AE3 Pro 双蓝牙 / 控车 / 签到 / 投屏")
-                            .font(.footnote)
-                            .foregroundStyle(ZeehoTheme.textSecondary)
-                            .multilineTextAlignment(.center)
+                            .font(.largeTitle.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("AE3 Pro 专属精简客户端")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(.top, 20)
+                    .padding(.top, 24)
 
-                    // 登录方式切换
                     Picker("登录方式", selection: $mode) {
                         ForEach(Mode.allCases, id: \.rawValue) { m in
                             Text(m.title).tag(m)
@@ -55,7 +52,6 @@ struct LoginView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    // 表单卡片
                     VStack(spacing: 14) {
                         if mode == .sms {
                             smsForm
@@ -74,29 +70,27 @@ struct LoginView: View {
                             Task { await submitLogin() }
                         } label: {
                             HStack {
-                                if busy { ProgressView().tint(.black) }
+                                if busy { ProgressView().tint(.white) }
                                 Text(mode == .sms ? "登录极核账号" : "验证并导入 Token")
-                                    .font(.headline.weight(.bold))
+                                    .font(.headline.weight(.semibold))
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(ZeehoTheme.cyan)
-                            .foregroundStyle(.black)
+                            .background(ZeehoTheme.blue)
+                            .foregroundStyle(.white)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .disabled(busy)
                     }
                     .dashboardCard()
 
-                    // 底部网关参数入口
                     Button {
                         showGatewaySheet = true
                     } label: {
-                        Label("高级：网关签名与密钥配置", systemImage: "key.horizontal")
+                        Label("网关签名与密钥配置", systemImage: "key.horizontal")
                             .font(.footnote.weight(.medium))
-                            .foregroundStyle(ZeehoTheme.textSecondary)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 32)
@@ -130,18 +124,18 @@ struct LoginView: View {
                 } label: {
                     Text(countdown > 0 ? "\(countdown)s" : "获取验证码")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 106)
+                        .frame(width: 104)
                         .padding(.vertical, 14)
-                        .background(countdown > 0 ? ZeehoTheme.cardElevated : ZeehoTheme.cyan.opacity(0.22))
-                        .foregroundStyle(countdown > 0 ? ZeehoTheme.textSecondary : ZeehoTheme.cyan)
+                        .background(countdown > 0 ? ZeehoTheme.cardElevated : ZeehoTheme.blue.opacity(0.14))
+                        .foregroundStyle(countdown > 0 ? .secondary : ZeehoTheme.blue)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .disabled(countdown > 0 || busy)
             }
 
-            Text("说明：与官方 App 走同一验证码网关（tapi.zeehoev.com），不会向第三方服务器转发凭据。")
+            Text("直连极核官方网关（tapi.zeehoev.com），凭据仅保存在本机 Keychain。")
                 .font(.caption)
-                .foregroundStyle(ZeehoTheme.textSecondary)
+                .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -156,16 +150,16 @@ struct LoginView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(alignment: .topLeading) {
                     if rawToken.isEmpty {
-                        Text("粘贴 Bearer Token、Authorization 请求头或抓包 JSON（含 access_token）")
+                        Text("粘贴 Bearer Token、Authorization 请求头或抓包 JSON")
                             .font(.footnote)
-                            .foregroundStyle(ZeehoTheme.textSecondary.opacity(0.7))
+                            .foregroundStyle(.secondary.opacity(0.75))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 16)
                             .allowsHitTesting(false)
                     }
                 }
 
-            TextField("可选：User ID（留空时自动探测）", text: $manualUserId)
+            TextField("可选：User ID（留空自动探测）", text: $manualUserId)
                 .padding(14)
                 .background(ZeehoTheme.cardElevated)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -180,7 +174,7 @@ struct LoginView: View {
             try await ZeehoAPIClient.shared.requestSMSCode(phone: phone)
             appState.showToast("验证码已发送，请查收短信")
             countdown = 60
-            Task {
+            Task { @MainActor in
                 while countdown > 0 {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     countdown -= 1

@@ -7,6 +7,24 @@ import WidgetKit
 final class AppState: ObservableObject {
     static let shared = AppState()
 
+    enum AppearanceMode: String, CaseIterable, Identifiable {
+        case system = "跟随系统"
+        case light = "浅色（Z-Link 风格）"
+        case dark = "深色"
+
+        var id: String { rawValue }
+        var colorScheme: ColorScheme? {
+            switch self {
+            case .system: return nil
+            case .light: return .light
+            case .dark: return .dark
+            }
+        }
+    }
+
+    @Published var appearanceMode: AppearanceMode {
+        didSet { UserDefaults.standard.set(appearanceMode.rawValue, forKey: appearanceKey) }
+    }
     @Published var isLoggedIn: Bool
     @Published var vehicles: [Vehicle] = []
     @Published var selectedVin: String? {
@@ -34,8 +52,11 @@ final class AppState: ObservableObject {
 
     private let api = ZeehoAPIClient.shared
     private let selectedVinKey = "zeeholite.selectedVin.v1"
+    private let appearanceKey = "zeeholite.appearance.v1"
 
     private init() {
+        let savedMode = UserDefaults.standard.string(forKey: appearanceKey)
+        self.appearanceMode = AppearanceMode(rawValue: savedMode ?? "") ?? .system
         self.isLoggedIn = api.isLoggedIn
         self.selectedVin = UserDefaults.standard.string(forKey: selectedVinKey)
     }

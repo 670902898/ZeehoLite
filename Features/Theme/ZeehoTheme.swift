@@ -1,16 +1,25 @@
 import SwiftUI
+import UIKit
 
-/// 极核深色仪表风视觉规范
+/// Z-Link 风格苹果原生极简视觉规范（自动适配浅色白卡片与深色模式）
 enum ZeehoTheme {
-    static let bg = Color(red: 10/255, green: 15/255, blue: 30/255)
-    static let card = Color(red: 17/255, green: 25/255, blue: 44/255)
-    static let cardElevated = Color(red: 23/255, green: 34/255, blue: 58/255)
-    static let border = Color(red: 146/255, green: 170/255, blue: 205/255).opacity(0.18)
-    static let cyan = Color(red: 43/255, green: 212/255, blue: 242/255)
-    static let green = Color(red: 61/255, green: 220/255, blue: 151/255)
-    static let amber = Color(red: 247/255, green: 185/255, blue: 85/255)
-    static let red = Color(red: 249/255, green: 112/255, blue: 106/255)
-    static let textSecondary = Color(red: 147/255, green: 160/255, blue: 184/255)
+    /// 页面分组底色（浅色 #F2F2F7 / 深色纯黑）
+    static let bg = Color(uiColor: .systemGroupedBackground)
+    /// 卡片表面色（浅色纯白 / 深色深灰）
+    static let card = Color(uiColor: .secondarySystemGroupedBackground)
+    /// 卡片内嵌子块底色
+    static let cardElevated = Color(uiColor: .tertiarySystemGroupedBackground)
+    /// 细边框分割线
+    static let border = Color(uiColor: .separator).opacity(0.32)
+
+    /// Z-Link 主按钮蓝（#2563EB）
+    static let blue = Color(red: 37/255, green: 99/255, blue: 235/255)
+    static let cyan = Color(red: 37/255, green: 99/255, blue: 235/255)
+    static let green = Color(red: 22/255, green: 163/255, blue: 74/255)
+    static let amber = Color(red: 217/255, green: 119/255, blue: 6/255)
+    static let red = Color(red: 220/255, green: 38/255, blue: 38/255)
+    static let textPrimary = Color.primary
+    static let textSecondary = Color.secondary
 
     static func socColor(_ soc: Int) -> Color {
         if soc <= 20 { return red }
@@ -30,8 +39,9 @@ struct DashboardCardModifier: ViewModifier {
                     .fill(ZeehoTheme.card)
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(ZeehoTheme.border, lineWidth: 1)
+                            .stroke(ZeehoTheme.border, lineWidth: 0.6)
                     )
+                    .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
             )
     }
 }
@@ -52,7 +62,7 @@ struct StatusPill: View {
             .foregroundStyle(color)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Capsule().fill(color.opacity(0.16)))
+            .background(Capsule().fill(color.opacity(0.14)))
     }
 }
 
@@ -60,7 +70,7 @@ struct MetricTile: View {
     let title: String
     let value: String
     let unit: String
-    var accent: Color = .white
+    var accent: Color = .primary
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {

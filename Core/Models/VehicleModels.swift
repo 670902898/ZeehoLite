@@ -293,9 +293,9 @@ struct VehicleSettingGroup: Identifiable {
     var id: String { title }
 
     static let catalog: [VehicleSettingGroup] = [
-        VehicleSettingGroup(title: "骑行与安全", items: [
+        VehicleSettingGroup(title: "AE3 Pro 骑行与安全", items: [
             VehicleSettingItem(
-                key: "kineticEnergyRecovery", title: "动能回收", subtitle: "湿滑路面建议降低档位",
+                key: "kineticEnergyRecovery", title: "动能回收", subtitle: "松把减速能量回收强度",
                 cmd: "62", kind: .select([
                     .init(value: "0", label: "关闭"),
                     .init(value: "1", label: "标准"),
@@ -307,21 +307,17 @@ struct VehicleSettingGroup: Identifiable {
                 cmd: "59", kind: .toggle, readKeys: ["tcsTractionControl", "etcsTractionControl"]
             ),
             VehicleSettingItem(
-                key: "cruiseControlHold", title: "动态定速巡航", subtitle: "松开转把保持巡航车速",
-                cmd: "64", kind: .toggle, readKeys: ["cruiseControlFunction", "cruiseMode"]
+                key: "cushionSensor", title: "座垫感应", subtitle: "坐上座垫才允许挂挡骑行",
+                cmd: "66", kind: .toggle, readKeys: ["cushionSensor", "ecushionSensor"]
             ),
             VehicleSettingItem(
-                key: "automaticParking", title: "自动驻车", subtitle: "长捏刹车保持车辆静止",
-                cmd: "51", kind: .toggle, readKeys: ["automaticParking"]
-            ),
-            VehicleSettingItem(
-                key: "emergencyBrakeFlash", title: "急刹双闪", subtitle: "急刹时自动闪烁警示灯",
-                cmd: "107", kind: .toggle, readKeys: ["emergencyBrakeFlash"]
+                key: "edgeSupportSensing", title: "边撑感应", subtitle: "未收起边撑禁止骑行",
+                cmd: "73", kind: .toggle, readKeys: ["edgeSupportSensing"]
             )
         ]),
-        VehicleSettingGroup(title: "解锁与感应", items: [
+        VehicleSettingGroup(title: "解锁与防盗", items: [
             VehicleSettingItem(
-                key: "inductiveDistance", title: "感应解锁距离", subtitle: "蓝牙无感靠近灵敏度",
+                key: "inductiveDistance", title: "感应解锁距离", subtitle: "蓝牙靠近自动解锁灵敏度",
                 cmd: "54", kind: .select([
                     .init(value: "1", label: "更近"),
                     .init(value: "3", label: "默认"),
@@ -333,21 +329,11 @@ struct VehicleSettingGroup: Identifiable {
                 cmd: "74", kind: .toggle, readKeys: ["passwordUnlocking"]
             ),
             VehicleSettingItem(
-                key: "originNfc", title: "NFC 卡片钥匙", subtitle: "刷卡贴近仪表感应区解锁",
+                key: "originNfc", title: "NFC 卡片钥匙", subtitle: "NFC 卡片贴近仪表感应解锁",
                 cmd: "90", kind: .toggle, readKeys: ["originNfc"]
             ),
             VehicleSettingItem(
-                key: "cushionSensor", title: "座垫感应", subtitle: "坐上座垫才允许挂挡骑行",
-                cmd: "66", kind: .toggle, readKeys: ["cushionSensor", "ecushionSensor"]
-            ),
-            VehicleSettingItem(
-                key: "edgeSupportSensing", title: "边撑感应", subtitle: "未收起边撑禁止骑行",
-                cmd: "73", kind: .toggle, readKeys: ["edgeSupportSensing"]
-            )
-        ]),
-        VehicleSettingGroup(title: "防盗与关机", items: [
-            VehicleSettingItem(
-                key: "inducedVibration", title: "震动防盗报警", subtitle: "驻车震动灵敏度",
+                key: "inducedVibration", title: "震动防盗报警", subtitle: "驻车震动报警灵敏度",
                 cmd: "61", kind: .select([
                     .init(value: "0", label: "微弱"),
                     .init(value: "1", label: "标准"),
@@ -356,26 +342,22 @@ struct VehicleSettingGroup: Identifiable {
                 ]), readKeys: ["inducedVibration"]
             ),
             VehicleSettingItem(
-                key: "automaticShutdown", title: "离车自动关机", subtitle: "离开车辆后延时关机",
+                key: "automaticShutdown", title: "离车自动关机", subtitle: "离开车辆后延时断电",
                 cmd: "32", kind: .toggle, readKeys: ["automaticShutdown"]
             ),
             VehicleSettingItem(
-                key: "leaveOffTime", title: "离车关机时长", subtitle: "离开后等待多久断电",
+                key: "leaveOffTime", title: "离车关机时长", subtitle: "离开后等待多久自动关机",
                 cmd: "33", kind: .select([
                     .init(value: "5", label: "5 秒"),
                     .init(value: "10", label: "10 秒"),
                     .init(value: "30", label: "30 秒"),
                     .init(value: "60", label: "60 秒")
                 ]), readKeys: ["leaveOffTime"]
-            ),
-            VehicleSettingItem(
-                key: "comeHomeWithYou", title: "伴我回家大灯", subtitle: "关机后延时关闭大灯",
-                cmd: "56", kind: .toggle, readKeys: ["comeHomeWithYou"]
             )
         ]),
         VehicleSettingGroup(title: "仪表与电池", items: [
             VehicleSettingItem(
-                key: "soundSize", title: "车辆提示音量", subtitle: "开机与锁车音效大小",
+                key: "soundSize", title: "提示音量", subtitle: "开关机与锁车提示音大小",
                 cmd: "", kind: .select([
                     .init(value: "0", label: "静音"),
                     .init(value: "20", label: "20"),
@@ -386,7 +368,7 @@ struct VehicleSettingGroup: Identifiable {
                 ]), readKeys: ["soundEffectSetting.soundSize", "soundSize"], endpoint: .soundSize
             ),
             VehicleSettingItem(
-                key: "lowPower", title: "低电量提醒阈值", subtitle: "低于设定比例提醒充电",
+                key: "lowPower", title: "低电量提醒", subtitle: "低于设定比例自动提醒充电",
                 cmd: "", kind: .select([
                     .init(value: "10", label: "10%"),
                     .init(value: "15", label: "15%"),
@@ -396,7 +378,7 @@ struct VehicleSettingGroup: Identifiable {
                 ]), readKeys: ["lowPower"], endpoint: .lowPower
             ),
             VehicleSettingItem(
-                key: "motoPlay", title: "仪表投屏开关", subtitle: "允许手机 Wi-Fi 投屏到仪表",
+                key: "motoPlay", title: "6.2 寸仪表投屏", subtitle: "开启车机 Wi-Fi 投屏接收开关",
                 cmd: "", kind: .toggle, readKeys: ["motoPlay"], endpoint: .motoPlay
             )
         ])

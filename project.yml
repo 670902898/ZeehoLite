@@ -54,6 +54,7 @@ targets:
         embed: true
       - target: ZeehoLiteBroadcast
         embed: true
+      - sdk: AVFoundation.framework
       - sdk: CoreBluetooth.framework
       - sdk: CoreLocation.framework
       - sdk: CryptoKit.framework

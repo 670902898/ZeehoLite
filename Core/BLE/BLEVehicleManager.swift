@@ -24,8 +24,7 @@ final class BLEVehicleManager: NSObject, ObservableObject {
             let upper = name.uppercased()
             if upper.hasPrefix("ZEEHOK1") { return "BLE1 · T-Box" }
             if upper.hasPrefix("ZEEHOK2") { return "BLE2 · HMI" }
-            if upper.hasPrefix("CFMOTO") { return "CFMOTO" }
-            return hasFFF0 ? "双通道" : "标准车机"
+            return hasFFF0 ? "双通道" : "AE3 Pro"
         }
     }
 
@@ -51,7 +50,9 @@ final class BLEVehicleManager: NSObject, ObservableObject {
     @Published private(set) var connectedDevice: CandidateDevice?
     @Published private(set) var isAuthenticated = false
     @Published private(set) var keyBoundOnBike = false
+    @Published private(set) var cloudSynced = false
     @Published private(set) var hidNotice: String?
+    @Published private(set) var lastFailureMessage: String?
     @Published private(set) var telemetry = BikeFrameCodec.TelemetryReading()
     @Published private(set) var rxFrameCount = 0
 
@@ -116,7 +117,7 @@ final class BLEVehicleManager: NSObject, ObservableObject {
         }
         isScanning = true
         phase = .scanning
-        statusMessage = "正在扫描 ZEEHOK1 / ZEEHOK2 / CFMOTO 车机…"
+        statusMessage = "正在扫描 AE3 Pro 双蓝牙（ZEEHOK1 / ZEEHOK2）…"
         let services: [CBUUID]? = includeAll ? nil : nil // 全量扫描按名称与服务过滤，避免漏掉仅广播 HID 的 AE3 Pro
         central.scanForPeripherals(withServices: services, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         DiagnosticsStore.log("BLE", "开始扫描极核车机蓝牙")
@@ -262,10 +263,13 @@ final class BLEVehicleManager: NSObject, ObservableObject {
                 phoneIdentityHex: phoneIdentityBytes.hexString,
                 isGen3: activeIsGen3
             )
+            cloudSynced = true
+            lastFailureMessage = nil
             phase = .ready
-            statusMessage = "蓝牙钥匙登记与云端备案均已完成！"
+            statusMessage = "蓝牙钥匙登记与云端 3.0 备案均已完成！"
         } catch {
             phase = .ready
+            lastFailureMessage = "云端备案失败：\(error.localizedDescription)"
             statusMessage = "车机本地登记已完成（云端备案失败：\(error.localizedDescription)）"
             DiagnosticsStore.log("BLE", "云端备案失败：\(error.localizedDescription)", level: .warn)
         }
@@ -313,6 +317,7 @@ final class BLEVehicleManager: NSObject, ObservableObject {
                 isAuthenticated = false
                 pendingBindFlow = false
                 phase = .failed
+                lastFailureMessage = "认证被拒（0x5D field1 = \(code)）"
                 statusMessage = "认证被车机拒绝（0x5D field1 = \(code)），请尝试切换到另一路蓝牙（BLE1/BLE2）或刷新云端密钥"
                 DiagnosticsStore.log("BLE", "认证被拒 code=\(code)", level: .error)
             }
@@ -366,7 +371,7 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
         let upper = name.uppercased()
         let hasB354 = services.contains(Self.serviceUUID) || services.contains(CBUUID(string: "B354"))
-        let isZeehoBike = upper.hasPrefix("ZEEHOK") || upper.hasPrefix("CFMOTO") || hasB354
+        let isZeehoBike = upper.hasPrefix("ZEEHOK") || hasB354
         guard isZeehoBike else { return }
 
         let hasFFF0 = services.contains(Self.fff0ServiceUUID)
