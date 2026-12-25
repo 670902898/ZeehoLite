@@ -11,6 +11,7 @@ struct CastAndSettingsView: View {
     @ObservedObject private var diagnostics = DiagnosticsStore.shared
 
     @State private var pickedPhotoItem: PhotosPickerItem?
+    @State private var showCastHub = false
     @State private var showArchiveSheet = false
     @State private var showGatewaySheet = false
     @State private var showLogsSheet = false
@@ -35,6 +36,9 @@ struct CastAndSettingsView: View {
             }
             .background(ZeehoTheme.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showCastHub) {
+                CastHubView()
+            }
             .onAppear {
                 amapKeyDraft = navi.amapKey
                 cast.startMonitoring()
@@ -349,98 +353,39 @@ struct CastAndSettingsView: View {
         }
     }
 
-    // MARK: - AE3 Pro 6.2 寸仪表投屏（1024×600）
+    // MARK: - AE3 Pro 6.2 寸仪表投屏（跳转独立投屏页）
 
     private var castSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("AE3 Pro 6.2 寸仪表投屏")
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("Wi-Fi 仪表投屏 (1024×600)", systemImage: "airplayvideo")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    StatusPill(text: cast.isRouteReady ? "热点就绪" : "待连热点", color: cast.isRouteReady ? ZeehoTheme.green : ZeehoTheme.amber)
-                }
-
-                Text(cast.statusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    TextField("车机热点名（ZEEHO-xxxx）", text: $cast.ssidInput)
-                        .font(.subheadline)
-                        .padding(10)
-                        .background(ZeehoTheme.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    Button {
-                        cast.refreshWiFiStatus()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .padding(10)
-                            .background(ZeehoTheme.cardElevated)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-
-                Picker("推流帧率", selection: $cast.selectedPreset) {
-                    ForEach(CastSessionManager.Preset.allCases) { p in
-                        Text(p.rawValue).tag(p)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                HStack(spacing: 10) {
-                    Button {
-                        _ = cast.prepareBroadcastGrant()
-                    } label: {
-                        Label("1. 准备投屏", systemImage: "checkmark.shield.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(ZeehoTheme.blue)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    if cast.activeGrant != nil {
-                        Button("停止") { cast.stopBroadcast() }
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                            .background(ZeehoTheme.red.opacity(0.14))
-                            .foregroundStyle(ZeehoTheme.red)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("2. 启动系统屏幕直播")
-                            .font(.subheadline.weight(.semibold))
-                        Text("连好车机 Wi-Fi 后点右侧按钮选「ZeehoLite 投屏」，即可投上高德自绘导航")
-                            .font(.caption2)
+            Button {
+                showCastHub = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "airplayvideo")
+                        .font(.system(size: 19))
+                        .foregroundStyle(ZeehoTheme.blue)
+                        .frame(width: 26)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("仪表投屏控制中心")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("\(cast.selectedSource.rawValue) · \(cast.selectedPreset.rawValue)")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    BroadcastPickerRepresentable(preferredExtension: cast.broadcastExtensionBundleID)
-                        .frame(width: 44, height: 44)
-                        .background(ZeehoTheme.blue.opacity(0.14))
-                        .clipShape(Circle())
+                    Text(cast.homeStatusText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(cast.isCastingLive ? ZeehoTheme.green : .secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(10)
-                .background(ZeehoTheme.cardElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                if let hb = cast.heartbeat, hb.isFresh {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        MetricTile(title: "状态", value: hb.phase, unit: "", accent: hb.isActive ? ZeehoTheme.green : .secondary)
-                        MetricTile(title: "已推帧数", value: "\(hb.sentFrames)", unit: "帧", accent: ZeehoTheme.blue)
-                        MetricTile(title: "端口", value: "\(hb.connectedPorts.count)/3", unit: "TCP")
-                    }
-                }
+                .dashboardCard(padding: 14)
             }
-            .dashboardCard()
+            .buttonStyle(.plain)
         }
     }
 

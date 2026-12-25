@@ -56,7 +56,10 @@ targets:
         embed: true
       - sdk: AVFoundation.framework
       - sdk: CoreBluetooth.framework
+      - sdk: CoreImage.framework
       - sdk: CoreLocation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
       - sdk: CryptoKit.framework
       - sdk: Security.framework
       - sdk: Network.framework
@@ -65,6 +68,7 @@ targets:
       - sdk: MapKit.framework
       - sdk: PhotosUI.framework
       - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
       - sdk: WidgetKit.framework
       - sdk: ActivityKit.framework
         weak: true
@@ -134,6 +138,8 @@ targets:
       - path: Broadcast/Info.plist
         buildPhase: none
       - path: Core/Cast/CastProtocol.swift
+      - path: Core/Cast/CastEncoder.swift
+      - path: Core/Cast/CastEngine.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.broadcast

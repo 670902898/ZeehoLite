@@ -38,11 +38,14 @@ def check_required_files():
         "Broadcast/Info.plist",
         "Broadcast/ZeehoLiteBroadcast.entitlements",
         "Broadcast/SampleHandler.swift",
-        "Broadcast/CastEncoder.swift",
         "Shared/AppGroupResolver.swift",
         "Shared/VehicleSnapshot.swift",
         "Shared/ChargeActivityAttributes.swift",
         "Core/Cast/CastProtocol.swift",
+        "Core/Cast/CastEncoder.swift",
+        "Core/Cast/CastEngine.swift",
+        "Core/Cast/DashFrameRenderer.swift",
+        "Features/Cast/CastHubView.swift",
     ]
     for rel in required:
         if not (ROOT / rel).exists():
@@ -230,12 +233,20 @@ def check_extension_isolation():
     """验证 3 个独立 Extension 目标不引用宿主专用类型"""
     host_only = ["AppState", "ZeehoAPIClient", "DiagnosticsStore", "BLEVehicleManager", "AntBMSManager", "ZeehoTheme"]
     ext_dirs = ["Widgets", "LiveActivity", "Broadcast"]
+    ext_files = [
+        ROOT / "Core/Cast/CastProtocol.swift",
+        ROOT / "Core/Cast/CastEncoder.swift",
+        ROOT / "Core/Cast/CastEngine.swift",
+    ]
     for d in ext_dirs:
-        for p in (ROOT / d).rglob("*.swift"):
-            text = p.read_text(encoding="utf-8")
-            for sym in host_only:
-                if re.search(rf"\b{sym}\b", text):
-                    err(f"{p.relative_to(ROOT)}: 扩展目标不应引用宿主类型 `{sym}`")
+        ext_files.extend((ROOT / d).rglob("*.swift"))
+    for p in ext_files:
+        if not p.exists():
+            continue
+        text = p.read_text(encoding="utf-8")
+        for sym in host_only:
+            if re.search(rf"\b{sym}\b", text):
+                err(f"{p.relative_to(ROOT)}: 扩展目标不应引用宿主类型 `{sym}`")
 
 
 def check_target_main_entries():

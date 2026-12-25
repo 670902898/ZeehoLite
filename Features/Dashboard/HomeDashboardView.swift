@@ -9,6 +9,7 @@ struct HomeDashboardView: View {
     @ObservedObject private var cast = CastSessionManager.shared
     @ObservedObject private var liveActivity = ChargeLiveActivityManager.shared
 
+    @State private var showCast = false
     @State private var showBLEKey = false
     @State private var showNavi = false
     @State private var showSignIn = false
@@ -45,6 +46,9 @@ struct HomeDashboardView: View {
                 await appState.refreshPoints()
             }
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showCast) {
+                CastHubView()
+            }
             .navigationDestination(isPresented: $showBLEKey) {
                 BLEAndBMSView()
             }
@@ -307,14 +311,16 @@ struct HomeDashboardView: View {
         }()
 
         return VStack(spacing: 0) {
-            // 投屏状态
-            listRow(
-                icon: "airplayvideo",
-                title: "投屏",
-                subtitle: "AE3 Pro 6.2 寸仪表 · 1024×600",
-                trailing: (cast.heartbeat?.isFresh == true && cast.heartbeat?.isActive == true) ? "投屏中" : "未投屏",
-                showChevron: false
-            )
+            // 投屏（点击进入 Z-Link 同款独立投屏页）
+            Button { showCast = true } label: {
+                listRow(
+                    icon: "airplayvideo",
+                    title: "投屏",
+                    subtitle: "\(cast.selectedSource.rawValue) · 1024×600",
+                    trailing: cast.homeStatusText,
+                    trailingColor: cast.isCastingLive ? ZeehoTheme.green : (cast.probeState.isReady ? ZeehoTheme.blue : .secondary)
+                )
+            }
 
             // 蓝牙钥匙（AE3 Pro 双蓝牙）
             Button { showBLEKey = true } label: {

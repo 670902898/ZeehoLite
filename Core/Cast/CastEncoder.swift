@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
@@ -6,7 +7,7 @@ import ImageIO
 import ReplayKit
 import VideoToolbox
 
-/// ReplayKit 硬件 H.264 编码器（运行于 Broadcast Extension 串行队列）
+/// 硬件 H.264 编码器（同时服务主 App 1024×600 直推与 ReplayKit Broadcast 扩展）
 final class CastEncoder {
     struct EncodedFrame {
         let data: Data
@@ -110,24 +111,46 @@ final class CastEncoder {
         }
     }
 
+    /// 提交 ReplayKit 录屏样本帧
     func submit(_ sampleBuffer: CMSampleBuffer) {
         guard inputGate.wait(timeout: .now()) == .success else { return }
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.inputGate.signal() }
-            autoreleasepool { self.encode(sampleBuffer) }
+            autoreleasepool { self.encodeSample(sampleBuffer) }
         }
     }
 
-    private func encode(_ sample: CMSampleBuffer) {
-        guard isRunning, let session, let profile, let pixelPool,
-              CMSampleBufferDataIsReady(sample),
+    /// 提交主 App 离屏渲染的 CGImage 仪表帧（1024×600 直推）
+    func submit(_ cgImage: CGImage) {
+        guard inputGate.wait(timeout: .now()) == .success else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer { self.inputGate.signal() }
+            autoreleasepool {
+                self.encodeCIImage(CIImage(cgImage: cgImage))
+            }
+        }
+    }
+
+    private func encodeSample(_ sample: CMSampleBuffer) {
+        guard CMSampleBufferDataIsReady(sample),
               let srcBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+        var ciImage = CIImage(cvPixelBuffer: srcBuffer)
+        if let orient = CMGetAttachment(sample, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber,
+           let cgOrient = CGImagePropertyOrientation(rawValue: orient.uint32Value) {
+            ciImage = ciImage.oriented(cgOrient)
+        }
+        encodeCIImage(ciImage)
+    }
+
+    private func encodeCIImage(_ source: CIImage) {
+        guard isRunning, let session, let profile, let pixelPool else { return }
 
         let nowPTS = CMClockGetTime(CMClockGetHostTimeClock())
         if let last = lastPTS {
             if CMTimeCompare(nowPTS, last) <= 0 { return }
-            if CMTimeGetSeconds(CMTimeSubtract(nowPTS, last)) < (1.0 / Double(max(1, profile.fps))) { return }
+            if CMTimeGetSeconds(CMTimeSubtract(nowPTS, last)) < (0.85 / Double(max(1, profile.fps))) { return }
         }
         guard inFlight < 2 else {
             droppedFrames &+= 1
@@ -145,15 +168,11 @@ final class CastEncoder {
 
         let targetW = CGFloat(CVPixelBufferGetWidth(dstBuffer))
         let targetH = CGFloat(CVPixelBufferGetHeight(dstBuffer))
-        var ciImage = CIImage(cvPixelBuffer: srcBuffer)
-        if let orient = CMGetAttachment(sample, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber,
-           let cgOrient = CGImagePropertyOrientation(rawValue: orient.uint32Value) {
-            ciImage = ciImage.oriented(cgOrient)
-        }
-        let extent = ciImage.extent
+        let extent = source.extent
         guard extent.width > 0, extent.height > 0 else { return }
+
         let scale = min(targetW / extent.width, targetH / extent.height)
-        ciImage = ciImage
+        let scaled = source
             .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .transformed(by: CGAffineTransform(
@@ -161,7 +180,7 @@ final class CastEncoder {
                 y: (targetH - extent.height * scale) / 2
             ))
         let canvas = CGRect(x: 0, y: 0, width: targetW, height: targetH)
-        let composed = ciImage.composited(over: CIImage(color: .black).cropped(to: canvas))
+        let composed = scaled.composited(over: CIImage(color: .black).cropped(to: canvas))
         ciContext.render(composed, to: dstBuffer, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
 
         let epoch = generation
