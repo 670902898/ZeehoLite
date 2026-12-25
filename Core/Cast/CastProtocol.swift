@@ -98,7 +98,7 @@ enum CastRouteChecks {
         return nil
     }
 
-    static func captureRoute(path: NWPath, targetIP: String) throws -> CastWiFiRoute {
+    static func captureRoute(path: Network.NWPath, targetIP: String) throws -> CastWiFiRoute {
         guard path.status == .satisfied, path.usesInterfaceType(.wifi) else {
             throw CastError.reason("未检测到可用 Wi-Fi 通道，请先连接车机热点（如 ZEEHO-xxxx）")
         }

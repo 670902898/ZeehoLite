@@ -46,8 +46,8 @@ final class CastBroadcastEngine {
     private var mailbox: CastMailbox?
     private var grant: CastGrant?
     private var identity: CastRSAIdentity?
-    private var pathMonitor: NWPathMonitor?
-    private var currentPath: NWPath?
+    private var pathMonitor: Network.NWPathMonitor?
+    private var currentPath: Network.NWPath?
     private var tickTimer: DispatchSourceTimer?
     private var finishCallback: ((String) -> Void)?
 
@@ -170,7 +170,7 @@ final class CastBroadcastEngine {
         monitor.start(queue: queue)
     }
 
-    private func startListenersAndProbe(path: NWPath) {
+    private func startListenersAndProbe(path: Network.NWPath) {
         guard let grant, let wifi = path.availableInterfaces.first(where: { $0.type == .wifi && $0.name == grant.route.interfaceName }) else {
             fail("车机 Wi-Fi 网卡已变更或断开")
             return

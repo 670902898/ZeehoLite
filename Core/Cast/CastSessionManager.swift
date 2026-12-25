@@ -37,8 +37,8 @@ final class CastSessionManager: ObservableObject {
         }
     }
 
-    private var pathMonitor: NWPathMonitor?
-    private var latestPath: NWPath?
+    private var pathMonitor: Network.NWPathMonitor?
+    private var latestPath: Network.NWPath?
     private var heartbeatTimer: Task<Void, Never>?
 
     private let ssidStoreKey = "zeeholite.cast.lastSSID.v1"
