@@ -18,8 +18,8 @@ struct GatewayConfig: Codable, Equatable {
         h5AppId: "AiTXmBrm",
         h5AppSecret: "70c2c7458ab88ca9504ad0521f170075bc91f2f7",
         basicAuth: "bWNrOjEyMzQ1Ng==",
-        vehicleAesKey: "",
-        useEncryptedUnlock: false
+        vehicleAesKey: "ce2cd7cb57124c1349dd8543bf6fd31d",
+        useEncryptedUnlock: true
     )
 }
 
@@ -60,7 +60,12 @@ final class KeychainStore {
     func loadGatewayConfig() -> GatewayConfig {
         if let raw = string(for: .gatewayConfig),
            let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(GatewayConfig.self, from: data) {
+           var decoded = try? JSONDecoder().decode(GatewayConfig.self, from: data) {
+            // 兼容旧版升级：若未手动填写 AES 密钥则自动补全默认官方控车密钥并启用密文通道
+            if decoded.vehicleAesKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                decoded.vehicleAesKey = GatewayConfig.standard.vehicleAesKey
+                decoded.useEncryptedUnlock = true
+            }
             return decoded
         }
         return .standard

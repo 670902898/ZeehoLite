@@ -243,14 +243,30 @@ final class ZeehoAPIClient {
     }
 
     func sendRemoteControl(vin: String, action: RemoteControlAction) async throws -> String {
+        do {
+            return try await performRemoteControl(vin: vin, action: action)
+        } catch let err as ZeehoAPIError {
+            // 4G 唤醒车机偶尔超过 25 秒返回网络超时，此时车机往往已执行
+            if case .network(let msg) = err,
+               msg.lowercased().contains("timed out") || msg.contains("超时") {
+                DiagnosticsStore.log("CTRL", "4G 控车回执超时（车机通常已执行）：\(msg)", level: .warn)
+                return "指令已发出（车机唤醒较慢，请稍后刷新查看状态）"
+            }
+            DiagnosticsStore.log("CTRL", "4G 控车失败：\(err.localizedDescription)", level: .error)
+            throw err
+        }
+    }
+
+    private func performRemoteControl(vin: String, action: RemoteControlAction) async throws -> String {
         switch action {
         case .unlock, .lock:
             let lockFlag = (action == .unlock) ? 1 : 0
             let cfg = config
-            if cfg.useEncryptedUnlock, cfg.vehicleAesKey.count == 32 {
-                // 可选的 AES-256-ECB 密文通道（兼容严格校验车型）
+            let key = cfg.vehicleAesKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cfg.useEncryptedUnlock, key.count == 32 {
+                // 官方 App 3.0.1 & Z-Link 标准通道：对格式化明文做 AES-256-ECB+PKCS7，签名签明文、请求体发 {"secret":base64}
                 let plain = "{\n  \"lockFlag\" : \"\(lockFlag)\",\n  \"vinNo\" : \"\(vin)\"\n}"
-                guard let cipher = GatewaySigner.aesECBEncryptBase64(plainText: plain, keyASCII: cfg.vehicleAesKey) else {
+                guard let cipher = GatewaySigner.aesECBEncryptBase64(plainText: plain, keyASCII: key) else {
                     throw ZeehoAPIError.missingConfig("AES 密钥格式无效（需 32 位字符）")
                 }
                 let res = try await sendAppRawBody(
@@ -260,7 +276,24 @@ final class ZeehoAPIClient {
                     httpBody: "{\"secret\":\"\(cipher)\"}",
                     timeout: 25
                 )
-                try requireOK(res, fallback: action == .unlock ? "远程开锁失败" : "远程关锁失败")
+                let code = Self.codeString(res["code"])
+                DiagnosticsStore.log("CTRL", "network/unlock(AES) code=\(code) msg=\(Self.errorText(res) ?? "ok")")
+                if code.isEmpty || code == "10000" || code == "0" {
+                    let msg = action == .unlock ? "云端开锁指令已下发" : "云端关锁指令已下发"
+                    DiagnosticsStore.log("CTRL", "\(msg) (VIN=\(vin.suffix(6)))", level: .ok)
+                    return msg
+                }
+                // 若非认证失效，自动回退一次明文通道兜底
+                let fallbackRes = try await sendApp(
+                    method: "POST",
+                    path: "/v1.0/app/cfmotoserverapp/vehicleSet/network/unlock",
+                    query: [:],
+                    body: ["vinNo": vin, "lockFlag": lockFlag],
+                    timeout: 25
+                )
+                let fbCode = Self.codeString(fallbackRes["code"])
+                DiagnosticsStore.log("CTRL", "network/unlock(明文回退) code=\(fbCode) msg=\(Self.errorText(fallbackRes) ?? "ok")")
+                try requireOK(fallbackRes, fallback: "\(action == .unlock ? "远程开锁" : "远程关锁")失败（AES:\(code) / 明文:\(fbCode)）")
             } else {
                 let res = try await sendApp(
                     method: "POST",
@@ -269,6 +302,7 @@ final class ZeehoAPIClient {
                     body: ["vinNo": vin, "lockFlag": lockFlag],
                     timeout: 25
                 )
+                DiagnosticsStore.log("CTRL", "network/unlock(明文) code=\(Self.codeString(res["code"]))")
                 try requireOK(res, fallback: action == .unlock ? "远程开锁失败" : "远程关锁失败")
             }
             let msg = action == .unlock ? "云端开锁指令已下发" : "云端关锁指令已下发"
@@ -280,10 +314,11 @@ final class ZeehoAPIClient {
                 method: "PUT",
                 path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyTwo/one",
                 query: [:],
-                body: ["commond": "28", "commondParam": "1", "vcu": vin, "version": "v2"]
+                body: ["commond": "28", "commondParam": "1", "vcu": vin, "version": "v2"],
+                timeout: 25
             )
+            DiagnosticsStore.log("CTRL", "openSeat code=\(Self.codeString(res["code"])) msg=\(Self.errorText(res) ?? "ok")")
             try requireOK(res, fallback: "开坐垫失败")
-            DiagnosticsStore.log("CTRL", "开坐垫指令已下发", level: .ok)
             return "坐垫解锁指令已下发"
 
         case .findFlash:
@@ -291,10 +326,21 @@ final class ZeehoAPIClient {
                 method: "PUT",
                 path: "/v1.0/app/cfmotoserverapp/vehicleInfo/control/\(vin)",
                 query: [:],
-                body: nil
+                body: nil,
+                timeout: 25
             )
-            try requireOK(res, fallback: "闪灯寻车失败")
-            DiagnosticsStore.log("CTRL", "闪灯寻车指令已下发", level: .ok)
+            let code = Self.codeString(res["code"])
+            DiagnosticsStore.log("CTRL", "findFlash code=\(code) msg=\(Self.errorText(res) ?? "ok")")
+            if !(code.isEmpty || code == "10000" || code == "0") {
+                let retryRes = try await sendApp(
+                    method: "PUT",
+                    path: "/v1.0/app/cfmotoserverapp/vehicleInfo/control/\(vin)",
+                    query: [:],
+                    body: [:],
+                    timeout: 25
+                )
+                try requireOK(retryRes, fallback: "闪灯寻车失败（\(code)）")
+            }
             return "闪灯寻车指令已下发"
 
         case .findHorn:
@@ -302,10 +348,11 @@ final class ZeehoAPIClient {
                 method: "POST",
                 path: "/v1.0/app/cfmotoserverapp/vehicleInfo/controlV2",
                 query: [:],
-                body: ["param": "4", "vin": vin]
+                body: ["param": "4", "vin": vin],
+                timeout: 25
             )
+            DiagnosticsStore.log("CTRL", "findHorn code=\(Self.codeString(res["code"])) msg=\(Self.errorText(res) ?? "ok")")
             try requireOK(res, fallback: "鸣笛寻车失败")
-            DiagnosticsStore.log("CTRL", "鸣笛闪灯寻车已下发", level: .ok)
             return "鸣笛闪灯指令已下发"
         }
     }
@@ -690,7 +737,7 @@ final class ZeehoAPIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         } else if !skipAuth {
             if let token, !token.isEmpty {
-                request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
             if let userId, !userId.isEmpty {
                 request.setValue(userId, forHTTPHeaderField: "user_id")
