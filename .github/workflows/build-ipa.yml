@@ -104,25 +104,32 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 校验嵌套扩展 Plist 并执行 Ad-hoc 签名与打包 IPA
+      - name: 校验嵌套扩展 Plist 并打包三版本 IPA（全能签单包版 / 完整未签名版 / 巨魔版）
         run: |
           set -e
           APP="build/Build/Products/Release-iphoneos/ZeehoLite.app"
           test -d "$APP" || { echo "未找到构建产物: $APP"; exit 1; }
-          rm -rf Payload out && mkdir -p Payload out
-          cp -R "$APP" Payload/
+          rm -rf Payload out work_full work_lite && mkdir -p out
 
-          # 兜底修复嵌套 .appex 的 Info.plist，避免 TrollStore ldid 报 175 签名错误
-          MAIN_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/ZeehoLite.app/Info.plist)
-          MAIN_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/ZeehoLite.app/Info.plist)
-          python3 - "$PWD/Payload" "$MAIN_VER" "$MAIN_BUILD" <<'PY'
-          import os, pathlib, plistlib, sys
+          # 1) 完整未签名工作区（清除 Xcode 自动生成的残留签名，确保全能签/轻松签/AltStore 干净重签）
+          mkdir -p work_full/Payload
+          cp -R "$APP" work_full/Payload/
+
+          # 兜底修复嵌套 .appex 的 Info.plist，保证 CFBundleExecutable/PackageType/Version 与主 App 一致
+          MAIN_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' work_full/Payload/ZeehoLite.app/Info.plist)
+          MAIN_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' work_full/Payload/ZeehoLite.app/Info.plist)
+          python3 - "$PWD/work_full/Payload" "$MAIN_VER" "$MAIN_BUILD" <<'PY'
+          import os, pathlib, plistlib, shutil, sys
 
           root = pathlib.Path(sys.argv[1])
           main_ver, main_build = sys.argv[2], sys.argv[3]
           checked = 0
           for parent, dirs, _ in os.walk(root):
-              for name in dirs:
+              for name in list(dirs):
+                  if name == "_CodeSignature":
+                      shutil.rmtree(pathlib.Path(parent) / name, ignore_errors=True)
+                      dirs.remove(name)
+                      continue
                   if not name.endswith(".appex"):
                       continue
                   checked += 1
@@ -143,12 +150,30 @@ jobs:
                       changed = True
                   if changed:
                       plist.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
-          print(f"Verified {checked} embedded app extensions.")
+          print(f"Verified {checked} embedded app extensions (clean unsigned).")
           if checked < 3:
               sys.exit(f"Expected 3 embedded extensions, found {checked}")
           PY
 
-          # Ad-hoc 签名（从内到外：先签 PlugIns 扩展，再签主 App）
+          # 清除二进制残留签名（避免旧 entitlements 干扰全能签/轻松签重签）
+          codesign --remove-signature work_full/Payload/ZeehoLite.app/ZeehoLite 2>/dev/null || true
+          for appex in work_full/Payload/ZeehoLite.app/PlugIns/*.appex; do
+            codesign --remove-signature "$appex" 2>/dev/null || true
+          done
+
+          OUT_DIR="$PWD/out"
+
+          # 产出 A：完整扩展未签名版（适合通配符 P12 全能签 / AltStore / SideStore）
+          (cd work_full && zip -qry "$OUT_DIR/ZeehoLite-full-unsigned.ipa" Payload)
+
+          # 产出 B：全能签/自签通用单包版（移除 PlugIns 扩展，仅占 1 个 App ID，任何 P12/个人证书直接安装）
+          mkdir -p work_lite/Payload
+          cp -R work_full/Payload/ZeehoLite.app work_lite/Payload/
+          rm -rf work_lite/Payload/ZeehoLite.app/PlugIns
+          (cd work_lite && zip -qry "$OUT_DIR/ZeehoLite-sideload-no-plugins.ipa" Payload)
+
+          # 产出 C：巨魔商店（TrollStore）专用 Ad-hoc 签名版
+          rm -rf Payload && cp -R work_full/Payload Payload
           codesign --force --sign - --entitlements Widgets/ZeehoLiteWidgets.entitlements \
             Payload/ZeehoLite.app/PlugIns/ZeehoLiteWidgets.appex
           codesign --force --sign - --entitlements LiveActivity/ZeehoLiteLiveActivity.entitlements \
@@ -157,9 +182,9 @@ jobs:
             Payload/ZeehoLite.app/PlugIns/ZeehoLiteBroadcast.appex
           codesign --force --sign - --entitlements App/ZeehoLite.entitlements \
             Payload/ZeehoLite.app
+          zip -qry out/ZeehoLite-trollstore-adhoc.ipa Payload
 
-          zip -qry out/ZeehoLite-unsigned.ipa Payload
-          shasum -a 256 out/ZeehoLite-unsigned.ipa | tee out/SHA256SUMS
+          (cd out && shasum -a 256 *.ipa | tee SHA256SUMS)
           ls -lh out/
 
       - name: 上传构建日志
@@ -170,13 +195,15 @@ jobs:
           path: xcodebuild.log
           retention-days: 7
 
-      - name: 上传未签名 IPA 产物
+      - name: 上传三版本 IPA 产物
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ZeehoLite-unsigned-ipa
+          name: ZeehoLite-ipas
           path: |
-            out/ZeehoLite-unsigned.ipa
+            out/ZeehoLite-sideload-no-plugins.ipa
+            out/ZeehoLite-full-unsigned.ipa
+            out/ZeehoLite-trollstore-adhoc.ipa
             out/SHA256SUMS
           retention-days: 30
 
@@ -185,5 +212,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            out/ZeehoLite-unsigned.ipa
+            out/ZeehoLite-sideload-no-plugins.ipa
+            out/ZeehoLite-full-unsigned.ipa
+            out/ZeehoLite-trollstore-adhoc.ipa
             out/SHA256SUMS

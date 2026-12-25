@@ -121,7 +121,7 @@ final class CastSessionManager: ObservableObject {
                 self.joiningWiFi = false
                 if let err = error as NSError?,
                    !(err.domain == NEHotspotConfigurationErrorDomain && err.code == NEHotspotConfigurationError.alreadyAssociated.rawValue) {
-                    self.statusText = "热点连接失败：\(err.localizedDescription)（也可在系统设置→无线局域网手动连接）"
+                    self.statusText = "当前签名证书未含自动切 Wi-Fi 权限，请前往「系统设置 → 无线局域网」手动连接车机热点「\(ssid)」，切回本应用即可自动识别仪表路由"
                     DiagnosticsStore.log("CAST", self.statusText, level: .warn)
                 } else {
                     self.statusText = "热点配置已应用，正在检测仪表路由…"
