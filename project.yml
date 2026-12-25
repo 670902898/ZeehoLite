@@ -63,6 +63,7 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: SystemConfiguration.framework
       - sdk: MapKit.framework
+      - sdk: PhotosUI.framework
       - sdk: ReplayKit.framework
       - sdk: WidgetKit.framework
       - sdk: ActivityKit.framework

@@ -112,8 +112,9 @@ struct Vehicle: Identifiable, Equatable {
         self.longitude = JSONValue.double(json["longitude"] ?? json["lng"] ?? json["lon"])
         self.builtInTirePressure = json["builtInTirePressure"] as? Bool
 
-        // 蓝牙认证材料可能位于顶层或子对象（bluetoothKey / airLock / inductiveUnlockInfo）
-        let bleDict = (json["bluetoothKey"] as? [String: Any])
+        // 蓝牙认证材料位于 vehicleHomePage 的 encryptInfo（含 encryptValue 128位Hex、key 32字符、iv）
+        let bleDict = (json["encryptInfo"] as? [String: Any])
+            ?? (json["bluetoothKey"] as? [String: Any])
             ?? (json["inductiveUnlockInfo"] as? [String: Any])
             ?? (json["airLock"] as? [String: Any])
             ?? json

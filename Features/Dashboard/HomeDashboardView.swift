@@ -1,352 +1,452 @@
 import SwiftUI
+import UIKit
 
-/// Z-Link 风格 AE3 Pro 专属车辆主页
+/// 1:1 复刻 Z-Link 0.8.24 纯黑极简 Tesla 风格 AE3 Pro 主页
 struct HomeDashboardView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var ble = BLEVehicleManager.shared
+    @ObservedObject private var bms = AntBMSManager.shared
+    @ObservedObject private var cast = CastSessionManager.shared
     @ObservedObject private var liveActivity = ChargeLiveActivityManager.shared
-    @ObservedObject private var navi = AmapNavigationManager.shared
+
+    @State private var showBLEKey = false
+    @State private var showNavi = false
+    @State private var showSignIn = false
+    @State private var showBatterySheet = false
+
+    private static let timeFmt: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 0) {
                     if let vehicle = appState.selectedVehicle {
-                        heroCard(vehicle)
-                        remoteControlBar(vehicle)
-                        quickFeatureCards(vehicle)
-                        metricsGrid(vehicle)
-                        tireAndLocationCard(vehicle)
+                        headerSection(vehicle)
+                        vehicleHeroStage(vehicle)
+                        fiveIconActionBar(vehicle)
+                        Divider().opacity(0.25).padding(.vertical, 10)
+                        teslaStyleList(vehicle)
                     } else if appState.isLoadingVehicle {
                         ProgressView("正在同步 AE3 Pro 车况…")
-                            .padding(.top, 80)
+                            .padding(.top, 100)
                     } else {
-                        emptyVehicleCard
+                        emptyVehicleView
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.bottom, 28)
             }
             .background(ZeehoTheme.bg.ignoresSafeArea())
             .refreshable {
                 await appState.refreshVehicleData()
                 await appState.refreshPoints()
             }
-            .navigationTitle(appState.selectedVehicle?.name ?? "AE3 Pro")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if appState.vehicles.count > 1 {
-                        Menu {
-                            ForEach(appState.vehicles) { v in
-                                Button {
-                                    appState.selectVehicle(vin: v.vinNo)
-                                } label: {
-                                    Label("\(v.name) (\(v.vinSuffix))", systemImage: v.vinNo == appState.selectedVehicle?.vinNo ? "checkmark" : "scooter")
-                                }
+            .navigationBarHidden(true)
+            .navigationDestination(isPresented: $showBLEKey) {
+                BLEAndBMSView()
+            }
+            .navigationDestination(isPresented: $showNavi) {
+                AmapNavigationView()
+            }
+            .navigationDestination(isPresented: $showSignIn) {
+                CheckInPointsView()
+            }
+            .sheet(isPresented: $showBatterySheet) {
+                if let v = appState.selectedVehicle {
+                    BatteryDetailSheet(vehicle: v)
+                }
+            }
+        }
+    }
+
+    // MARK: - 1. 顶部标题与电量行（1:1 Z-Link 0.8.24）
+
+    private func headerSection(_ v: Vehicle) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                if appState.vehicles.count > 1 {
+                    Menu {
+                        ForEach(appState.vehicles) { item in
+                            Button {
+                                appState.selectVehicle(vin: item.vinNo)
+                            } label: {
+                                Label(item.name, systemImage: item.vinNo == v.vinNo ? "checkmark" : "scooter")
                             }
-                        } label: {
-                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(v.name)
+                                .font(.system(size: 32, weight: .bold))
+                                .foregroundStyle(.primary)
+                            Image(systemName: "chevron.down")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
                     }
+                } else {
+                    Text(v.name)
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundStyle(.primary)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+
+                Spacer()
+
+                HStack(spacing: 18) {
+                    Button {
+                        showBLEKey = true
+                    } label: {
+                        Image(systemName: "key.fill")
+                            .font(.title3)
+                            .foregroundStyle(ble.isAuthenticated ? ZeehoTheme.green : .secondary)
+                    }
+
                     Button {
                         Task { await appState.refreshVehicleData() }
                     } label: {
                         if appState.isLoadingVehicle {
-                            ProgressView()
+                            ProgressView().scaleEffect(0.85)
                         } else {
                             Image(systemName: "arrow.clockwise")
+                                .font(.title3)
+                                .foregroundStyle(.primary)
                         }
                     }
+
+                    Button {
+                        Task { await appState.toggleLiveActivityPin() }
+                    } label: {
+                        Image(systemName: liveActivity.isRunning ? "bolt.circle.fill" : "pin")
+                            .font(.title3)
+                            .foregroundStyle(liveActivity.isRunning ? ZeehoTheme.blue : .secondary)
+                    }
                 }
             }
+
+            if let at = appState.lastUpdatedAt {
+                Text("更新于 \(Self.timeFmt.string(from: at))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: v.isCharging ? "battery.100.bolt" : batteryIcon(for: v.soc))
+                    .foregroundStyle(v.isCharging ? ZeehoTheme.cyan : .primary)
+                Text("\(v.soc)%")
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text("·")
+                    .foregroundStyle(.secondary)
+                Text("续航 \(v.rangeKm) km")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(v.isLocked ? ZeehoTheme.green : ZeehoTheme.amber)
+                        .frame(width: 7, height: 7)
+                    Text(v.isCharging ? "充电中" : (v.isLocked ? "已上锁" : "已开锁"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 2)
         }
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
     }
 
-    private func heroCard(_ v: Vehicle) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(v.modelName)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("VIN …\(v.vinSuffix)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    if v.isCharging {
-                        StatusPill(text: "充电中", color: ZeehoTheme.blue)
-                    } else {
-                        StatusPill(text: v.isOnline ? "在线" : "离线", color: v.isOnline ? ZeehoTheme.green : .secondary)
-                    }
-                    StatusPill(text: v.isLocked ? "已关锁" : "已开机", color: v.isLocked ? .secondary : ZeehoTheme.amber)
-                }
-            }
+    // MARK: - 2. 中央 AE3 Pro 车图舞台（含左下 4G 信号与右下座桶态）
 
-            HStack(alignment: .lastTextBaseline, spacing: 14) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text("\(v.soc)")
-                        .font(.system(size: 52, weight: .bold, design: .rounded))
-                        .foregroundStyle(ZeehoTheme.socColor(v.soc))
-                        .monospacedDigit()
-                    Text("%")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
+    private func vehicleHeroStage(_ v: Vehicle) -> some View {
+        ZStack {
+            // 深蓝径向聚光氛围
+            RadialGradient(
+                colors: [ZeehoTheme.blue.opacity(0.24), ZeehoTheme.bg.opacity(0)],
+                center: .center,
+                startRadius: 10,
+                endRadius: 155
+            )
+            .frame(height: 210)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("预估续航 \(v.rangeKm) km")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    if v.isCharging {
-                        let remain = appState.estimatedChargeRemainMinutes
-                        Text(remain.map { "充电中 · 约 \($0) 分钟充满" } ?? "正在充电…")
-                            .font(.caption)
-                            .foregroundStyle(ZeehoTheme.blue)
-                    } else if let seat = v.isSeatClosed {
-                        Text(seat ? "坐垫已合拢" : "坐垫未关")
-                            .font(.caption)
-                            .foregroundStyle(seat ? .secondary : ZeehoTheme.amber)
-                    }
-                }
-                Spacer()
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.16))
-                    Capsule()
-                        .fill(ZeehoTheme.socColor(v.soc))
-                        .frame(width: max(8, geo.size.width * CGFloat(max(0, min(100, v.soc))) / 100.0))
-                }
-            }
-            .frame(height: 7)
-
-            HStack {
-                Button {
-                    Task { await appState.toggleLiveActivityPin() }
-                } label: {
-                    Label(liveActivity.isRunning ? "灵动岛运行中" : "固定到灵动岛", systemImage: liveActivity.isRunning ? "bolt.circle.fill" : "pin")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(liveActivity.isRunning ? ZeehoTheme.blue : .secondary)
-                }
-                Spacer()
-                if let at = appState.lastUpdatedAt {
-                    Text("更新于 \(at.formatted(date: .omitted, time: .shortened))")
+            if let imgData = appState.customVehicleImageData, let uiImg = UIImage(data: imgData) {
+                Image(uiImage: uiImg)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 190)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.horizontal, 24)
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "scooter")
+                        .font(.system(size: 86, weight: .light))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [.primary, ZeehoTheme.cyan.opacity(0.85)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Text("AE3 Pro · 可在「设置 → 车辆图片」导入爱车实拍图")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
+
+            // 左下角 4G 信号 + 右下角座桶状态
+            VStack {
+                Spacer()
+                HStack {
+                    HStack(spacing: 4) {
+                        Text("4G")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "cellularbars")
+                            .font(.subheadline)
+                            .foregroundStyle(v.isOnline ? .primary : .secondary.opacity(0.4))
+                    }
+                    Spacer()
+                    if let seatClosed = v.isSeatClosed {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(seatClosed ? ZeehoTheme.green : ZeehoTheme.amber)
+                                .frame(width: 7, height: 7)
+                            Text(seatClosed ? "座桶已关" : "座桶未关")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 6)
+            }
+            .frame(height: 210)
         }
-        .dashboardCard()
     }
 
-    private func remoteControlBar(_ v: Vehicle) -> some View {
-        HStack(spacing: 10) {
-            actionPill(
-                title: v.isLocked ? "开机" : "关机",
-                icon: v.isLocked ? "lock.open.fill" : "lock.fill",
-                tint: v.isLocked ? ZeehoTheme.blue : ZeehoTheme.amber
-            ) {
-                await appState.executeControl(v.isLocked ? .unlock : .lock, label: v.isLocked ? "开机" : "关机")
-            }
+    // MARK: - 3. 1:1 复刻 Z-Link 0.8.24 五键横排快捷控车栏（寻车 / 鸣笛 / 座桶 / 导航 / 开锁）
 
-            actionPill(title: "开坐垫", icon: "chevron.up.square.fill", tint: ZeehoTheme.blue) {
-                await appState.executeControl(.openSeat, label: "开坐垫")
+    private func fiveIconActionBar(_ v: Vehicle) -> some View {
+        HStack(spacing: 0) {
+            fiveBarButton(title: "寻车", icon: "lightbulb.max.fill", tint: .primary) {
+                await appState.executeControl(.findFlash, label: "寻车")
             }
-
-            actionPill(title: "闪灯", icon: "lightbulb.max.fill", tint: ZeehoTheme.amber) {
-                await appState.executeControl(.findFlash, label: "闪灯")
-            }
-
-            actionPill(title: "鸣笛", icon: "speaker.wave.3.fill", tint: ZeehoTheme.red) {
+            fiveBarButton(title: "鸣笛", icon: "megaphone.fill", tint: .primary) {
                 await appState.executeControl(.findHorn, label: "鸣笛")
             }
+            fiveBarButton(title: "座桶", icon: "archivebox.fill", tint: .primary) {
+                await appState.executeControl(.openSeat, label: "座桶")
+            }
+            Button {
+                showNavi = true
+            } label: {
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.primary)
+                        .frame(height: 28)
+                    Text("导航")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            fiveBarButton(
+                title: v.isLocked ? "开锁" : "上锁",
+                icon: v.isLocked ? "lock.fill" : "lock.open.fill",
+                tint: ZeehoTheme.blue
+            ) {
+                await appState.executeControl(v.isLocked ? .unlock : .lock, label: v.isLocked ? "开锁" : "上锁")
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
     }
 
-    private func actionPill(title: String, icon: String, tint: Color, action: @escaping () async -> Void) -> some View {
+    private func fiveBarButton(title: String, icon: String, tint: Color, action: @escaping () async -> Void) -> some View {
         let isBusy = appState.busyControlLabel == title
         return Button {
             Task { await action() }
         } label: {
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 if isBusy {
-                    ProgressView().frame(height: 20)
+                    ProgressView().frame(height: 28)
                 } else {
                     Image(systemName: icon)
-                        .font(.title3)
+                        .font(.system(size: 24))
                         .foregroundStyle(tint)
-                        .frame(height: 20)
+                        .frame(height: 28)
                 }
                 Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 13)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(ZeehoTheme.card)
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ZeehoTheme.border, lineWidth: 0.6))
-            )
         }
         .disabled(appState.busyControlLabel != nil)
     }
 
-    /// Z-Link 风格分组功能入口：蓝牙钥匙 / 高德电动车导航 / 每日签到与积分
-    private func quickFeatureCards(_ v: Vehicle) -> some View {
+    // MARK: - 4. Tesla / Z-Link 极简垂直功能清单
+
+    private func teslaStyleList(_ v: Vehicle) -> some View {
         let signIn = appState.pointsDashboard.signIn
+        let totalKm = appState.corrected(v.totalMileageKm)
+        let monthKm = appState.corrected(appState.rideSummary.monthMileageKm)
+        let tireText: String = {
+            if let t = appState.tireStatus, t.hasAnyValue {
+                let f = t.frontBar.map { String(format: "%.1f", $0) } ?? "-"
+                let r = t.rearBar.map { String(format: "%.1f", $0) } ?? "-"
+                return "前 \(f) / 后 \(r) Bar"
+            }
+            return "无胎压传感器"
+        }()
+
         return VStack(spacing: 0) {
-            NavigationLink {
-                BLEAndBMSView()
-            } label: {
-                featureRow(
-                    icon: "key.radiowaves.forward.fill",
-                    iconColor: ZeehoTheme.blue,
-                    title: "蓝牙钥匙（AE3 Pro 双蓝牙）",
-                    subtitle: ble.isAuthenticated
-                        ? "已连接 \(ble.connectedDevice?.name ?? "车机") · 认证通过"
-                        : "支持 ZEEHOK1 / ZEEHOK2 切换与 5 步绑定",
-                    badgeText: ble.isAuthenticated ? "已就绪" : nil,
-                    badgeColor: ZeehoTheme.green
+            // 投屏状态
+            listRow(
+                icon: "airplayvideo",
+                title: "投屏",
+                subtitle: "AE3 Pro 6.2 寸仪表 · 1024×600",
+                trailing: (cast.heartbeat?.isFresh == true && cast.heartbeat?.isActive == true) ? "投屏中" : "未投屏",
+                showChevron: false
+            )
+
+            // 蓝牙钥匙（AE3 Pro 双蓝牙）
+            Button { showBLEKey = true } label: {
+                listRow(
+                    icon: "key.radiowaves.forward",
+                    title: "蓝牙钥匙",
+                    subtitle: ble.connectedDevice?.name ?? "ZEEHOK1 / ZEEHOK2 双蓝牙认证",
+                    trailing: ble.isAuthenticated ? "已就绪" : "未连接",
+                    trailingColor: ble.isAuthenticated ? ZeehoTheme.green : .secondary
                 )
             }
 
-            Divider().padding(.leading, 52)
-
-            NavigationLink {
-                AmapNavigationView()
-            } label: {
-                featureRow(
-                    icon: "location.north.line.fill",
-                    iconColor: ZeehoTheme.green,
-                    title: "高德自绘导航（电动车）",
-                    subtitle: navi.isNavigating
-                        ? "正在前往 \(navi.activePlan?.destinationName ?? "")"
-                        : (navi.hasKey ? "高德 Key 已配置，支持语音与 6.2 寸仪表宽屏模式" : "使用你的高德 Web 服务 Key 规划电动车路线"),
-                    badgeText: navi.isNavigating ? "导航中" : nil,
-                    badgeColor: ZeehoTheme.blue
-                )
-            }
-
-            Divider().padding(.leading, 52)
-
-            NavigationLink {
-                CheckInPointsView()
-            } label: {
-                featureRow(
+            // 每日签到与积分
+            Button { showSignIn = true } label: {
+                listRow(
                     icon: "calendar.badge.checkmark",
-                    iconColor: ZeehoTheme.amber,
-                    title: "每日签到与积分",
-                    subtitle: "可用 \(appState.pointsDashboard.totalPoints) 积分 · 连续签到 \(signIn.continueDays) 天",
-                    badgeText: signIn.signedToday ? "今日已签" : "待签到",
-                    badgeColor: signIn.signedToday ? ZeehoTheme.green : ZeehoTheme.amber
+                    title: "每日签到",
+                    subtitle: "连签 \(signIn.continueDays) 天 · 可用 \(appState.pointsDashboard.totalPoints) 积分",
+                    trailing: signIn.signedToday ? "今日已签" : "去签到",
+                    trailingColor: signIn.signedToday ? ZeehoTheme.green : ZeehoTheme.amber
                 )
             }
+
+            // 电池
+            Button { showBatterySheet = true } label: {
+                listRow(
+                    icon: "bolt.fill",
+                    title: "电池",
+                    subtitle: v.isCharging
+                        ? (appState.estimatedChargeRemainMinutes.map { "充电中 · 约 \($0) 分钟充满" } ?? "充电中")
+                        : (bms.reading.map { String(format: "ANT 20S 压差 %dmV", $0.cellDeltaMv ?? 0) } ?? "点击查看电池与充电详情"),
+                    trailing: v.voltage.map { String(format: "%.1f V", $0) } ?? (bms.reading.map { String(format: "%.1f V", $0.voltageV) } ?? "-- V")
+                )
+            }
+
+            // 轮胎
+            listRow(
+                icon: "circle.dashed",
+                title: "轮胎",
+                subtitle: appState.tireCorrectionEnabled ? "已开启 \(appState.rearTireSpec.rawValue) 修正" : nil,
+                trailing: tireText,
+                showChevron: false
+            )
+
+            // 行程汇总
+            listRow(
+                icon: "road.lanes",
+                title: "行程",
+                subtitle: nil,
+                trailing: String(format: "%.1f km · 本月 %.0f km", totalKm, monthKm),
+                showChevron: false
+            )
+
+            // 位置
+            listRow(
+                icon: "location.fill",
+                title: "位置",
+                subtitle: v.address ?? "等待车辆上报定位",
+                trailing: nil,
+                showChevron: false
+            )
+
+            // 电池温度
+            listRow(
+                icon: "thermometer.medium",
+                title: "电池温度",
+                subtitle: nil,
+                trailing: v.batteryTempC.map { String(format: "%.0f ℃", $0) } ?? (bms.reading?.maxTempC.map { String(format: "%.0f ℃", $0) } ?? "-- ℃"),
+                showChevron: false
+            )
         }
-        .dashboardCard(padding: 4)
     }
 
-    private func featureRow(icon: String, iconColor: Color, title: String, subtitle: String, badgeText: String?, badgeColor: Color) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(iconColor.opacity(0.14))
-                    .frame(width: 36, height: 36)
-                Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(iconColor)
-            }
-            VStack(alignment: .leading, spacing: 2) {
+    private func listRow(
+        icon: String,
+        title: String,
+        subtitle: String?,
+        trailing: String?,
+        trailingColor: Color = .secondary,
+        showChevron: Bool = true
+    ) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: icon)
+                .font(.system(size: 19))
+                .foregroundStyle(.secondary)
+                .frame(width: 26)
+
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let trailing {
+                Text(trailing)
+                    .font(.subheadline)
+                    .foregroundStyle(trailingColor)
                     .lineLimit(1)
             }
-            Spacer()
-            if let badgeText {
-                StatusPill(text: badgeText, color: badgeColor)
+
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 15)
+        .contentShape(Rectangle())
     }
 
-    private func metricsGrid(_ v: Vehicle) -> some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            MetricTile(
-                title: "电池电压",
-                value: v.voltage.map { String(format: "%.1f", $0) } ?? "--",
-                unit: "V",
-                accent: ZeehoTheme.blue
-            )
-            MetricTile(
-                title: "实时功率",
-                value: v.powerW.map { String(format: "%.0f", abs($0)) } ?? "--",
-                unit: v.current.map { String(format: "W · %.1fA", $0) } ?? "W",
-                accent: v.isCharging ? ZeehoTheme.green : .primary
-            )
-            MetricTile(
-                title: "总行驶里程",
-                value: String(format: "%.1f", v.totalMileageKm),
-                unit: "km"
-            )
-            MetricTile(
-                title: "电池温度",
-                value: v.batteryTempC.map { String(format: "%.0f", $0) } ?? "--",
-                unit: "℃"
-            )
+    private func batteryIcon(for soc: Int) -> String {
+        switch soc {
+        case 85...100: return "battery.100"
+        case 60..<85: return "battery.75"
+        case 35..<60: return "battery.50"
+        case 15..<35: return "battery.25"
+        default: return "battery.0"
         }
     }
 
-    private func tireAndLocationCard(_ v: Vehicle) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let tire = appState.tireStatus, tire.hasAnyValue {
-                HStack(spacing: 10) {
-                    MetricTile(
-                        title: "前轮胎压",
-                        value: tire.frontBar.map { String(format: "%.2f", $0) } ?? "--",
-                        unit: tire.frontTempC.map { String(format: "Bar · %.0f℃", $0) } ?? "Bar",
-                        accent: ZeehoTheme.blue
-                    )
-                    MetricTile(
-                        title: "后轮胎压",
-                        value: tire.rearBar.map { String(format: "%.2f", $0) } ?? "--",
-                        unit: tire.rearTempC.map { String(format: "Bar · %.0f℃", $0) } ?? "Bar",
-                        accent: ZeehoTheme.blue
-                    )
-                }
-            }
-            if let addr = v.address, !addr.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "mappin.and.ellipse")
-                        .foregroundStyle(ZeehoTheme.blue)
-                    Text(addr)
-                        .font(.footnote)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Spacer()
-                }
-            }
-        }
-        .dashboardCard()
-    }
-
-    private var emptyVehicleCard: some View {
-        VStack(spacing: 12) {
+    private var emptyVehicleView: some View {
+        VStack(spacing: 14) {
             Image(systemName: "scooter")
-                .font(.system(size: 40))
+                .font(.system(size: 46))
                 .foregroundStyle(.secondary)
             Text(appState.errorMessage ?? "当前账号下未读取到已绑定车辆")
                 .font(.subheadline)
@@ -358,8 +458,54 @@ struct HomeDashboardView: View {
             .buttonStyle(.borderedProminent)
             .tint(ZeehoTheme.blue)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .dashboardCard()
+        .padding(.top, 90)
+        .padding(.horizontal, 24)
+    }
+}
+
+/// 电池详情弹窗（点击主页「电池」行打开）
+private struct BatteryDetailSheet: View {
+    let vehicle: Vehicle
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject private var bms = AntBMSManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        MetricTile(title: "当前电量", value: "\(vehicle.soc)", unit: "%", accent: ZeehoTheme.socColor(vehicle.soc))
+                        MetricTile(title: "预估续航", value: "\(vehicle.rangeKm)", unit: "km", accent: ZeehoTheme.blue)
+                        MetricTile(title: "云端电压", value: vehicle.voltage.map { String(format: "%.1f", $0) } ?? "--", unit: "V")
+                        MetricTile(title: "实时功率", value: vehicle.powerW.map { String(format: "%.0f", abs($0)) } ?? "--", unit: "W")
+                        MetricTile(title: "电池温度", value: vehicle.batteryTempC.map { String(format: "%.0f", $0) } ?? "--", unit: "℃")
+                        MetricTile(title: "预计充满", value: appState.estimatedChargeRemainMinutes.map { "\($0)" } ?? "--", unit: "分钟")
+                    }
+                    .dashboardCard()
+
+                    if let r = bms.reading {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("ANT 保护板实测（\(r.cellCount) 串）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                MetricTile(title: "总压", value: String(format: "%.2f", r.voltageV), unit: "V", accent: ZeehoTheme.cyan)
+                                MetricTile(title: "电流", value: String(format: "%.1f", r.currentA), unit: "A")
+                                MetricTile(title: "压差", value: r.cellDeltaMv.map { "\($0)" } ?? "--", unit: "mV", accent: (r.cellDeltaMv ?? 0) > 50 ? ZeehoTheme.amber : ZeehoTheme.green)
+                            }
+                        }
+                        .dashboardCard()
+                    }
+                }
+                .padding(16)
+            }
+            .background(ZeehoTheme.bg.ignoresSafeArea())
+            .navigationTitle("电池详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+            }
+        }
     }
 }

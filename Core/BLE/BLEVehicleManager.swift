@@ -100,10 +100,26 @@ final class BLEVehicleManager: NSObject, ObservableObject {
     }
 
     func updateVehicleCredentials(vehicle: Vehicle?) {
-        activeVin = vehicle?.vinNo ?? ""
-        activeEncryptValue = overrideEncryptValue.isEmpty ? (vehicle?.bleEncryptValue ?? "") : overrideEncryptValue
-        activeAesKey = overrideAesKey.isEmpty ? (vehicle?.bleAesKey ?? "") : overrideAesKey
-        activeIsGen3 = vehicle?.inductiveUnlock3Flag ?? true
+        guard let vehicle else { return }
+        activeVin = vehicle.vinNo
+        let enc = overrideEncryptValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = overrideAesKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !enc.isEmpty {
+            activeEncryptValue = enc
+        } else if let vEnc = vehicle.bleEncryptValue, !vEnc.isEmpty {
+            activeEncryptValue = vEnc
+        }
+        if !key.isEmpty {
+            activeAesKey = key
+        } else if let vKey = vehicle.bleAesKey, !vKey.isEmpty {
+            activeAesKey = vKey
+        }
+        activeIsGen3 = vehicle.inductiveUnlock3Flag
+        if !activeEncryptValue.isEmpty, !activeAesKey.isEmpty {
+            DiagnosticsStore.log("BLE", "已加载云端认证材料（encryptValue=\(activeEncryptValue.count)字符, key=\(activeAesKey.count)字符, gen3=\(activeIsGen3)）", level: .ok)
+        } else {
+            DiagnosticsStore.log("BLE", "当前车辆暂未解析到 encryptInfo（encryptValue=\(activeEncryptValue.count), key=\(activeAesKey.count)）", level: .warn)
+        }
     }
 
     func startScan(includeAll: Bool = false) {
@@ -189,14 +205,17 @@ final class BLEVehicleManager: NSObject, ObservableObject {
         }
 
         isAuthenticated = false
+        lastFailureMessage = nil
         phase = .authenticating
         statusMessage = "发送 0x5A 认证起始帧…"
 
-        let rawEncrypt = Data(activeEncryptValue.utf8)
+        // 关键修复：云端 encryptInfo.encryptValue 是 128 字符十六进制串，需解码为 64 字节原始二进制发送
+        let cleanEnc = activeEncryptValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEncrypt = Data(hexString: cleanEnc) ?? Data(cleanEnc.utf8)
         let pb = BikeFrameCodec.encodeBytesField(number: 1, value: rawEncrypt)
         let frame = BikeFrameCodec.encode(command: BikeFrameCodec.Cmd.authStart, payload: pb)
         sendFrame(frame, to: writeChar)
-        DiagnosticsStore.log("BLE", "TX 0x5A (\(frame.count)B)")
+        DiagnosticsStore.log("BLE", "TX 0x5A (rawEncrypt=\(rawEncrypt.count)B, frame=\(frame.count)B)")
     }
 
     /// 一键执行蓝牙钥匙登记（0x77 → 0xF7 → 可选 0x78 → 云端 airLock/save）
@@ -479,6 +498,22 @@ extension BLEVehicleManager: CBPeripheralDelegate {
                 self.statusMessage = "通道就绪，准备发起认证…"
                 if !self.activeEncryptValue.isEmpty, !self.activeAesKey.isEmpty {
                     self.startAuthentication(vehicle: nil)
+                } else {
+                    DiagnosticsStore.log("BLE", "通道已就绪但缺少云端 encryptInfo，尝试在线拉取 vehicleHomePage…", level: .warn)
+                    Task {
+                        if !self.activeVin.isEmpty,
+                           let detail = try? await ZeehoAPIClient.shared.fetchVehicleDetail(vin: self.activeVin) {
+                            self.updateVehicleCredentials(vehicle: detail)
+                        }
+                        if !self.activeEncryptValue.isEmpty, !self.activeAesKey.isEmpty {
+                            self.startAuthentication(vehicle: nil)
+                        } else {
+                            self.phase = .failed
+                            self.lastFailureMessage = "云端未返回 encryptInfo，请回到车辆页下拉刷新后再连蓝牙"
+                            self.statusMessage = self.lastFailureMessage ?? ""
+                            DiagnosticsStore.log("BLE", "在线补拉 encryptInfo 仍为空，中止 0x5A", level: .error)
+                        }
+                    }
                 }
             }
         }

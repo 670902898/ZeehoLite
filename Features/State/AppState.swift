@@ -8,16 +8,33 @@ final class AppState: ObservableObject {
     static let shared = AppState()
 
     enum AppearanceMode: String, CaseIterable, Identifiable {
+        case dark = "默认纯黑"
+        case light = "浅色"
         case system = "跟随系统"
-        case light = "浅色（Z-Link 风格）"
-        case dark = "深色"
 
         var id: String { rawValue }
         var colorScheme: ColorScheme? {
             switch self {
-            case .system: return nil
-            case .light: return .light
             case .dark: return .dark
+            case .light: return .light
+            case .system: return nil
+            }
+        }
+    }
+
+    enum RearTireSpec: String, CaseIterable, Identifiable {
+        case stock90_90_10 = "90/90-10 · 原厂"
+        case mod100_90_10 = "100/90-10 · +6.8%"
+        case mod110_80_10 = "110/80-10 · +4.2%"
+        case mod100_80_10 = "100/80-10 · +3.4%"
+
+        var id: String { rawValue }
+        var factor: Double {
+            switch self {
+            case .stock90_90_10: return 1.0
+            case .mod100_90_10: return 1.068
+            case .mod110_80_10: return 1.042
+            case .mod100_80_10: return 1.034
             }
         }
     }
@@ -25,6 +42,13 @@ final class AppState: ObservableObject {
     @Published var appearanceMode: AppearanceMode {
         didSet { UserDefaults.standard.set(appearanceMode.rawValue, forKey: appearanceKey) }
     }
+    @Published var rearTireSpec: RearTireSpec {
+        didSet { UserDefaults.standard.set(rearTireSpec.rawValue, forKey: rearTireKey) }
+    }
+    @Published var tireCorrectionEnabled: Bool {
+        didSet { UserDefaults.standard.set(tireCorrectionEnabled, forKey: tireCorrKey) }
+    }
+    @Published var customVehicleImageData: Data?
     @Published var isLoggedIn: Bool
     @Published var vehicles: [Vehicle] = []
     @Published var selectedVin: String? {
@@ -52,13 +76,48 @@ final class AppState: ObservableObject {
 
     private let api = ZeehoAPIClient.shared
     private let selectedVinKey = "zeeholite.selectedVin.v1"
-    private let appearanceKey = "zeeholite.appearance.v1"
+    private let appearanceKey = "zeeholite.appearance.v2"
+    private let rearTireKey = "zeeholite.rearTire.v1"
+    private let tireCorrKey = "zeeholite.tireCorrection.v1"
 
     private init() {
         let savedMode = UserDefaults.standard.string(forKey: appearanceKey)
-        self.appearanceMode = AppearanceMode(rawValue: savedMode ?? "") ?? .system
+        self.appearanceMode = AppearanceMode(rawValue: savedMode ?? "") ?? .dark
+        let savedTire = UserDefaults.standard.string(forKey: rearTireKey)
+        self.rearTireSpec = RearTireSpec(rawValue: savedTire ?? "") ?? .stock90_90_10
+        self.tireCorrectionEnabled = UserDefaults.standard.bool(forKey: tireCorrKey)
         self.isLoggedIn = api.isLoggedIn
         self.selectedVin = UserDefaults.standard.string(forKey: selectedVinKey)
+        self.customVehicleImageData = Self.loadVehicleImageData()
+    }
+
+    /// 行程与速度修正倍率（如后轮改装 100/90-10 时为 1.068）
+    var mileageCorrectionFactor: Double {
+        tireCorrectionEnabled ? rearTireSpec.factor : 1.0
+    }
+
+    func corrected(_ rawValue: Double) -> Double {
+        rawValue * mileageCorrectionFactor
+    }
+
+    func saveCustomVehicleImage(_ data: Data?) {
+        customVehicleImageData = data
+        guard let url = Self.vehicleImageFileURL() else { return }
+        if let data {
+            try? data.write(to: url, options: [.atomic])
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func vehicleImageFileURL() -> URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("custom_vehicle_hero.jpg")
+    }
+
+    private static func loadVehicleImageData() -> Data? {
+        guard let url = vehicleImageFileURL() else { return nil }
+        return try? Data(contentsOf: url)
     }
 
     var selectedVehicle: Vehicle? {

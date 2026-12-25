@@ -207,9 +207,17 @@ final class ZeehoAPIClient {
             }
         }
         if let v2Data = Self.unwrapDict(v2Res?["data"]) {
-            mergedJSON.merge(v2Data) { _, new in new }
+            // 仅用 v2 的非空有效值覆盖，避免 null 冲掉 v1 里的 encryptInfo / address
+            for (k, v) in v2Data where !(v is NSNull) {
+                if let str = v as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                mergedJSON[k] = v
+            }
         }
-        return Vehicle(json: mergedJSON)
+        let parsed = Vehicle(json: mergedJSON)
+        if let p = parsed {
+            DiagnosticsStore.log("NET", "vehicleHomePage 解析完成：SOC=\(p.soc)% 续航=\(p.rangeKm)km encryptInfo=\(p.bleEncryptValue != nil ? "有" : "无")")
+        }
+        return parsed
     }
 
     func fetchBatteryInfo(vin: String) async throws -> BatteryStatus? {
@@ -628,7 +636,7 @@ final class ZeehoAPIClient {
         return stats
     }
 
-    func fetchRideTracks(vin: String, monthDate: Date = Date(), page: Int = 1, pageSize: Int = 30) async throws -> [RideTrack] {
+    func fetchRideTracks(vin: String, monthDate: Date = Date(), page: Int = 1, pageSize: Int = 100) async throws -> [RideTrack] {
         let cal = Calendar.current
         var comps = cal.dateComponents([.year, .month], from: monthDate)
         comps.day = 1
@@ -945,14 +953,16 @@ final class ZeehoAPIClient {
 
             let startRaw = JSONValue.string(row["startTime"] ?? row["beginTime"]) ?? ""
             let endRaw = JSONValue.string(row["endTime"] ?? row["finishTime"])
-            let dayKey = JSONValue.string(row["_groupDay"] ?? row["dayTime"]) ?? String(startRaw.prefix(10))
+            let rawDayKey = JSONValue.string(row["_groupDay"] ?? row["dayTime"]) ?? String(startRaw.prefix(10))
+            let dayKey = String(rawDayKey.replacingOccurrences(of: "-", with: ".").prefix(10))
             let peak = JSONValue.double(row["maxSpeed"] ?? row["highestSpeed"]) ?? points.map(\.speedKph).max()
-            let avg: Double? = (mins > 0 && km > 0) ? (km / (Double(mins) / 60.0)) : nil
+            let avg: Double? = JSONValue.double(row["averageSpeed"] ?? row["avgSpeed"])
+                ?? ((mins > 0 && km > 0) ? (km / (Double(mins) / 60.0)) : nil)
             let socUsed = JSONValue.double(row["socConsumption"] ?? row["consumeSoc"] ?? row["socUsed"])
 
             return RideTrack(
                 id: JSONValue.string(row["rideId"] ?? row["id"]) ?? "ride-\(index)-\(startRaw)",
-                dayKey: dayKey.replacingOccurrences(of: "-", with: "."),
+                dayKey: dayKey,
                 startTimeText: startRaw,
                 endTimeText: endRaw,
                 mileageKm: km,
