@@ -207,7 +207,7 @@ struct HomeDashboardView: View {
                             .foregroundStyle(.secondary)
                         Image(systemName: "cellularbars")
                             .font(.subheadline)
-                            .foregroundStyle(v.isOnline ? .primary : .secondary.opacity(0.4))
+                            .foregroundStyle(v.isOnline ? Color.primary : Color.secondary.opacity(0.4))
                     }
                     Spacer()
                     if let seatClosed = v.isSeatClosed {

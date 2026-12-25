@@ -117,7 +117,7 @@ struct RideAndLedgerView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isCurrentMonth ? .secondary.opacity(0.4) : .primary)
+                    .foregroundStyle(isCurrentMonth ? Color.secondary.opacity(0.4) : Color.primary)
                     .frame(width: 36, height: 36)
                     .background(Circle().fill(ZeehoTheme.card))
             }
