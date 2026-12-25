@@ -32,28 +32,10 @@ private struct RootContainerView: View {
     var body: some View {
         ZStack(alignment: .top) {
             if appState.isLoggedIn {
-                // 1:1 复刻 Z-Link 四底栏布局：车辆 / 行程 / 参数 / 设置
-                TabView(selection: $selectedTab) {
-                    HomeDashboardView()
-                        .tabItem { Label("车辆", systemImage: "scooter") }
-                        .tag(0)
-
-                    RideAndLedgerView()
-                        .tabItem { Label("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
-                        .tag(1)
-
-                    ParametersHubView()
-                        .tabItem { Label("参数", systemImage: "square.grid.2x2") }
-                        .tag(2)
-
-                    CastAndSettingsView()
-                        .tabItem { Label("设置", systemImage: "gearshape") }
-                        .tag(3)
-                }
-                .tint(ZeehoTheme.blue)
-                .task {
-                    await appState.bootstrap()
-                }
+                mainTabs
+                    .task {
+                        await appState.bootstrap()
+                    }
             } else {
                 LoginView()
             }
@@ -76,5 +58,55 @@ private struct RootContainerView: View {
             }
         }
         .animation(.spring(duration: 0.28), value: appState.toastMessage)
+    }
+
+    /// 1:1 复刻 Z-Link 四底栏布局：在 iOS 26/27 上启用原生 Liquid Glass 悬浮胶囊底栏与下滑自动收起
+    @ViewBuilder
+    private var mainTabs: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            TabView(selection: $selectedTab) {
+                Tab("车辆", systemImage: "scooter", value: 0) {
+                    HomeDashboardView()
+                }
+                Tab("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath", value: 1) {
+                    RideAndLedgerView()
+                }
+                Tab("参数", systemImage: "square.grid.2x2", value: 2) {
+                    ParametersHubView()
+                }
+                Tab("设置", systemImage: "gearshape.fill", value: 3) {
+                    CastAndSettingsView()
+                }
+            }
+            .tabBarMinimizeBehavior(.onScrollDown)
+            .tint(ZeehoTheme.blue)
+        } else {
+            legacyTabs
+        }
+        #else
+        legacyTabs
+        #endif
+    }
+
+    private var legacyTabs: some View {
+        TabView(selection: $selectedTab) {
+            HomeDashboardView()
+                .tabItem { Label("车辆", systemImage: "scooter") }
+                .tag(0)
+
+            RideAndLedgerView()
+                .tabItem { Label("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
+                .tag(1)
+
+            ParametersHubView()
+                .tabItem { Label("参数", systemImage: "square.grid.2x2") }
+                .tag(2)
+
+            CastAndSettingsView()
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                .tag(3)
+        }
+        .tint(ZeehoTheme.blue)
     }
 }

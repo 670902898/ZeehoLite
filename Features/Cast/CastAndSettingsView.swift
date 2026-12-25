@@ -34,7 +34,7 @@ struct CastAndSettingsView: View {
                 .padding(.bottom, 32)
             }
             .background(ZeehoTheme.bg.ignoresSafeArea())
-            .navigationBarHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 amapKeyDraft = navi.amapKey
                 cast.startMonitoring()

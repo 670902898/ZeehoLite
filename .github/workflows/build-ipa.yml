@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
@@ -39,8 +39,32 @@ jobs:
           mv "$RUNNER_TEMP/repo"/* "$GITHUB_WORKSPACE"/
           git log -1 --oneline
 
-      - name: 查看 Xcode 环境
+      - name: 自动切换最新 Xcode (iOS 26/27 SDK，启用原生 Liquid Glass 导航栏)
         run: |
+          LATEST_XCODE=$(python3 - <<'PY'
+          import glob, os, plistlib, re, sys
+          found = []
+          for app in glob.glob("/Applications/Xcode*.app"):
+              vp = os.path.join(app, "Contents", "version.plist")
+              if not os.path.exists(vp):
+                  continue
+              try:
+                  ver = plistlib.loads(open(vp, "rb").read()).get("CFBundleShortVersionString", "0")
+                  nums = tuple(int(x) for x in re.findall(r"\d+", ver))
+                  found.append((nums, ver, app))
+              except Exception:
+                  pass
+          found.sort(reverse=True)
+          for _, ver, app in found:
+              print(f"Detected Xcode {ver}: {app}", file=sys.stderr)
+          if found:
+              print(found[0][2])
+          PY
+          )
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting newest Xcode: $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 

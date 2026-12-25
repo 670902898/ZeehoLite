@@ -44,7 +44,7 @@ struct HomeDashboardView: View {
                 await appState.refreshVehicleData()
                 await appState.refreshPoints()
             }
-            .navigationBarHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $showBLEKey) {
                 BLEAndBMSView()
             }
@@ -295,7 +295,8 @@ struct HomeDashboardView: View {
     private func teslaStyleList(_ v: Vehicle) -> some View {
         let signIn = appState.pointsDashboard.signIn
         let totalKm = appState.corrected(v.totalMileageKm)
-        let monthKm = appState.corrected(appState.rideSummary.monthMileageKm)
+        let rawMonthKm = max(appState.rideSummary.monthMileageKm, appState.rideTracks.reduce(0) { $0 + $1.mileageKm })
+        let monthKm = appState.corrected(rawMonthKm)
         let tireText: String = {
             if let t = appState.tireStatus, t.hasAnyValue {
                 let f = t.frontBar.map { String(format: "%.1f", $0) } ?? "-"

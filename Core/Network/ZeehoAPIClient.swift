@@ -608,9 +608,10 @@ final class ZeehoAPIClient {
 
         async let homeTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/homeRideInfo", query: ["vinNo": vin], body: nil)
         async let dayTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideDayInfo", query: ["date": dottedDay, "vinNo": vin], body: nil)
+        async let monthDaysTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideMonthInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil)
         async let monthTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/myRideInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil)
 
-        let (homeRes, dayRes, monthRes) = await (homeTask, dayTask, monthTask)
+        let (homeRes, dayRes, monthDaysRes, monthRes) = await (homeTask, dayTask, monthDaysTask, monthTask)
 
         if let home = Self.unwrapDict(homeRes?["data"]) {
             stats.todayMileageKm = JSONValue.double(home["rideMileageDay"]) ?? 0
@@ -627,16 +628,43 @@ final class ZeehoAPIClient {
             stats.brakeTimes = JSONValue.int(day["brakesTimesDay"] ?? day["brakesTimes"]) ?? stats.brakeTimes
             stats.bendTimes = JSONValue.int(day["bendingTimesDay"] ?? day["bendingTimes"]) ?? stats.bendTimes
         }
-        if let month = Self.unwrapDict(monthRes?["data"]) {
-            stats.monthMileageKm = JSONValue.double(month["rideMileageMonth"] ?? month["rideMileage"] ?? month["totalMileage"]) ?? 0
-            stats.monthMinutes = JSONValue.int(month["ridingTimeMonthUnitMinute"] ?? month["ridingTimeUnitMinute"]) ?? 0
-            stats.monthRideDays = JSONValue.int(month["rideDays"] ?? month["ridingDays"]) ?? 0
-            stats.monthMaxSpeedKph = JSONValue.double(month["maxSpeedMonth"] ?? month["maxSpeed"]) ?? 0
+
+        // 解析 rideMonthInfo 按日数组汇总整月里程与骑行天数（避免把数组只取 first 导致只剩 1 号）
+        let dayRows = Self.unwrapRowArray(monthDaysRes?["data"])
+        if !dayRows.isEmpty {
+            var kmSum = 0.0
+            var minSum = 0
+            var days = Set<String>()
+            for row in dayRows {
+                let km = JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0
+                let mins = JSONValue.int(row["ridingTimeUnitMinute"] ?? row["ridingTimeDayUnitMinute"]) ?? 0
+                let dt = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) ?? ""
+                kmSum += km
+                minSum += mins
+                if !dt.isEmpty && (km > 0 || mins > 0) { days.insert(dt) }
+            }
+            if kmSum > 0 { stats.monthMileageKm = kmSum }
+            if minSum > 0 { stats.monthMinutes = minSum }
+            if !days.isEmpty { stats.monthRideDays = days.count }
+        }
+
+        if let month = monthRes?["data"] as? [String: Any] {
+            if let km = JSONValue.double(month["rideMileageMonth"] ?? month["rideMileage"] ?? month["totalMileage"]), km > stats.monthMileageKm {
+                stats.monthMileageKm = km
+            }
+            if let mins = JSONValue.int(month["ridingTimeMonthUnitMinute"] ?? month["ridingTimeUnitMinute"]), mins > stats.monthMinutes {
+                stats.monthMinutes = mins
+            }
+            if let d = JSONValue.int(month["rideDays"] ?? month["ridingDays"]), d > stats.monthRideDays {
+                stats.monthRideDays = d
+            }
+            stats.monthMaxSpeedKph = JSONValue.double(month["maxSpeedMonth"] ?? month["maxSpeed"]) ?? stats.monthMaxSpeedKph
         }
         return stats
     }
 
-    func fetchRideTracks(vin: String, monthDate: Date = Date(), page: Int = 1, pageSize: Int = 100) async throws -> [RideTrack] {
+    /// 拉取整月全部行程（ridetrack_v2 按天分组分页，第 1 页常只有 1 号，需自动向后翻页拼齐整月）
+    func fetchRideTracks(vin: String, monthDate: Date = Date(), pageSize: Int = 50) async throws -> [RideTrack] {
         let cal = Calendar.current
         var comps = cal.dateComponents([.year, .month], from: monthDate)
         comps.day = 1
@@ -644,19 +672,93 @@ final class ZeehoAPIClient {
         let nextMonth = cal.date(byAdding: .month, value: 1, to: start) ?? monthDate
         let monthEnd = cal.date(byAdding: .day, value: -1, to: nextMonth) ?? monthDate
         let end = min(monthEnd, Date())
+        let year = cal.component(.year, from: start)
 
-        let query: [String: String] = [
-            "endDateTime": Self.formatDate(end, "yyyy-MM-dd"),
-            "endTime": Self.formatDate(end, "yyyy-MM"),
-            "page": "\(page)",
-            "pageSize": "\(pageSize)",
-            "startDateTime": Self.formatDate(start, "yyyy-MM-dd"),
-            "startTime": Self.formatDate(start, "yyyy-MM"),
-            "vinNo": vin
-        ]
-        let res = try await sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/ridetrack_v2", query: query, body: nil)
-        try requireOK(res, fallback: "读取骑行轨迹失败")
-        return Self.parseRideTracks(res["data"])
+        let startDateStr = Self.formatDate(start, "yyyy-MM-dd")
+        let endDateStr = Self.formatDate(end, "yyyy-MM-dd")
+        let startMonthStr = Self.formatDate(start, "yyyy-MM")
+        let endMonthStr = Self.formatDate(end, "yyyy-MM")
+
+        var all: [RideTrack] = []
+        var seen = Set<String>()
+        var pagesFetched = 0
+        let batchSize = 5
+        let maxPages = 35
+
+        var pageStart = 1
+        outerLoop: while pageStart <= maxPages {
+            let pageEnd = min(pageStart + batchSize - 1, maxPages)
+            let batchResults: [(Int, [RideTrack])] = await withTaskGroup(of: (Int, [RideTrack]?).self) { group in
+                for page in pageStart...pageEnd {
+                    group.addTask {
+                        let query: [String: String] = [
+                            "endDateTime": endDateStr,
+                            "endTime": endMonthStr,
+                            "page": "\(page)",
+                            "pageSize": "\(pageSize)",
+                            "startDateTime": startDateStr,
+                            "startTime": startMonthStr,
+                            "vinNo": vin
+                        ]
+                        var res: [String: Any]?
+                        for attempt in 1...2 {
+                            if let ok = try? await self.sendApp(
+                                method: "GET",
+                                path: "/v1.0/app/cfmotoserverapp/ridetrack_v2",
+                                query: query,
+                                body: nil
+                            ) {
+                                res = ok
+                                break
+                            }
+                            if attempt == 1 {
+                                try? await Task.sleep(nanoseconds: 300_000_000)
+                            }
+                        }
+                        guard let res else {
+                            return (page, nil)
+                        }
+                        let code = Self.codeString(res["code"])
+                        guard code.isEmpty || code == "10000" else {
+                            return (page, nil)
+                        }
+                        return (page, Self.parseRideTracks(res["data"], defaultYear: year))
+                    }
+                }
+                var collected: [(Int, [RideTrack])] = []
+                for await (p, tracks) in group {
+                    if let tracks {
+                        collected.append((p, tracks))
+                    } else {
+                        collected.append((p, []))
+                    }
+                }
+                return collected.sorted { $0.0 < $1.0 }
+            }
+
+            for (_, batch) in batchResults {
+                pagesFetched += 1
+                if batch.isEmpty {
+                    break outerLoop
+                }
+                var added = 0
+                for track in batch where seen.insert(track.id).inserted {
+                    all.append(track)
+                    added += 1
+                }
+                if added == 0 {
+                    break outerLoop
+                }
+            }
+            pageStart += batchSize
+        }
+
+        let uniqueDays = Set(all.map(\.dayKey))
+        DiagnosticsStore.log("RIDE", "\(startMonthStr) 整月行程拉取完成：共 \(all.count) 段 / \(uniqueDays.count) 天（分页 \(pagesFetched) 页）")
+        return all.sorted {
+            if $0.dayKey != $1.dayKey { return $0.dayKey > $1.dayKey }
+            return $0.startTimeText > $1.startTimeText
+        }
     }
 
     // MARK: - 底层传输
@@ -890,6 +992,17 @@ final class ZeehoAPIClient {
         return nil
     }
 
+    static func unwrapRowArray(_ raw: Any?) -> [[String: Any]] {
+        if let arr = raw as? [[String: Any]] { return arr }
+        if let dict = raw as? [String: Any] {
+            return (dict["list"] as? [[String: Any]])
+                ?? (dict["records"] as? [[String: Any]])
+                ?? (dict["dayList"] as? [[String: Any]])
+                ?? []
+        }
+        return []
+    }
+
     private static func extractToken(from raw: Any?) -> String? {
         guard let dict = raw as? [String: Any] else { return nil }
         if let info = dict["tokenInfo"] as? [String: Any],
@@ -919,15 +1032,22 @@ final class ZeehoAPIClient {
         return df.string(from: date)
     }
 
-    private static func parseRideTracks(_ raw: Any?) -> [RideTrack] {
+    private static func parseRideTracks(_ raw: Any?, defaultYear: Int = Calendar.current.component(.year, from: Date())) -> [RideTrack] {
         let groups: [[String: Any]]
         if let arr = raw as? [[String: Any]] {
             groups = arr
+        } else if let mixed = raw as? [Any] {
+            groups = mixed.compactMap { $0 as? [String: Any] }
         } else if let dict = raw as? [String: Any] {
-            groups = (dict["list"] as? [[String: Any]])
+            if let list = (dict["list"] as? [[String: Any]])
                 ?? (dict["records"] as? [[String: Any]])
-                ?? (dict["dayList"] as? [[String: Any]])
-                ?? [dict]
+                ?? (dict["dayList"] as? [[String: Any]]) {
+                groups = list
+            } else if dict["historyList"] != nil || dict["rideId"] != nil || dict["trajectory"] != nil {
+                groups = [dict]
+            } else {
+                groups = dict.keys.compactMap(Int.init).sorted().compactMap { dict["\($0)"] as? [String: Any] }
+            }
         } else {
             groups = []
         }
@@ -935,7 +1055,7 @@ final class ZeehoAPIClient {
         var rows: [[String: Any]] = []
         for group in groups {
             let groupDay = JSONValue.string(group["dayTime"] ?? group["date"]) ?? ""
-            if let list = (group["historyList"] ?? group["rideRocordList"] ?? group["rideList"]) as? [[String: Any]] {
+            if let list = (group["historyList"] ?? group["rideRocordList"] ?? group["rideList"] ?? group["recordList"]) as? [[String: Any]] {
                 for var item in list {
                     if !groupDay.isEmpty { item["_groupDay"] = groupDay }
                     rows.append(item)
@@ -945,7 +1065,7 @@ final class ZeehoAPIClient {
             }
         }
 
-        return rows.enumerated().compactMap { index, row -> RideTrack? in
+        return rows.enumerated().compactMap { _, row -> RideTrack? in
             let points = parseTrajectory(row["trajectory"] as? String)
             let km = JSONValue.double(row["rideMileage"] ?? row["mileage"] ?? row["distance"]) ?? 0
             let mins = JSONValue.int(row["ridingTimeUnitMinute"] ?? row["ridingTimeDayUnitMinute"]) ?? 0
@@ -953,15 +1073,17 @@ final class ZeehoAPIClient {
 
             let startRaw = JSONValue.string(row["startTime"] ?? row["beginTime"]) ?? ""
             let endRaw = JSONValue.string(row["endTime"] ?? row["finishTime"])
-            let rawDayKey = JSONValue.string(row["_groupDay"] ?? row["dayTime"]) ?? String(startRaw.prefix(10))
-            let dayKey = String(rawDayKey.replacingOccurrences(of: "-", with: ".").prefix(10))
+            let rawDayKey = JSONValue.string(row["_groupDay"] ?? row["dayTime"] ?? row["date"]) ?? startRaw
+            let dayKey = normalizeDayKey(rawDayKey, fallbackStart: startRaw, defaultYear: defaultYear)
             let peak = JSONValue.double(row["maxSpeed"] ?? row["highestSpeed"]) ?? points.map(\.speedKph).max()
             let avg: Double? = JSONValue.double(row["averageSpeed"] ?? row["avgSpeed"])
                 ?? ((mins > 0 && km > 0) ? (km / (Double(mins) / 60.0)) : nil)
             let socUsed = JSONValue.double(row["socConsumption"] ?? row["consumeSoc"] ?? row["socUsed"])
+            let stableId = JSONValue.string(row["rideId"] ?? row["id"])
+                ?? "ride-\(dayKey)-\(startRaw)-\(String(format: "%.2f", km))-\(mins)"
 
             return RideTrack(
-                id: JSONValue.string(row["rideId"] ?? row["id"]) ?? "ride-\(index)-\(startRaw)",
+                id: stableId,
                 dayKey: dayKey,
                 startTimeText: startRaw,
                 endTimeText: endRaw,
@@ -978,6 +1100,28 @@ final class ZeehoAPIClient {
                 points: points
             )
         }
+    }
+
+    /// 统一归一化日期键为 yyyy.MM.dd（兼容 yyyy-MM-dd、yyyy.MM.dd、MM.dd、时间戳）
+    private static func normalizeDayKey(_ raw: String, fallbackStart: String, defaultYear: Int) -> String {
+        for candidate in [raw, fallbackStart] {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if let ts = Double(trimmed), ts > 1_000_000_000 {
+                let secs = ts > 1e12 ? ts / 1000.0 : ts
+                return formatDate(Date(timeIntervalSince1970: secs), "yyyy.MM.dd")
+            }
+            let head = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
+            let dotted = head.replacingOccurrences(of: "-", with: ".").replacingOccurrences(of: "/", with: ".")
+            let parts = dotted.split(separator: ".").map(String.init)
+            if parts.count >= 3, let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]), y >= 2000 {
+                return String(format: "%04d.%02d.%02d", y, m, d)
+            }
+            if parts.count == 2, let m = Int(parts[0]), let d = Int(parts[1]), (1...12).contains(m), (1...31).contains(d) {
+                return String(format: "%04d.%02d.%02d", defaultYear, m, d)
+            }
+        }
+        return String(raw.replacingOccurrences(of: "-", with: ".").prefix(10))
     }
 
     private static func parseTrajectory(_ raw: String?) -> [RideCoordinate] {

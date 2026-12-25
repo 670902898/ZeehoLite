@@ -26,24 +26,17 @@ struct RideAndLedgerView: View {
     }
 
     private var rawMonthKm: Double {
-        if appState.rideSummary.monthMileageKm > 0 {
-            return appState.rideSummary.monthMileageKm
-        }
-        return appState.rideTracks.reduce(0) { $0 + $1.mileageKm }
+        let tracksKm = appState.rideTracks.reduce(0) { $0 + $1.mileageKm }
+        return max(appState.rideSummary.monthMileageKm, tracksKm)
     }
 
     private var monthMinutes: Int {
-        if appState.rideSummary.monthMinutes > 0 {
-            return appState.rideSummary.monthMinutes
-        }
-        return appState.rideTracks.reduce(0) { $0 + $1.durationMinutes }
+        let tracksMins = appState.rideTracks.reduce(0) { $0 + $1.durationMinutes }
+        return max(appState.rideSummary.monthMinutes, tracksMins)
     }
 
     private var activeRideDays: Int {
-        if appState.rideSummary.monthRideDays > 0 {
-            return appState.rideSummary.monthRideDays
-        }
-        return groupedDays.count
+        max(appState.rideSummary.monthRideDays, groupedDays.count)
     }
 
     private var isCurrentMonth: Bool {
@@ -73,11 +66,15 @@ struct RideAndLedgerView: View {
                     Button {
                         showLedgerSheet = true
                     } label: {
-                        Image(systemName: "chart.bar.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .background(Circle().fill(ZeehoTheme.cardElevated))
+                        if #available(iOS 26.0, *) {
+                            Image(systemName: "chart.bar.fill")
+                        } else {
+                            Image(systemName: "chart.bar.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(ZeehoTheme.cardElevated))
+                        }
                     }
                     .accessibilityLabel("充放电台账与电耗统计")
                 }
