@@ -1,0 +1,16 @@
+# Xcode & XcodeGen
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+Payload/
+out/
+xcodebuild.log
+*.ipa
+*.dSYM.zip
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

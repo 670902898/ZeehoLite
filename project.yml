@@ -1,0 +1,164 @@
+name: ZeehoLite
+options:
+  bundleIdPrefix: com.zeeholite
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  ZeehoLite:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+          - "ZeehoLite.entitlements"
+      - path: Shared
+      - path: Core
+      - path: Features
+    info:
+      path: App/Info.plist
+    entitlements:
+      path: App/ZeehoLite.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app
+        PRODUCT_NAME: ZeehoLite
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/ZeehoLite.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - target: ZeehoLiteWidgets
+        embed: true
+      - target: ZeehoLiteLiveActivity
+        embed: true
+      - target: ZeehoLiteBroadcast
+        embed: true
+      - sdk: CoreBluetooth.framework
+      - sdk: CoreLocation.framework
+      - sdk: CryptoKit.framework
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: NetworkExtension.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: MapKit.framework
+      - sdk: ReplayKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: ActivityKit.framework
+        weak: true
+
+  ZeehoLiteWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Widgets
+        excludes:
+          - "Info.plist"
+          - "ZeehoLiteWidgets.entitlements"
+      - path: Shared/AppGroupResolver.swift
+      - path: Shared/VehicleSnapshot.swift
+    info:
+      path: Widgets/Info.plist
+    entitlements:
+      path: Widgets/ZeehoLiteWidgets.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.widgets
+        PRODUCT_NAME: ZeehoLiteWidgets
+        INFOPLIST_FILE: Widgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Widgets/ZeehoLiteWidgets.entitlements
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+
+  ZeehoLiteLiveActivity:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LiveActivity
+        excludes:
+          - "Info.plist"
+          - "ZeehoLiteLiveActivity.entitlements"
+      - path: Shared/ChargeActivityAttributes.swift
+    info:
+      path: LiveActivity/Info.plist
+    entitlements:
+      path: LiveActivity/ZeehoLiteLiveActivity.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.liveactivity
+        PRODUCT_NAME: ZeehoLiteLiveActivity
+        INFOPLIST_FILE: LiveActivity/Info.plist
+        CODE_SIGN_ENTITLEMENTS: LiveActivity/ZeehoLiteLiveActivity.entitlements
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
+        weak: true
+
+  ZeehoLiteBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Broadcast
+        excludes:
+          - "Info.plist"
+          - "ZeehoLiteBroadcast.entitlements"
+      - path: Core/Cast/CastProtocol.swift
+    info:
+      path: Broadcast/Info.plist
+    entitlements:
+      path: Broadcast/ZeehoLiteBroadcast.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.broadcast
+        PRODUCT_NAME: ZeehoLiteBroadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Broadcast/ZeehoLiteBroadcast.entitlements
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+    dependencies:
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreImage.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+
+schemes:
+  ZeehoLite:
+    build:
+      targets:
+        ZeehoLite: all
+        ZeehoLiteWidgets: all
+        ZeehoLiteLiveActivity: all
+        ZeehoLiteBroadcast: all

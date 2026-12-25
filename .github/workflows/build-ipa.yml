@@ -1,0 +1,189 @@
+name: Build ZeehoLite Unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: '可选：自定义主 Bundle ID（默认 com.zeeholite.app）'
+        required: false
+        default: 'com.zeeholite.app'
+      app_group:
+        description: '可选：自定义 App Group（默认 group.com.zeeholite.app）'
+        required: false
+        default: 'group.com.zeeholite.app'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出源码（原生 git clone，完整兼容 SHA-256 与 SHA-1 仓库）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          rm -rf "$RUNNER_TEMP/repo"
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "$RUNNER_TEMP/repo"
+          rm -rf "$GITHUB_WORKSPACE"/* "$GITHUB_WORKSPACE"/.[!.]* "$GITHUB_WORKSPACE"/..?* 2>/dev/null || true
+          shopt -s dotglob
+          mv "$RUNNER_TEMP/repo"/* "$GITHUB_WORKSPACE"/
+          git log -1 --oneline
+
+      - name: 查看 Xcode 环境
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 运行工程静态契约校验
+        run: |
+          python3 scripts/validate_project.py
+
+      - name: 可选替换 Bundle ID 与 App Group
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          python3 - "${{ inputs.bundle_id }}" "${{ inputs.app_group }}" <<'PY'
+          import pathlib, sys
+          bid = sys.argv[1].strip() or "com.zeeholite.app"
+          grp = sys.argv[2].strip() or "group.com.zeeholite.app"
+          if bid != "com.zeeholite.app":
+              for rel in ["project.yml", "App/Info.plist"]:
+                  p = pathlib.Path(rel)
+                  p.write_text(p.read_text(encoding="utf-8").replace("com.zeeholite.app", bid), encoding="utf-8")
+          if grp != "group.com.zeeholite.app":
+              for p in pathlib.Path(".").rglob("*"):
+                  if p.is_file() and p.suffix in {".entitlements", ".swift", ".yml", ".plist"}:
+                      txt = p.read_text(encoding="utf-8", errors="ignore")
+                      if "group.com.zeeholite.app" in txt:
+                          p.write_text(txt.replace("group.com.zeeholite.app", grp), encoding="utf-8")
+          print(f"Configured bundle_id={bid}, app_group={grp}")
+          PY
+
+      - name: 安装 XcodeGen 并生成工程
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate
+
+      - name: 编译未签名 iOS Release 产物（arm64）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ZeehoLite.xcodeproj \
+            -scheme ZeehoLite \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: 输出编译错误摘要（失败时）
+        if: failure()
+        run: |
+          {
+            echo "## 编译错误摘要"
+            echo '```'
+            grep -aE '\.swift:[0-9]+:[0-9]+: error:|error:' xcodebuild.log | head -60 || echo "(未匹配到错误行)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 校验嵌套扩展 Plist 并执行 Ad-hoc 签名与打包 IPA
+        run: |
+          set -e
+          APP="build/Build/Products/Release-iphoneos/ZeehoLite.app"
+          test -d "$APP" || { echo "未找到构建产物: $APP"; exit 1; }
+          rm -rf Payload out && mkdir -p Payload out
+          cp -R "$APP" Payload/
+
+          # 兜底修复嵌套 .appex 的 Info.plist，避免 TrollStore ldid 报 175 签名错误
+          MAIN_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/ZeehoLite.app/Info.plist)
+          MAIN_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/ZeehoLite.app/Info.plist)
+          python3 - "$PWD/Payload" "$MAIN_VER" "$MAIN_BUILD" <<'PY'
+          import os, pathlib, plistlib, sys
+
+          root = pathlib.Path(sys.argv[1])
+          main_ver, main_build = sys.argv[2], sys.argv[3]
+          checked = 0
+          for parent, dirs, _ in os.walk(root):
+              for name in dirs:
+                  if not name.endswith(".appex"):
+                      continue
+                  checked += 1
+                  plist = pathlib.Path(parent) / name / "Info.plist"
+                  data = plistlib.loads(plist.read_bytes())
+                  changed = False
+                  if not data.get("CFBundleExecutable"):
+                      data["CFBundleExecutable"] = name[:-6]
+                      changed = True
+                  if not data.get("CFBundlePackageType"):
+                      data["CFBundlePackageType"] = "XPC!"
+                      changed = True
+                  if data.get("CFBundleShortVersionString") != main_ver:
+                      data["CFBundleShortVersionString"] = main_ver
+                      changed = True
+                  if str(data.get("CFBundleVersion")) != str(main_build):
+                      data["CFBundleVersion"] = str(main_build)
+                      changed = True
+                  if changed:
+                      plist.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+          print(f"Verified {checked} embedded app extensions.")
+          if checked < 3:
+              sys.exit(f"Expected 3 embedded extensions, found {checked}")
+          PY
+
+          # Ad-hoc 签名（从内到外：先签 PlugIns 扩展，再签主 App）
+          codesign --force --sign - --entitlements Widgets/ZeehoLiteWidgets.entitlements \
+            Payload/ZeehoLite.app/PlugIns/ZeehoLiteWidgets.appex
+          codesign --force --sign - --entitlements LiveActivity/ZeehoLiteLiveActivity.entitlements \
+            Payload/ZeehoLite.app/PlugIns/ZeehoLiteLiveActivity.appex
+          codesign --force --sign - --entitlements Broadcast/ZeehoLiteBroadcast.entitlements \
+            Payload/ZeehoLite.app/PlugIns/ZeehoLiteBroadcast.appex
+          codesign --force --sign - --entitlements App/ZeehoLite.entitlements \
+            Payload/ZeehoLite.app
+
+          zip -qry out/ZeehoLite-unsigned.ipa Payload
+          shasum -a 256 out/ZeehoLite-unsigned.ipa | tee out/SHA256SUMS
+          ls -lh out/
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          retention-days: 7
+
+      - name: 上传未签名 IPA 产物
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeehoLite-unsigned-ipa
+          path: |
+            out/ZeehoLite-unsigned.ipa
+            out/SHA256SUMS
+          retention-days: 30
+
+      - name: 自动发布 GitHub Release（仅 v* 标签触发）
+        if: success() && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/ZeehoLite-unsigned.ipa
+            out/SHA256SUMS
