@@ -115,7 +115,7 @@ jobs:
           mkdir -p work_full/Payload
           cp -R "$APP" work_full/Payload/
 
-          # 兜底修复嵌套 .appex 的 Info.plist，保证 CFBundleExecutable/PackageType/Version 与主 App 一致
+          # 校验主 App 与所有 .appex 的 Info.plist 未被破坏且字段完整
           MAIN_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' work_full/Payload/ZeehoLite.app/Info.plist)
           MAIN_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' work_full/Payload/ZeehoLite.app/Info.plist)
           python3 - "$PWD/work_full/Payload" "$MAIN_VER" "$MAIN_BUILD" <<'PY'
@@ -123,6 +123,13 @@ jobs:
 
           root = pathlib.Path(sys.argv[1])
           main_ver, main_build = sys.argv[2], sys.argv[3]
+
+          main_plist = plistlib.loads((root / "ZeehoLite.app/Info.plist").read_bytes())
+          for required_key in ("CFBundleExecutable", "CFBundleIdentifier", "LSRequiresIPhoneOS", "NSBluetoothAlwaysUsageDescription"):
+              if not main_plist.get(required_key):
+                  sys.exit(f"CRITICAL: Main Info.plist missing {required_key}! keys={list(main_plist.keys())}")
+          print("Main Info.plist OK:", main_plist.get("CFBundleIdentifier"), main_plist.get("CFBundleDisplayName"), "MinimumOS:", main_plist.get("MinimumOSVersion"))
+
           checked = 0
           for parent, dirs, _ in os.walk(root):
               for name in list(dirs):
@@ -135,6 +142,8 @@ jobs:
                   checked += 1
                   plist = pathlib.Path(parent) / name / "Info.plist"
                   data = plistlib.loads(plist.read_bytes())
+                  if not isinstance(data.get("NSExtension"), dict) or not data["NSExtension"].get("NSExtensionPointIdentifier"):
+                      sys.exit(f"CRITICAL: {name} Info.plist missing NSExtensionPointIdentifier! keys={list(data.keys())}")
                   changed = False
                   if not data.get("CFBundleExecutable"):
                       data["CFBundleExecutable"] = name[:-6]
@@ -150,6 +159,7 @@ jobs:
                       changed = True
                   if changed:
                       plist.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+                  print(f"  appex OK: {name} id={data.get('CFBundleIdentifier')} ext={data['NSExtension'].get('NSExtensionPointIdentifier')}")
           print(f"Verified {checked} embedded app extensions (clean unsigned).")
           if checked < 3:
               sys.exit(f"Expected 3 embedded extensions, found {checked}")

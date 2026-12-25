@@ -4,6 +4,7 @@ options:
   deploymentTarget:
     iOS: "17.0"
   xcodeVersion: "16.0"
+  createIntermediateGroups: true
   generateEmptyDirectories: false
 
 settings:
@@ -11,13 +12,16 @@ settings:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: "NO"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: "NO"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
     ENABLE_USER_SCRIPT_SANDBOXING: "NO"
     DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: "NO"
 
 targets:
   ZeehoLite:
@@ -29,13 +33,11 @@ targets:
         excludes:
           - "Info.plist"
           - "ZeehoLite.entitlements"
+      - path: App/Info.plist
+        buildPhase: none
       - path: Shared
       - path: Core
       - path: Features
-    info:
-      path: App/Info.plist
-    entitlements:
-      path: App/ZeehoLite.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app
@@ -74,12 +76,10 @@ targets:
         excludes:
           - "Info.plist"
           - "ZeehoLiteWidgets.entitlements"
+      - path: Widgets/Info.plist
+        buildPhase: none
       - path: Shared/AppGroupResolver.swift
       - path: Shared/VehicleSnapshot.swift
-    info:
-      path: Widgets/Info.plist
-    entitlements:
-      path: Widgets/ZeehoLiteWidgets.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.widgets
@@ -102,11 +102,9 @@ targets:
         excludes:
           - "Info.plist"
           - "ZeehoLiteLiveActivity.entitlements"
+      - path: LiveActivity/Info.plist
+        buildPhase: none
       - path: Shared/ChargeActivityAttributes.swift
-    info:
-      path: LiveActivity/Info.plist
-    entitlements:
-      path: LiveActivity/ZeehoLiteLiveActivity.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.liveactivity
@@ -131,11 +129,9 @@ targets:
         excludes:
           - "Info.plist"
           - "ZeehoLiteBroadcast.entitlements"
+      - path: Broadcast/Info.plist
+        buildPhase: none
       - path: Core/Cast/CastProtocol.swift
-    info:
-      path: Broadcast/Info.plist
-    entitlements:
-      path: Broadcast/ZeehoLiteBroadcast.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zeeholite.app.broadcast
