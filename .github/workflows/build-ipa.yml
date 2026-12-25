@@ -155,11 +155,14 @@ jobs:
               sys.exit(f"Expected 3 embedded extensions, found {checked}")
           PY
 
-          # 清除二进制残留签名（避免旧 entitlements 干扰全能签/轻松签重签）
+          # 彻底清除所有二进制的签名段与 _CodeSignature（与 Z-Link / ZEENO 纯未签名 IPA 保持 100% 一致）
           codesign --remove-signature work_full/Payload/ZeehoLite.app/ZeehoLite 2>/dev/null || true
           for appex in work_full/Payload/ZeehoLite.app/PlugIns/*.appex; do
-            codesign --remove-signature "$appex" 2>/dev/null || true
+            bin_name=$(basename "$appex" .appex)
+            codesign --remove-signature "$appex/$bin_name" 2>/dev/null || true
+            rm -rf "$appex/_CodeSignature"
           done
+          rm -rf work_full/Payload/ZeehoLite.app/_CodeSignature
 
           OUT_DIR="$PWD/out"
 
