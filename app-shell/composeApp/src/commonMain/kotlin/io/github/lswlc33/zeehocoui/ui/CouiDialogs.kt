@@ -36,6 +36,15 @@ fun CouiOverlayDialog(
     content: @Composable () -> Unit,
 ) {
     val blur = panelBlur(MaterialBlurDefaults::dialog)
+    val holdNativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarOverlayHold.current
+    androidx.compose.runtime.DisposableEffect(show, holdNativeTabBar) {
+        if (show && holdNativeTabBar != null) {
+            holdNativeTabBar(true)
+            onDispose { holdNativeTabBar(false) }
+        } else {
+            onDispose {}
+        }
+    }
     CouiOverlayLifetime {
         OverlayDialog(
             show = show,
@@ -70,6 +79,15 @@ internal fun CouiBottomSheet(
 ) {
     val blur = panelBlur(MaterialBlurDefaults::bottomSheet)
     val scroll = rememberScrollState()
+    val holdNativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarOverlayHold.current
+    androidx.compose.runtime.DisposableEffect(show, holdNativeTabBar) {
+        if (show && holdNativeTabBar != null) {
+            holdNativeTabBar(true)
+            onDispose { holdNativeTabBar(false) }
+        } else {
+            onDispose {}
+        }
+    }
     CouiOverlayLifetime {
         io.github.suqi8.coui.kmp.overlay.OverlayBottomSheet(
             show = show,

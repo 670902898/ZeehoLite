@@ -135,7 +135,8 @@ internal fun CouiNavigationMaterialHost(
             LocalMaterialBackdrop provides material,
             LocalPopupMaterialBlur provides popup,
         ) {
-            if (sampleBackdrop != null && LocalCouiBlurEnabled.current && isRuntimeShaderSupported()) {
+            val useNativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current != null
+            if (!useNativeTabBar && sampleBackdrop != null && LocalCouiBlurEnabled.current && isRuntimeShaderSupported()) {
                 val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 Box(
                     Modifier

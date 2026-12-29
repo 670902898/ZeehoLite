@@ -162,6 +162,7 @@ private fun createMainViewController(
             LocalHistoryHostPort provides historyPort,
             LocalPhoneLoginHostPort provides phoneLoginPort,
             LocalIosCarPlayBridge provides (carPlayBridge ?: io.github.lswlc33.zeehocoui.platform.NoIosCarPlayBridge),
+            io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController provides io.github.lswlc33.zeehocoui.platform.IosNativeTabBarBridge.takeIf { it.enabled },
         ) {
             ZeehoCouiApp(repository, files, surfaces = surfaces,
                 projectionHost = projectionHost,

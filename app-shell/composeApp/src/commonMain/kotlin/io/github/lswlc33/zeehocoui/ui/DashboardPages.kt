@@ -96,11 +96,19 @@ internal fun DashboardPage(
         }
     }
 
+    val nativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current
     fun open(path: String) = onOpen(parseCouiRoute(path))
     LaunchedEffect(pendingControl?.id) { if (pendingControl != null) tab = 0 }
-    LaunchedEffect(tab) {
+    LaunchedEffect(nativeTabBar) {
+        nativeTabBar?.selectedTab?.collect { idx ->
+            val target = idx.coerceIn(0, 3)
+            if (tab != target) tab = target
+        }
+    }
+    LaunchedEffect(tab, nativeTabBar) {
         val target = tab.coerceIn(0, 3)
         if (target != tab) tab = target
+        nativeTabBar?.setSelectedTab(target)
         if (pagerState.currentPage != target) {
             programmaticTarget = target
             try { pagerState.animateScrollToPage(target) }
@@ -127,21 +135,23 @@ internal fun DashboardPage(
         playing = currentMediaSnapshot?.playing == true,
     ) {
         var firmwareChange by remember { mutableIntStateOf(0) }
-        // Z-Link 同款底部四标签统一悬浮毛玻璃胶囊：车辆 / 今日行程 / 参数 / 设置
+        // iOS 端优先使用系统原生 iOS 26/27 Liquid Glass UITabBar；Android 及无原生栏宿主使用 COUI 四标签悬浮胶囊
         CouiNavigationMaterialHost(modifier = firmwareTransition(firmwareChange), navigationBar = {
-            val colors = FloatingNavigationBarDefaults.itemColors(selectedColor = COUITheme.colorScheme.primary)
-            FloatingNavigationBar(Modifier.align(Alignment.BottomCenter)) {
-                FloatingNavigationBarItem(tab == 0, { tab = 0 }, CouiMaterialSymbols.VehicleScooter,
-                    stringResource(Res.string.ios_nav_vehicle), colors = colors)
-                FloatingNavigationBarItem(tab == 1, { tab = 1 }, CouiMaterialSymbols.ConversionPath,
-                    stringResource(Res.string.ios_nav_today_ride), colors = colors)
-                FloatingNavigationBarItem(tab == 2, { tab = 2 }, COUIIcons.GridView,
-                    stringResource(Res.string.ios_nav_params), colors = colors)
-                FloatingNavigationBarItem(tab == 3, { tab = 3 }, COUIIcons.Settings,
-                    stringResource(Res.string.ios_nav_settings), colors = colors)
+            if (nativeTabBar == null) {
+                val colors = FloatingNavigationBarDefaults.itemColors(selectedColor = COUITheme.colorScheme.primary)
+                FloatingNavigationBar(Modifier.align(Alignment.BottomCenter)) {
+                    FloatingNavigationBarItem(tab == 0, { tab = 0 }, CouiMaterialSymbols.VehicleScooter,
+                        stringResource(Res.string.ios_nav_vehicle), colors = colors)
+                    FloatingNavigationBarItem(tab == 1, { tab = 1 }, CouiMaterialSymbols.ConversionPath,
+                        stringResource(Res.string.ios_nav_today_ride), colors = colors)
+                    FloatingNavigationBarItem(tab == 2, { tab = 2 }, COUIIcons.GridView,
+                        stringResource(Res.string.ios_nav_params), colors = colors)
+                    FloatingNavigationBarItem(tab == 3, { tab = 3 }, COUIIcons.Settings,
+                        stringResource(Res.string.ios_nav_settings), colors = colors)
+                }
             }
         }) {
-            CompositionLocalProvider(LocalCouiBottomBarClearance provides 86.dp) {
+            CompositionLocalProvider(LocalCouiBottomBarClearance provides (if (nativeTabBar != null) 24.dp else 86.dp)) {
                 Box(Modifier.fillMaxSize()) {
                     HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 2, key = { it }) { page ->
                         val bar = rememberSharedCommonTopBarState()
@@ -224,7 +234,7 @@ internal fun DashboardPage(
                                 onOpenDiagnostics = { onOpen(AppRoute.IosDiagnostics) })
                         }
                     }
-                    if (!LocalMediaRootWallpaper.current && (!LocalCouiBlurEnabled.current || !isRuntimeShaderSupported())) {
+                    if (nativeTabBar == null && !LocalMediaRootWallpaper.current && (!LocalCouiBlurEnabled.current || !isRuntimeShaderSupported())) {
                         FloatingNavigationBarScrim(Modifier.align(Alignment.BottomCenter))
                     }
                 }

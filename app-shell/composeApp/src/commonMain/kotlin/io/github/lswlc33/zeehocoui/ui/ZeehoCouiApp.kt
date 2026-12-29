@@ -176,12 +176,27 @@ public fun ZeehoCouiApp(
     }
     COUITheme(controller = theme) {
         val dark = COUITheme.colorScheme.isDark
+        val nativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current
+        var nativeTabBarOverlayCount by remember { mutableIntStateOf(0) }
+        val nativeTabBarOverlayHold = remember {
+            { active: Boolean ->
+                nativeTabBarOverlayCount = (nativeTabBarOverlayCount + if (active) 1 else -1).coerceAtLeast(0)
+            }
+        }
+        val nativeTabBarVisible = activeRoute == AppRoute.Home &&
+            !appSettingsVisible &&
+            hostRequest == null &&
+            nativeTabBarOverlayCount == 0
+        LaunchedEffect(nativeTabBar, nativeTabBarVisible) {
+            nativeTabBar?.setVisible(nativeTabBarVisible)
+        }
         // Hosts pass a method reference (new identity on every recomposition of the host content).
         // Keying this effect on that parameter re-ran the host's window/system-bar reconfigure on
         // unrelated recompositions; only the resolved lightness may reselect the bar style.
         val latestDarkChanged by rememberUpdatedState(onDarkChanged)
-        DisposableEffect(theme, dark) {
+        DisposableEffect(theme, dark, nativeTabBar) {
             latestDarkChanged?.invoke(dark)
+            nativeTabBar?.setDark(dark)
             onDispose {}
         }
         val unavailable = stringResource(Res.string.shell_action_unavailable)
@@ -190,6 +205,7 @@ public fun ZeehoCouiApp(
             io.github.lswlc33.zeehocoui.platform.LocalFirmwareFiles provides files,
             LocalAppHostCapabilities provides capabilities,
             LocalProjectionHostPort provides projectionHost,
+            io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarOverlayHold provides (if (nativeTabBar != null) nativeTabBarOverlayHold else null),
             LocalRideBackHandler provides registerRideBackHandler,
             LocalFirmwareCenter provides firmwareCenter,
             LocalFirmwareBackHandler provides registerFirmwareBackHandler,

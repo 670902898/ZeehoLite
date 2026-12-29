@@ -1,7 +1,9 @@
 package io.github.lswlc33.zeehocoui.ui
 
+import io.github.lswlc33.zeehocoui.data.AppState
 import io.github.lswlc33.zeehocoui.data.number
 import io.github.lswlc33.zeehocoui.data.text
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlin.math.PI
 import kotlin.math.abs
@@ -14,8 +16,8 @@ import kotlin.math.sqrt
 
 /**
  * 骑行驾驶行为轨迹分析引擎：
- * 参考 ZEENO RideAnalysis / SpeedHunter ZeehoRideFill 口径，为 AE3 Pro 等服务端上报 0
- * 或缺失的车型，基于 ridetrack_v2 轨迹点（经纬度、速度、时间戳）离线补齐急加速 / 急刹车 / 压弯次数。
+ * 参考 ZEENO RideAnalysis / SpeedHunter ZeehoRideFill 口径并针对 AE3 Pro 等城市电动摩托的
+ * 短途高频弯道及车机 2~5 秒低频 GPS 采样做了物理阈值校准，离线补齐急加速 / 急刹车 / 压弯次数。
  *
  * 原则：服务端已经下发非零值时直接沿用原值，不覆盖车机 IMU 数据；
  * 仅在服务端为 0 或缺失时启用轨迹物理估算，并标记 estimated = true 供界面标注。
@@ -42,15 +44,16 @@ internal object AndroidRideBehaviorAnalysis {
     private const val EVENT_MERGE_SECONDS = 10.0
     private const val GAP_MAX_SECONDS = 25.0
 
-    // 压弯航向平滑与累计转角阈值（对齐 RideAnalysis / ZeehoRideFill）
-    private const val BEND_SPEED_MIN_KMH = 20.0
-    private const val BEND_SPEED_MAX_KMH = 80.0
-    private const val BEND_SEED_DEGREES = 5.0
-    private const val BEND_STEP_MAX_DEGREES = 45.0
-    private const val BEND_CUM_MIN_DEGREES = 50.0
-    private const val BEND_CUM_CAP_DEGREES = 90.0
-    private const val BEND_MIN_METERS = 3_000.0
-    private const val BEND_SEGMENT_DIST_MIN_M = 6.0
+    // 压弯航向平滑与累计转角阈值（适配城市电摩 0.3km+ 行程与车机 2~5s GPS 采样）
+    private const val BEND_SPEED_MIN_KMH = 14.0
+    private const val BEND_SPEED_MAX_KMH = 120.0
+    private const val BEND_SEED_DEGREES = 6.0
+    private const val BEND_STEP_MAX_DEGREES = 110.0
+    private const val BEND_CUM_MIN_DEGREES = 35.0
+    private const val BEND_CUM_CAP_DEGREES = 150.0
+    private const val BEND_MIN_METERS = 250.0
+    private const val BEND_SEGMENT_DIST_MIN_M = 4.0
+    private const val BEND_MERGE_SECONDS = 8.0
 
     private const val EARTH_RADIUS_M = 6_371_000.0
 
@@ -77,7 +80,7 @@ internal object AndroidRideBehaviorAnalysis {
     fun analyzeTrip(row: JsonObject): RideBehaviorSummary {
         val rawAccel = row.number("accelerationTimes", "accelerationTimesDay")?.takeIf { it >= 0.0 }
         val rawBrake = row.number("brakesTimes", "brakesTimesDay", "brakeTimes")?.takeIf { it >= 0.0 }
-        val rawBend = row.number("bendingTimes", "bendingTimesDay", "bendTimes")?.takeIf { it >= 0.0 }
+        val rawBend = row.number("bendingTimes", "bendingTimesDay", "bendTimes", "corneringTimes", "bendNum")?.takeIf { it >= 0.0 }
 
         val needEstimate = (rawAccel == null || rawAccel <= 0.0) ||
             (rawBrake == null || rawBrake <= 0.0) ||
@@ -88,6 +91,27 @@ internal object AndroidRideBehaviorAnalysis {
         val brake = resolveMetric(rawBrake, samples) { countBrakes(it) }
         val bend = resolveMetric(rawBend, samples) { countBends(it) }
         return RideBehaviorSummary(accel = accel, brake = brake, bend = bend)
+    }
+
+    /** 收集状态缓存中属于指定月份（yyyy-MM）的所有已加载单段行程（含 trajectory）。 */
+    fun collectCachedMonthTrips(state: AppState, month: String): List<JsonObject> {
+        if (state.account == null || state.vehicle == null || month.length < 7) return emptyList()
+        val prefix = month.take(7)
+        val collected = LinkedHashMap<String, JsonObject>()
+        state.responses.forEach { (key, reply) ->
+            if (!reply.ok || (key != "ride_track" && !key.startsWith("ride_track/"))) return@forEach
+            val days = (reply.data as? JsonArray) ?: (reply.obj()["data"] as? JsonArray) ?: return@forEach
+            days.take(50).filterIsInstance<JsonObject>().forEach { day ->
+                (day["historyList"] as? JsonArray).orEmpty().take(200).filterIsInstance<JsonObject>().forEach { trip ->
+                    val startDate = androidRideDate(trip.text("startTime"))
+                    if (startDate != null && startDate.startsWith(prefix)) {
+                        val tripKey = androidRideTripKey(trip)
+                        if (tripKey !in collected) collected[tripKey] = trip
+                    }
+                }
+            }
+        }
+        return collected.values.toList()
     }
 
     /**
@@ -139,7 +163,7 @@ internal object AndroidRideBehaviorAnalysis {
         return RideBehaviorSummary(
             accel = metric("accelerationTimes", "accelerationTimesDay"),
             brake = metric("brakesTimes", "brakesTimesDay", "brakeTimes"),
-            bend = metric("bendingTimes", "bendingTimesDay", "bendTimes"),
+            bend = metric("bendingTimes", "bendingTimesDay", "bendTimes", "corneringTimes", "bendNum"),
         )
     }
 
@@ -169,17 +193,20 @@ internal object AndroidRideBehaviorAnalysis {
 
     private fun extractSamples(trajectory: String): List<Sample> {
         if (trajectory.isBlank()) return emptyList()
-        return androidRideTrack(trajectory)
-            .mapNotNull { point ->
-                val timeMs = point.timeMs ?: return@mapNotNull null
-                val speed = point.speed?.takeIf { it.isFinite() && it in 0.0..250.0 } ?: return@mapNotNull null
-                Sample(
-                    latitude = point.latitude,
-                    longitude = point.longitude,
-                    speedKmh = speed,
-                    timeSec = timeMs / 1000.0,
-                )
+        var fallbackIndex = 0
+        return buildList {
+            trajectory.splitToSequence('&').take(20_000).forEach { raw ->
+                val fields = raw.split(',')
+                val lon = fields.getOrNull(0)?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 }
+                val lat = fields.getOrNull(1)?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -85.0..85.0 }
+                if (lon == null || lat == null || (abs(lat) < 1e-4 && abs(lon) < 1e-4)) return@forEach
+                val speed = fields.getOrNull(2)?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..250.0 } ?: 0.0
+                val rawTime = fields.getOrNull(3)?.trim()
+                val timeMs = androidRideMillis(rawTime) ?: rawTime?.let(::androidRideWallTime)
+                val timeSec = if (timeMs != null) timeMs / 1000.0 else (fallbackIndex++ * 3.0)
+                add(Sample(latitude = lat, longitude = lon, speedKmh = speed, timeSec = timeSec))
             }
+        }
             .distinctBy { it.timeSec }
             .sortedBy { it.timeSec }
     }
@@ -320,9 +347,9 @@ internal object AndroidRideBehaviorAnalysis {
         }
         current?.let { runs += it }
 
-        // 5) 按累计转角区间与速度上限过滤并计数
+        // 5) 按累计转角区间、速度与冷却时间过滤并计数
         var bendCount = 0
-        var lastEnd = -9999
+        var lastBendTime = -1e9
         var lastSign = 0
         for (run in runs) {
             if (run.cumulative < BEND_CUM_MIN_DEGREES || run.cumulative > BEND_CUM_CAP_DEGREES) continue
@@ -330,13 +357,14 @@ internal object AndroidRideBehaviorAnalysis {
             for (idx in run.start..run.end) {
                 maxSpeed = max(maxSpeed, samples[idx].speedKmh)
             }
-            if (maxSpeed > BEND_SPEED_MAX_KMH) continue
-            if (run.sign == lastSign && run.start - lastEnd <= 0) {
-                lastEnd = run.end
+            if (maxSpeed < BEND_SPEED_MIN_KMH || maxSpeed > BEND_SPEED_MAX_KMH) continue
+            val bendTime = samples[run.end].timeSec
+            if (run.sign == lastSign && bendTime - lastBendTime < BEND_MERGE_SECONDS) {
+                lastBendTime = bendTime
                 continue
             }
             bendCount += 1
-            lastEnd = run.end
+            lastBendTime = bendTime
             lastSign = run.sign
         }
         return bendCount

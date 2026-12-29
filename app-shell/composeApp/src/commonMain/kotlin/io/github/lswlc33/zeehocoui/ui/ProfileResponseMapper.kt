@@ -4,6 +4,7 @@ import io.github.lswlc33.zeehocoui.data.AppReply
 import io.github.lswlc33.zeehocoui.data.AppState
 import io.github.lswlc33.zeehocoui.data.text
 import io.github.lswlc33.zeehocoui.data.profileSignDays
+import io.github.lswlc33.zeehocoui.ui.AndroidRideBehaviorAnalysis
 import kotlinx.serialization.json.*
 import kotlin.math.round
 
@@ -54,6 +55,21 @@ public fun profileModelFromResponses(
     fun nonNegative(vararg keys: String): String? = ride.profileNumber(*keys)?.takeIf { it >= 0 }
         ?.let { round(it).toLong().toString() }
     val minutes = ride.profileNumber("ridingTimeUnitMinute", "ridingTime")?.takeIf { it > 0 }
+    val rideMonth = ride.text("month").ifBlank { localDate.take(7).takeIf { ride.isNotEmpty() }.orEmpty() }
+    val cachedTrips = if (rideMonth.length >= 7) AndroidRideBehaviorAnalysis.collectCachedMonthTrips(state, rideMonth) else emptyList()
+    val behavior = if (ride.isNotEmpty() || cachedTrips.isNotEmpty()) {
+        AndroidRideBehaviorAnalysis.summarize(listOfNotNull(ride.takeIf { it.isNotEmpty() }), fallbackTrips = cachedTrips)
+    } else null
+    val accelText = behavior?.accel?.count?.toString()
+        ?: ride.text("accelerationTimes", fallback = "—")
+    val brakesText = nonNegative("brakesTimes", "brakeTimes")?.takeIf { it != "0" }
+        ?: behavior?.brake?.count?.toString()
+        ?: nonNegative("brakesTimes", "brakeTimes")
+        ?: if (ride.isNotEmpty()) "0" else null
+    val bendsText = nonNegative("bendingTimes", "bendTimes", "corneringTimes", "bendNum")?.takeIf { it != "0" }
+        ?: behavior?.bend?.count?.toString()
+        ?: nonNegative("bendingTimes", "bendTimes", "corneringTimes", "bendNum")
+        ?: if (ride.isNotEmpty()) "0" else null
     return ProfileModel(
         user = ProfileUserModel(
             nickname = social.text("nickName").ifBlank { statProfile.text("nickName") }
@@ -82,13 +98,13 @@ public fun profileModelFromResponses(
         growth = growth,
         badges = badges,
         ride = ProfileRideModel(
-            month = ride.text("month").ifBlank { localDate.take(7).takeIf { ride.isNotEmpty() }.orEmpty() },
+            month = rideMonth,
             mileage = ride.text("rideMileage", fallback = "—"),
             duration = minutes?.let(::profileDuration) ?: "—",
             maxSpeed = ride.text("maxSpeed", fallback = "—"),
-            acceleration = ride.text("accelerationTimes", fallback = "—"),
-            brakes = nonNegative("brakesTimes", "brakeTimes"),
-            bends = nonNegative("bendingTimes", "bendTimes"),
+            acceleration = accelText,
+            brakes = brakesText,
+            bends = bendsText,
             overspeed = extra("extremeSpeedNumber"),
         ),
         accounts = accounts.copy(

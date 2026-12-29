@@ -80,7 +80,13 @@ internal fun AndroidRideHistoryPage(source: AppState, onBack: () -> Unit, onOpen
                         AndroidRideMonthDots(month, shown, today, Modifier.weight(1f))
                     }
                     if (analysis != null || shown.isNotEmpty()) {
-                        AndroidRideDrivingStatsOneRow(listOfNotNull(analysis), fallbackTrips = shown.map { it.row })
+                        val cachedTrips = remember(state.responses, month) {
+                            AndroidRideBehaviorAnalysis.collectCachedMonthTrips(state, month)
+                        }
+                        AndroidRideDrivingStatsOneRow(
+                            rows = listOfNotNull(analysis),
+                            fallbackTrips = cachedTrips + shown.map { it.row },
+                        )
                     }
                 }
             }
