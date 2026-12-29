@@ -7,6 +7,7 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import platform.CoreBluetooth.*
@@ -76,6 +77,11 @@ internal class IosBleTransport {
     private var pendingWriteCharacteristic: CBCharacteristic? = null
     private var pendingNotifyCharacteristic: CBCharacteristic? = null
     private var discoverGeneration = 0
+    private var lastWriteCallbackError: String = ""
+    var lastWriteError: String = ""
+        private set
+    var lastWriteInfo: String = ""
+        private set
 
     fun ensureCentral(): CBCentralManager {
         return central ?: CBCentralManager(delegate = delegate, queue = dispatch_get_main_queue()).also {
@@ -246,43 +252,80 @@ internal class IosBleTransport {
         timeoutMs: Long = 5_000L,
         serviceUuid: String? = null,
         maxChunkBytes: Int? = null,
+        allowFallbackWriteType: Boolean = true,
     ): Boolean {
-        val peripheral = connectedPeripheral ?: return false
-        val target = findCharacteristic(characteristicUuid, serviceUuid) ?: return false
-        val useWithResponse = when {
+        lastWriteError = ""
+        lastWriteInfo = ""
+        val peripheral = connectedPeripheral ?: run {
+            lastWriteError = "not_connected"
+            return false
+        }
+        val target = findCharacteristic(characteristicUuid, serviceUuid) ?: run {
+            lastWriteError = "char_not_found"
+            return false
+        }
+        val primaryWithResponse = when {
             withResponse && target.supportsWriteWithResponse -> true
             !withResponse && target.supportsWriteWithoutResponse -> false
             else -> target.supportsWriteWithResponse
         }
-        val writeType = if (useWithResponse) CBCharacteristicWriteWithResponse else CBCharacteristicWriteWithoutResponse
         // CoreBluetooth returns 512 for WriteWithResponse (ATT Long Write), which many vehicle & BMS
         // chips reject. WriteWithoutResponse returns the actual ATT_MTU - 3 single-packet payload limit.
         val attPayloadLimit = peripheral.maximumWriteValueLengthForType(CBCharacteristicWriteWithoutResponse).toInt().coerceAtLeast(20)
         val chunkLimit = (maxChunkBytes?.coerceAtLeast(1) ?: attPayloadLimit).coerceAtMost(attPayloadLimit)
-        var offset = 0
-        while (offset < payload.size || (payload.isEmpty() && offset == 0)) {
-            val end = (offset + chunkLimit).coerceAtMost(payload.size)
-            val chunk = if (offset == 0 && end == payload.size) payload else payload.copyOfRange(offset, end)
-            val nsData = chunk.toNSData()
-            if (!useWithResponse) {
-                peripheral.writeValue(nsData, forCharacteristic = target.characteristic, type = writeType)
-            } else {
-                val ok = withTimeoutOrNull(timeoutMs) {
-                    suspendCancellableCoroutine { cont ->
-                        pendingWrite = cont
-                        pendingWriteCharacteristic = target.characteristic
-                        cont.invokeOnCancellation {
-                            if (pendingWrite === cont) { pendingWrite = null; pendingWriteCharacteristic = null }
+        lastWriteInfo = "wr=${target.supportsWriteWithResponse},wnr=${target.supportsWriteWithoutResponse},mtu=$attPayloadLimit,chunk=$chunkLimit,len=${payload.size}"
+
+        suspend fun writeAll(useWithResponse: Boolean): Boolean {
+            val writeType = if (useWithResponse) CBCharacteristicWriteWithResponse else CBCharacteristicWriteWithoutResponse
+            var offset = 0
+            while (offset < payload.size || (payload.isEmpty() && offset == 0)) {
+                val end = (offset + chunkLimit).coerceAtMost(payload.size)
+                val chunk = if (offset == 0 && end == payload.size) payload else payload.copyOfRange(offset, end)
+                val nsData = chunk.toNSData()
+                if (!useWithResponse) {
+                    peripheral.writeValue(nsData, forCharacteristic = target.characteristic, type = writeType)
+                    if (end < payload.size) delay(25L)
+                } else {
+                    lastWriteCallbackError = ""
+                    val result = withTimeoutOrNull(timeoutMs) {
+                        suspendCancellableCoroutine<Boolean> { cont ->
+                            pendingWrite = cont
+                            pendingWriteCharacteristic = target.characteristic
+                            cont.invokeOnCancellation {
+                                if (pendingWrite === cont) { pendingWrite = null; pendingWriteCharacteristic = null }
+                            }
+                            peripheral.writeValue(nsData, forCharacteristic = target.characteristic, type = writeType)
                         }
-                        peripheral.writeValue(nsData, forCharacteristic = target.characteristic, type = writeType)
                     }
-                } ?: false
-                if (!ok) return false
+                    if (result != true) {
+                        lastWriteError = when {
+                            result == null -> "write_timeout_${timeoutMs}ms_off$offset"
+                            lastWriteCallbackError.isNotBlank() -> lastWriteCallbackError
+                            else -> "write_rejected_off$offset"
+                        }
+                        return false
+                    }
+                }
+                if (payload.isEmpty()) break
+                offset = end
             }
-            if (payload.isEmpty()) break
-            offset = end
+            return true
         }
-        return true
+
+        if (writeAll(primaryWithResponse)) {
+            lastWriteError = ""
+            return true
+        }
+        // 若特征同时支持 Write 与 WriteWithoutResponse，一种方式失败时自动切另一种写模式重试
+        if (allowFallbackWriteType && primaryWithResponse && target.supportsWriteWithoutResponse && connectedPeripheral === peripheral) {
+            val firstErr = lastWriteError
+            if (writeAll(false)) {
+                lastWriteError = ""
+                lastWriteInfo += ",fallback=wnr(after:$firstErr)"
+                return true
+            }
+        }
+        return false
     }
 
     fun maxWriteLength(withResponse: Boolean = false): Int {
@@ -460,7 +503,8 @@ internal class IosBleTransport {
             didUpdateNotificationStateForCharacteristic: CBCharacteristic,
             error: NSError?,
         ) {
-            if (pendingNotifyCharacteristic !== didUpdateNotificationStateForCharacteristic) return
+            val expectedUuid = pendingNotifyCharacteristic?.UUID?.UUIDString ?: return
+            if (!matchUuid(expectedUuid, didUpdateNotificationStateForCharacteristic.UUID.UUIDString)) return
             val cont = pendingNotify ?: return
             pendingNotify = null
             pendingNotifyCharacteristic = null
@@ -473,10 +517,14 @@ internal class IosBleTransport {
             didWriteValueForCharacteristic: CBCharacteristic,
             error: NSError?,
         ) {
-            if (pendingWriteCharacteristic !== didWriteValueForCharacteristic) return
+            val expectedUuid = pendingWriteCharacteristic?.UUID?.UUIDString ?: return
+            if (!matchUuid(expectedUuid, didWriteValueForCharacteristic.UUID.UUIDString)) return
             val cont = pendingWrite ?: return
             pendingWrite = null
             pendingWriteCharacteristic = null
+            if (error != null) {
+                lastWriteCallbackError = "att_err_${error.code}_${error.localizedDescription.take(60)}"
+            }
             if (cont.isActive) cont.resume(error == null)
         }
     }

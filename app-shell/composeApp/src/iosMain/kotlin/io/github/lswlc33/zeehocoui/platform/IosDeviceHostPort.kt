@@ -609,10 +609,16 @@ private class IosDeviceHostSession(
             payload = frameBytes,
             withResponse = true,
             serviceUuid = ZeehoBleUuids.BLE1_SERVICE,
+            allowFallbackWriteType = true,
         )
         if (!written) {
             if (gaugeWaitDeferred === deferred) { gaugeWaitCommand = null; gaugeWaitDeferred = null }
-            return null to "write_failed"
+            val detail = buildString {
+                append("write_failed")
+                if (ble.lastWriteError.isNotBlank()) append("(").append(ble.lastWriteError).append(")")
+                if (ble.lastWriteInfo.isNotBlank()) append("[").append(ble.lastWriteInfo).append("]")
+            }
+            return null to detail
         }
         val reply = withTimeoutOrNull(timeoutMs) { deferred.await() }
         if (gaugeWaitDeferred === deferred) { gaugeWaitCommand = null; gaugeWaitDeferred = null }
@@ -624,6 +630,8 @@ private class IosDeviceHostSession(
         if (!ble.enableNotifyAndWait(ZeehoBleUuids.NOTIFY_CHAR, serviceUuid = ZeehoBleUuids.BLE1_SERVICE)) {
             return false to "notify_failed"
         }
+        // 等待车机 B357 CCCD 订阅状态稳定后再写 0x5A 认证帧
+        delay(120L)
         val authPayloadHex = "0a40" + encryptValueHex.lowercase()
         val (challengeFrame, challengeErr) = sendGaugeCommand(BLE1_AUTH, authPayloadHex, BLE1_CHALLENGE, 10_000L)
         if (challengeFrame == null) {
