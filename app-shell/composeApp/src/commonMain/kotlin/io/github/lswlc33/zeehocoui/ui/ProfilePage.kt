@@ -237,12 +237,14 @@ private fun ProfileRideCard(
             )
             val extra = listOfNotNull(
                 ride.brakes?.let { ProfileCell(stringResource(Res.string.profile_shared_brakes), it, stringResource(Res.string.profile_shared_times)) },
+                ride.bends?.let { ProfileCell(stringResource(Res.string.feedback_ride_records_cornering), it, stringResource(Res.string.profile_shared_times)) },
                 ride.overspeed?.let { ProfileCell(stringResource(Res.string.profile_shared_overspeed), it, stringResource(Res.string.profile_shared_times)) },
             )
             val cells = base + extra
             val rows = when (cells.size) {
                 5 -> listOf(cells.take(2), cells.drop(2))
                 6 -> cells.chunked(3)
+                7 -> listOf(cells.take(3), cells.drop(3).take(2), cells.drop(5))
                 else -> cells.chunked(2)
             }
             rows.forEach { row ->

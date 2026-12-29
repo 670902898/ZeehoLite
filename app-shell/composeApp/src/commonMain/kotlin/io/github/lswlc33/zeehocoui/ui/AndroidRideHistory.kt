@@ -64,6 +64,7 @@ internal fun AndroidRideHistoryPage(source: AppState, onBack: () -> Unit, onOpen
         if (!known) item("ride_partial") { AndroidRideNotice(stringResource(Res.string.ride_parity_incomplete_period), stringResource(Res.string.ride_parity_incomplete_hint)) }
         if (view == 0) {
             item("ride_month_summary") {
+                val analysis = androidRideReply(state, "analyse/" + month)?.obj()
                 AndroidRideCard {
                     Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -77,6 +78,9 @@ internal fun AndroidRideHistoryPage(source: AppState, onBack: () -> Unit, onOpen
                             RideSummaryLine(stringResource(Res.string.ride_parity_max_speed), androidRideNumber(androidRideMonthMetric(state, month, "maxSpeed", days)) + " km/h")
                         }
                         AndroidRideMonthDots(month, shown, today, Modifier.weight(1f))
+                    }
+                    if (analysis != null || shown.isNotEmpty()) {
+                        AndroidRideDrivingStatsOneRow(listOfNotNull(analysis), fallbackTrips = shown.map { it.row })
                     }
                 }
             }

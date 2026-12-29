@@ -106,7 +106,11 @@ internal fun AndroidRideDayPage(
             if (trips.isEmpty()) BasicComponent(summary = stringResource(Res.string.ride_parity_no_samples))
             else AndroidRideHourGrid(androidRideHourBuckets(trips))
         } }
-        item("ride_day_more") { AndroidRideFold(stringResource(Res.string.ride_parity_more_stats)) { AndroidRideDrivingStatsOneRow(listOfNotNull(day?.row)) } }
+        item("ride_day_more") {
+            AndroidRideFold(stringResource(Res.string.ride_parity_more_stats), initialExpanded = true) {
+                AndroidRideDrivingStatsOneRow(listOfNotNull(day?.row), fallbackTrips = trips)
+            }
+        }
         if (embeddedInTab) {
             item("ride_day_history") {
                 AndroidRideCard {
@@ -134,19 +138,36 @@ internal fun AndroidRideDayPage(
 }
 
 @Composable
-internal fun AndroidRideDrivingStatsOneRow(rows: List<kotlinx.serialization.json.JsonObject>) {
+internal fun AndroidRideDrivingStatsOneRow(
+    rows: List<kotlinx.serialization.json.JsonObject>,
+    fallbackTrips: List<kotlinx.serialization.json.JsonObject> = emptyList(),
+) {
     val fields = listOf(
         Res.string.ride_parity_acceleration to "accelerationTimes",
         Res.string.ride_parity_brakes to "brakesTimes",
         Res.string.feedback_ride_records_cornering to "bendingTimes",
     )
-    Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        fields.forEach { (label, field) ->
-            AndroidRideMetricValue(
-                stringResource(label),
-                androidRideNumber(if (rows.isEmpty()) null else androidRideSum(rows.map { it.number(field, field + "Day") }), 0),
-                stringResource(Res.string.android_ride_times),
-                Modifier.weight(1f),
+    // 服务端原生值优先；AE3 Pro 等服务端上报 0 或缺失时自动使用轨迹物理估算补齐
+    val summary = remember(rows, fallbackTrips) {
+        AndroidRideBehaviorAnalysis.summarize(rows, fallbackTrips)
+    }
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            fields.forEach { (label, field) ->
+                val metric = AndroidRideBehaviorAnalysis.metricForField(summary, field)
+                AndroidRideMetricValue(
+                    stringResource(label),
+                    androidRideNumber(metric?.count?.toDouble(), 0),
+                    stringResource(Res.string.android_ride_times),
+                    Modifier.weight(1f),
+                )
+            }
+        }
+        if (summary.hasAnyEstimated) {
+            Text(
+                stringResource(Res.string.ios_ride_behavior_estimated_hint),
+                style = COUITheme.textStyles.bodyXS,
+                color = COUITheme.colorScheme.labelTertiary,
             )
         }
     }

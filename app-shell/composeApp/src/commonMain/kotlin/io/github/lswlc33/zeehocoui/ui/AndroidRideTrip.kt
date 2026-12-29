@@ -95,7 +95,7 @@ internal fun AndroidRideTripPage(date: String, rawKey: String, source: AppState,
                     }
                 }
             } }
-            item("ride_more") { AndroidRideFold(stringResource(Res.string.ride_parity_more_stats)) {
+            item("ride_more") { AndroidRideFold(stringResource(Res.string.ride_parity_more_stats), initialExpanded = true) {
                 AndroidRideDrivingStatsOneRow(listOf(record))
             } }
         }

@@ -185,8 +185,8 @@ internal fun AndroidRideMetrics(cells: List<Triple<String, String, String>>) {
 }
 
 @Composable
-internal fun AndroidRideFold(title: String, content: @Composable () -> Unit) {
-    var open by remember { mutableStateOf(false) }
+internal fun AndroidRideFold(title: String, initialExpanded: Boolean = false, content: @Composable () -> Unit) {
+    var open by remember { mutableStateOf(initialExpanded) }
     AndroidRideCard {
         CardListGroup { item { BasicComponent(title = title,
             summary = stringResource(if (open) Res.string.ride_parity_collapse else Res.string.ride_parity_expand),

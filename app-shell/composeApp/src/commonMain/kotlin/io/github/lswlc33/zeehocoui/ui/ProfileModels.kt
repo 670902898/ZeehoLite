@@ -63,6 +63,7 @@ public data class ProfileRideModel(
     val maxSpeed: String = "—",
     val acceleration: String = "—",
     val brakes: String? = null,
+    val bends: String? = null,
     val overspeed: String? = null,
 )
 

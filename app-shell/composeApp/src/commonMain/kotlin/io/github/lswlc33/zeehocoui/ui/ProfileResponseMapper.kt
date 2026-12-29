@@ -51,6 +51,8 @@ public fun profileModelFromResponses(
     }
     fun extra(key: String): String? = ride.profileNumber(key)?.takeIf { it > 0 }
         ?.let { round(it).toLong().toString() }
+    fun nonNegative(vararg keys: String): String? = ride.profileNumber(*keys)?.takeIf { it >= 0 }
+        ?.let { round(it).toLong().toString() }
     val minutes = ride.profileNumber("ridingTimeUnitMinute", "ridingTime")?.takeIf { it > 0 }
     return ProfileModel(
         user = ProfileUserModel(
@@ -85,7 +87,8 @@ public fun profileModelFromResponses(
             duration = minutes?.let(::profileDuration) ?: "—",
             maxSpeed = ride.text("maxSpeed", fallback = "—"),
             acceleration = ride.text("accelerationTimes", fallback = "—"),
-            brakes = extra("brakesTimes"),
+            brakes = nonNegative("brakesTimes", "brakeTimes"),
+            bends = nonNegative("bendingTimes", "bendTimes"),
             overspeed = extra("extremeSpeedNumber"),
         ),
         accounts = accounts.copy(
