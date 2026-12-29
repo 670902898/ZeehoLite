@@ -408,7 +408,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
     // 地图快照与渲染缓存
     private var activeSnapshotter: MKMapSnapshotter?
-    private var lastSnapshot: MKMapSnapshot?
+    private var lastSnapshot: MKMapSnapshotter.Snapshot?
     private var lastSnapshotOrigin: CLLocationCoordinate2D?
     private var lastSnapshotHeading: Double = 0
     private var lastSnapshotAt: CFAbsoluteTime = 0
