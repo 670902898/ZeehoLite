@@ -17,6 +17,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.lswlc33.zeehocoui.platform.LocalAppHostCapabilities
 import io.github.lswlc33.zeehocoui.resources.Res
+import io.github.lswlc33.zeehocoui.resources.device_parity_cg_title
+import io.github.lswlc33.zeehocoui.resources.ios_vehicle_link_gauge_hint
 import io.github.lswlc33.zeehocoui.resources.vs_vehicle_link_carlife
 import io.github.lswlc33.zeehocoui.resources.vs_vehicle_link_carlife_hint
 import io.github.lswlc33.zeehocoui.resources.vs_vehicle_link_carplay_hint
@@ -46,7 +48,10 @@ internal fun VehicleLinkEntry(onOpen: (String) -> Unit, modifier: Modifier = Mod
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VehicleLinkAction(stringResource(Res.string.vs_vehicle_link_cast), stringResource(Res.string.vs_vehicle_link_cast_hint), { onOpen("projection_mirror") }, Modifier.weight(1f).fillMaxHeight())
                 VehicleLinkAction(stringResource(Res.string.vs_vehicle_link_carlife), linkHint, { onOpen("projection_car_link") }, Modifier.weight(1f).fillMaxHeight())
+            }
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VehicleLinkAction(stringResource(Res.string.vs_vehicle_link_navigation), stringResource(Res.string.vs_vehicle_link_navigation_hint), { onOpen("projection_navigation") }, Modifier.weight(1f).fillMaxHeight())
+                VehicleLinkAction(stringResource(Res.string.device_parity_cg_title), stringResource(Res.string.ios_vehicle_link_gauge_hint), { onOpen("gauge") }, Modifier.weight(1f).fillMaxHeight())
             }
         }
     }

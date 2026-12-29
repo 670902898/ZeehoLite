@@ -117,6 +117,7 @@
     <string name="ios_nav_settings">Settings</string>
     <string name="ios_ride_all_history_hint">View monthly, yearly rides and tracks</string>
     <string name="ios_ride_behavior_estimated_hint">Includes track estimates (computed from speed and heading when server reports 0)</string>
+    <string name="ios_vehicle_link_gauge_hint">Live Bluetooth gauge</string>
     <string name="ios_diagnostics">iOS diagnostics</string>
     <string name="ios_diagnostics_hint">Read-only iOS status; open from the last button in Login &amp; account.</string>
     <string name="ios_diagnostic_launch">Launch route</string>

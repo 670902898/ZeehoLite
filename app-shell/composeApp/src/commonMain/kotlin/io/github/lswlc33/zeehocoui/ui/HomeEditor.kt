@@ -124,8 +124,14 @@ internal fun HomeShortcut(id: String, open: (CouiRoute) -> Unit) {
                         Text(stringResource(Res.string.media_cm_cast_title))
                     }
                 }
-                Button(enabled = host.allowsRoute("projection_navigation"), onClick = { open(CouiRoute.ProjectionNavigation) }, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(Res.string.projection_navigation_title))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = host.allowsRoute("projection_navigation"), onClick = { open(CouiRoute.ProjectionNavigation) }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(Res.string.projection_navigation_title))
+                    }
+                    Button(onClick = { open(CouiRoute.Gauge) }, modifier = Modifier.weight(1f)) {
+                        Icon(CouiMaterialSymbols.Speed4Progress, null, Modifier.size(18.dp))
+                        Text(stringResource(Res.string.device_parity_cg_title))
+                    }
                 }
             }
         } else BasicComponent(title = stringResource(homeTiles.getValue(id)), onClick = {
