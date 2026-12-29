@@ -30,6 +30,12 @@ public data class ExternalBmsReading(
     val deltaVoltage: Double? = null,
     val temperature: Double? = null,
     val chargeState: ExternalBmsChargeState? = null,
+    val soc: Int? = null,
+    val soh: Int? = null,
+    val cellCount: Int? = null,
+    val chemistry: String? = null,
+    val totalAh: Double? = null,
+    val remainingAh: Double? = null,
 )
 
 public data class ExternalBmsGattProfile(
@@ -418,13 +424,48 @@ private class AntBmsProtocol : ExternalBmsProtocol {
             else -> null
         }
         val hwDelta = data.le16(offset + 48).takeIf { it in 1..6000 }?.div(1000.0)
+        val rawVoltage = data.le16(offset + 4) / 100.0
+        var currentA = data.le16(offset + 6).toShort() / 10.0
+        var powerW = data.le32(offset + 28).toDouble()
+        // Z-Link 同款电流与功率方向自检（约定：充电为负，放电为正；以板子自报充放电态与 P=U×I 互验）
+        if (charge == ExternalBmsChargeState.CHARGING && currentA > 0.2) {
+            currentA = -currentA
+        } else if (charge == ExternalBmsChargeState.DISCHARGING && currentA < -0.2) {
+            currentA = -currentA
+        }
+        val expectedPower = rawVoltage * currentA
+        if (abs(currentA) >= 0.3 && abs(powerW) >= 10.0 && (powerW * expectedPower) < 0.0) {
+            powerW = -powerW
+        }
+        val rawSoc = data.le16(offset + 8)
+        val soc = rawSoc.takeIf { it in 1..100 || (it == 0 && rawVoltage in 1.0..50.0) }
+        val soh = data.le16(offset + 10).takeIf { it in 1..100 }
+        val totalAh = data.ule32(offset + 12).takeIf { it in 5_000_000L..500_000_000L }?.let { it / 1_000_000.0 }
+        val remainingAh = data.ule32(offset + 16).takeIf { it in 0L..500_000_000L }?.let { it / 1_000_000.0 }
+        val maxCellV = cellVolts.maxOrNull()
+        val chemistry = when (data.u8(0)) {
+            1 -> "三元锂"
+            2 -> "磷酸铁锂"
+            3 -> "钛酸锂"
+            else -> when {
+                maxCellV != null && maxCellV > 3.68 -> "三元锂"
+                maxCellV != null && maxCellV in 2.60..3.65 && cells in listOf(4, 8, 12, 16, 20, 24) -> null
+                else -> null
+            }
+        }
         ExternalBmsReading(
-            voltage = data.le16(offset + 4) / 100.0,
-            current = data.le16(offset + 6).toShort() / 10.0,
-            power = data.le32(offset + 28).toDouble(),
+            voltage = rawVoltage,
+            current = currentA,
+            power = powerW,
             deltaVoltage = hwDelta ?: delta(cellVolts),
             temperature = maxTemperature(temperatures),
             chargeState = charge,
+            soc = soc,
+            soh = soh,
+            cellCount = cells,
+            chemistry = chemistry,
+            totalAh = totalAh,
+            remainingAh = remainingAh,
         )
     }
     private fun query(): ByteArray = byteArrayOf(0x7E, 0xA1.toByte(), 1, 0, 0, 0xF5.toByte(), 0x58, 0x62, 0xAA.toByte(), 0x55)

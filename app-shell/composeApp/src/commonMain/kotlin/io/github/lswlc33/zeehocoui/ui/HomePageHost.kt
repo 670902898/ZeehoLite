@@ -182,8 +182,17 @@ internal fun HomePage(
     var batterySettings by remember(parkingIdentity) { mutableStateOf(false) }
     var batteryRevision by remember(parkingIdentity) { mutableIntStateOf(0) }
     var heroRangeReadout by remember(parkingIdentity) { mutableStateOf<BatteryRangeReadout?>(null) }
+    // 外接 BMS（如蚂蚁保护板）实时在线时，每 5 秒或 SOC/充放电状态变化即触发首页软件估算续航刷新
+    val bmsRangeTrigger by remember(external) {
+        derivedStateOf {
+            val snap = external?.value
+            if (snap != null && snap.connected && !snap.stale && snap.lastDataAtMs > 0L) {
+                Triple(snap.soc, snap.chargeState, snap.lastDataAtMs / 5_000L)
+            } else null
+        }
+    }
     // Window focus gates the read, but does not define the retained range snapshot's identity.
-    LaunchedEffect(repository, historyHost, parkingIdentity, state.updatedAt, primaryMetric, readOnlyPreview, batteryRevision) {
+    LaunchedEffect(repository, historyHost, parkingIdentity, state.updatedAt, primaryMetric, readOnlyPreview, batteryRevision, bmsRangeTrigger) {
         snapshotFlow { currentHomeWindowFocused.value }.distinctUntilChanged().collectLatest { focused ->
             val capture = parkingIdentity ?: return@collectLatest
             if (primaryMetric != "range" || readOnlyPreview || !focused || historyHost == null ||

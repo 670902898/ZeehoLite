@@ -58,11 +58,14 @@ private fun NSData.toWidgetHistoryBytes(): ByteArray {
 public class IosHistoryHostPort(
     private val repository: AppRepository,
     appGroupIdentifier: String? = null,
+    private val externalBmsSnapshot: () -> DeviceExternalSnapshot? = { null },
 ) : HistoryHostPort {
     private val widgetAppGroupIdentifier = appGroupIdentifier?.trim()?.takeIf { it.startsWith("group.") }
     private val defaults = NSUserDefaults.standardUserDefaults
     private val json = Json { ignoreUnknownKeys = true }
     private val chargeLog = SharedChargeLog()
+    private var lastBmsLedgerAtMs: Long = 0L
+    private var lastBmsLedgerSoc: Int? = null
 
     /** One local ledger per verified account, vehicle membership owner and VIN. Legacy VIN-only rows never migrate. */
     private data class IosLedgerScope(val accountId: String, val ownerAccountId: String, val vin: String) {
@@ -430,6 +433,52 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         return true
     }
 
+    /**
+     * 将外接蓝牙保护板（如蚂蚁 ANT~BLE24EKCB-3A8L）的实时高精读数（电压/电流/功率/SOC/充放电态）
+     * 节流并入本地电池台账，供 ZLinkRangeLearner 与电池健康分析持续自学习。
+     */
+    public fun recordBmsObservation(state: AppState, bms: DeviceExternalSnapshot) {
+        if (!bms.connected || bms.stale) return
+        val identity = state.historyIdentity() ?: return
+        val scope = scopeOf(identity) ?: return
+        val now = nowMillis()
+        if (bms.lastDataAtMs <= 0L || now - bms.lastDataAtMs > 15_000L) return
+        val voltage = bms.voltage?.takeIf { it.isFinite() && it in 1.0..160.0 } ?: return
+        val current = bms.current?.takeIf { it.isFinite() && it in -500.0..500.0 } ?: return
+        val power = bms.power?.takeIf { it.isFinite() } ?: (voltage * current)
+        val home = state.responses["vehicle_home"]?.takeIf { it.ok }?.obj()
+        val soc = bms.soc?.takeIf { it in 0..100 } ?: state.status?.soc?.let { kotlin.math.round(it).toInt() }?.takeIf { it in 0..100 } ?: return
+        // 节流：每 30 秒写一条，或 SOC 发生变动时立即记录
+        if (now - lastBmsLedgerAtMs < 30_000L && lastBmsLedgerSoc == soc) return
+        lastBmsLedgerAtMs = now
+        lastBmsLedgerSoc = soc
+        val mileageKm = home?.num("totalRideMile", "totalMileage", "mileage") ?: state.status?.mileageKm
+        val odo = mileageKm?.takeIf { it >= 0.0 && it <= Int.MAX_VALUE / 1000.0 }
+            ?.let { kotlin.math.round(it * 1000.0).toInt() } ?: -1
+        val chargeState = when (bms.chargeState) {
+            "CHARGING" -> 1
+            "DISCHARGING" -> 0
+            "IDLE" -> 0
+            else -> if (current < -0.5) 1 else 0
+        }
+        val record = BatteryRecord(
+            t = now,
+            v = voltage,
+            a = kotlin.math.abs(current),
+            w = kotlin.math.abs(power),
+            soc = soc,
+            temp = bms.temperature?.takeIf { it.isFinite() && it in -50.0..150.0 }?.let { kotlin.math.round(it).toInt() } ?: -128,
+            state = chargeState,
+            powered = if (chargeState == 1 || kotlin.math.abs(current) >= 0.5) 1 else 0,
+            odo = odo,
+            chargedMin = -1,
+        )
+        val ledger = loadLedger(scope).toMutableList()
+        if (ledger.lastOrNull()?.t == now) ledger[ledger.lastIndex] = record else ledger += record
+        val trimmed = ledger.filter { it.t >= now - LEDGER_RETENTION_MS }.takeLast(MAX_RECORDS)
+        saveLedger(scope, trimmed)
+    }
+
     override suspend fun batteryRange(identity: AppFeatureIdentity): BatteryRangeReadout? {
         if (!repository.featureIdentityCurrent(identity)) return null
         val scope = scopeOf(identity) ?: return null
@@ -437,15 +486,33 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         importWidgetHistory(scope, now)
         val pref = loadRangePref(scope)
         val st = repository.state.value
-        val soc = st.status?.soc
         val home = st.responses["vehicle_home"]?.takeIf { it.ok }?.obj()
+        val liveBms = externalBmsSnapshot()?.takeIf {
+            it.connected && !it.stale && it.lastDataAtMs > 0L && now - it.lastDataAtMs <= 15_000L
+        }
+        val soc = liveBms?.soc?.toDouble() ?: st.status?.soc
         val reportedRemaining = home?.num("hmiRidableMile", "remainingMileage", "range", "rangeKm")
         val currentOdoKm = home?.num("totalRideMile", "totalMileage", "mileage") ?: st.status?.mileageKm
-        val isCharging = (chargingOf(home) == 1)
+        val isCharging = when (liveBms?.chargeState) {
+            "CHARGING" -> true
+            "DISCHARGING" -> false
+            else -> (chargingOf(home) == 1)
+        }
         val spec = loadBatterySpec(scope)
-        val totalWh = if (spec?.voltage != null && spec.ampHours != null) {
+        val specTotalWh = if (spec?.voltage != null && spec.ampHours != null) {
             spec.voltage * spec.ampHours * (if (spec.dual) 2.0 else 1.0)
         } else null
+        // 若未手填电池铭牌，但蚂蚁 BMS 实时报出了物理容量 Ah 与串数，则自动推算真实总能量 Wh
+        val bmsTotalWh = if (liveBms?.totalAh != null && liveBms.totalAh in 5.0..500.0) {
+            val nominalV = when {
+                liveBms.cellCount != null && liveBms.cellCount in 4..40 ->
+                    liveBms.cellCount * (if (liveBms.chemistry == "磷酸铁锂") 3.2 else 3.6)
+                liveBms.voltage != null && liveBms.voltage in 20.0..150.0 -> liveBms.voltage
+                else -> null
+            }
+            nominalV?.let { it * liveBms.totalAh }
+        } else null
+        val totalWh = specTotalWh ?: bmsTotalWh
 
         val ledger = loadLedger(scope)
         val zlink = ZLinkRangeLearner.estimate(

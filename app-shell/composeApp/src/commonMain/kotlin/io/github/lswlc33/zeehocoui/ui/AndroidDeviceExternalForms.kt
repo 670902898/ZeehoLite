@@ -273,8 +273,19 @@ internal fun AndroidDeviceExternalTelemetry(snapshot: DeviceExternalSnapshot, on
     MediaHomeSurfaceCard(surface.then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(device.name.ifBlank { stringResource(Res.string.device_parity_cext_unnamed_device) }, Modifier.weight(1f), style = COUITheme.textStyles.bodyM, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(stringResource(externalConnectionLabel(snapshot.connection)), Modifier.weight(1f),
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(device.name.ifBlank { stringResource(Res.string.device_parity_cext_unnamed_device) }, style = COUITheme.textStyles.bodyM, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val specSummary = buildList {
+                        snapshot.cellCount?.takeIf { it > 0 }?.let { add("${it}S") }
+                        if (snapshot.chemistry.isNotBlank()) add(snapshot.chemistry)
+                        snapshot.soc?.takeIf { it in 0..100 }?.let { add("SOC $it%") }
+                        snapshot.soh?.takeIf { it in 1..100 }?.let { add("SOH $it%") }
+                    }.joinToString(" · ")
+                    if (specSummary.isNotBlank()) {
+                        Text(specSummary, style = COUITheme.textStyles.bodyXS, color = COUITheme.colorScheme.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Text(stringResource(externalConnectionLabel(snapshot.connection)),
                     style = COUITheme.textStyles.bodyXS, color = COUITheme.colorScheme.labelSecondary, textAlign = TextAlign.End, maxLines = 2)
             }
             Column(Modifier.fillMaxWidth().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

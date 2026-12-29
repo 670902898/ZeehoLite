@@ -1586,8 +1586,10 @@ private class IosSharedExternalBmsHost(
     private var protocol: ExternalBmsProtocol? = null
     private var pollJob: Job? = null
     private var silentReconnectJob: Job? = null
+    private var autoReconnectJob: Job? = null
     private var sessionId: Long = 0L
     private var connectedAtMs: Long = 0L
+    private var channelStartedAtMs: Long = 0L
     private var lastDataAtMs: Long = 0L
     private var lastReading: ExternalBmsReading = ExternalBmsReading()
     private var writeWithResponse: Boolean = true
@@ -1595,7 +1597,13 @@ private class IosSharedExternalBmsHost(
     private var writeServiceUuid: String = ""
     private var writeCharUuid: String = ""
     private var notifyCharUuid: String = ""
+    private var candidateChannels: List<Pair<IosBleCharacteristicInfo, IosBleCharacteristicInfo>> = emptyList()
+    private var activeChannelIndex: Int = 0
     private var activeSecret: String? = null
+    private var manuallyDisconnected: Boolean = false
+    private var autoReconnectAttempts: Int = 0
+    private var loggedProfileThisSession: Boolean = false
+    private var loggedDirectionThisSession: Boolean = false
 
     private val mutable = MutableStateFlow(
         DeviceExternalSnapshot(
@@ -1618,18 +1626,19 @@ private class IosSharedExternalBmsHost(
         mutable.update { it.copy(permissionGranted = true, bluetoothEnabled = on) }
     }
 
-    /** 首页调用：仅在已授权蓝牙且存在已记住外设（如 ANT~BLE24EKCB-3A8L）时静默重连，不主动弹窗。 */
+    /** 首页调用：仅在已授权蓝牙且存在已记住外设（如 ANT~BLE24EKCB-3A8L）且未手动断开时静默重连。 */
     fun homeFeed(identity: AppFeatureIdentity): StateFlow<DeviceExternalSnapshot> {
         syncVehicleAvailability(identity.vin.isNotBlank())
         val remembered = mutable.value.remembered ?: loadRemembered()
-        if (remembered != null && remembered.family.supportsConnection && ble.isAuthorized()) {
+        if (remembered != null && remembered.family.supportsConnection && !manuallyDisconnected && ble.isAuthorized()) {
             val cur = mutable.value
             if (!cur.connected && !cur.busy && silentReconnectJob?.isActive != true) {
                 silentReconnectJob = scope.launch {
                     if (!repository.featureIdentityCurrent(identity)) return@launch
                     val on = ble.waitForPoweredOn(2_000L)
                     if (!on) return@launch
-                    if (!mutable.value.connected && !mutable.value.busy) {
+                    if (!manuallyDisconnected && !mutable.value.connected && !mutable.value.busy) {
+                        autoReconnectAttempts = 0
                         connectInternal(
                             params = buildMap {
                                 put("id", remembered.id)
@@ -1693,6 +1702,9 @@ private class IosSharedExternalBmsHost(
 
     suspend fun retry(): DeviceHostResult {
         val remembered = mutable.value.remembered ?: return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
+        manuallyDisconnected = false
+        autoReconnectAttempts = 0
+        cancelAutoReconnect()
         val params = buildMap {
             put("id", remembered.id)
             put("family", remembered.family.name)
@@ -1701,7 +1713,12 @@ private class IosSharedExternalBmsHost(
         return connectInternal(params, explicit = true)
     }
 
-    suspend fun connect(params: Map<String, String>): DeviceHostResult = connectInternal(params, explicit = true)
+    suspend fun connect(params: Map<String, String>): DeviceHostResult {
+        manuallyDisconnected = false
+        autoReconnectAttempts = 0
+        cancelAutoReconnect()
+        return connectInternal(params, explicit = true)
+    }
 
     private suspend fun connectInternal(params: Map<String, String>, explicit: Boolean): DeviceHostResult {
         val id = params["id"].orEmpty()
@@ -1747,6 +1764,12 @@ private class IosSharedExternalBmsHost(
                 deltaVoltage = null,
                 temperature = null,
                 chargeState = "",
+                soc = null,
+                soh = null,
+                cellCount = null,
+                chemistry = "",
+                totalAh = null,
+                remainingAh = null,
                 stale = false,
                 lastDataAtMs = 0L,
                 error = "",
@@ -1766,6 +1789,7 @@ private class IosSharedExternalBmsHost(
         }
         if (peripheral == null) {
             mutable.update { it.copy(busy = false, connected = false, connection = "DISCONNECTED", error = "CONNECT_FAILED") }
+            scheduleAutoReconnectIfNeeded("scan_not_found")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
 
@@ -1773,45 +1797,69 @@ private class IosSharedExternalBmsHost(
         protocol = proto
         lastReading = ExternalBmsReading()
         lastDataAtMs = 0L
+        loggedProfileThisSession = false
+        loggedDirectionThisSession = false
         val chars = ble.connect(
             peripheral = peripheral,
             onNotify = { charUuid, bytes -> handleNotify(curSessionId, charUuid, bytes) },
-            onDisconnect = {
+            onDisconnect = { reason ->
                 if (curSessionId == sessionId) {
                     stopPolling()
                     mutable.update { it.copy(connected = false, busy = false, connection = "DISCONNECTED", telemetryDevice = null) }
+                    IosAppLog.event("ant-bms", "iOS 保护板", "意外断开 name=${device.name} reason=${reason ?: "unknown"}")
+                    scheduleAutoReconnectIfNeeded(reason ?: "disconnected")
                 }
             },
         )
         if (chars == null || curSessionId != sessionId) {
             stopPolling()
             mutable.update { it.copy(busy = false, connected = false, connection = "DISCONNECTED", error = "CONNECT_FAILED") }
+            scheduleAutoReconnectIfNeeded("connect_failed")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
-        val channel = selectChannel(family, chars) ?: run {
+        val channels = selectChannels(family, chars)
+        if (channels.isEmpty()) {
             stopPolling()
             ble.disconnect()
             mutable.update { it.copy(busy = false, connected = false, connection = "DISCONNECTED", error = "UNSUPPORTED_GATT") }
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
-        val (writeChar, notifyChar) = channel
-        writeServiceUuid = ExternalBmsIdentity.normalizeUuid(writeChar.serviceUuid)
-        writeCharUuid = ExternalBmsIdentity.normalizeUuid(writeChar.uuid)
-        notifyCharUuid = ExternalBmsIdentity.normalizeUuid(notifyChar.uuid)
-        // ANT BMS 在 iOS CoreBluetooth 上默认先用 WriteWithoutResponse（支持时更快），若 3 秒无回包自动翻转
-        writeWithResponse = if (family == DeviceExternalFamily.ANT && writeChar.supportsWriteWithoutResponse) false else writeChar.supportsWriteWithResponse
-        writeFlipped = false
+        candidateChannels = channels
+        activeChannelIndex = 0
 
-        mutable.update { it.copy(connection = "SUBSCRIBING") }
-        val notifyOk = ble.enableNotifyAndWait(notifyChar.uuid, timeoutMs = 4_000L, serviceUuid = notifyChar.serviceUuid)
-        if ((!notifyOk && family != DeviceExternalFamily.YANYANG) || curSessionId != sessionId) {
+        suspend fun activateChannel(index: Int): Boolean {
+            val (wChar, nChar) = candidateChannels[index]
+            writeServiceUuid = ExternalBmsIdentity.normalizeUuid(wChar.serviceUuid)
+            writeCharUuid = ExternalBmsIdentity.normalizeUuid(wChar.uuid)
+            notifyCharUuid = ExternalBmsIdentity.normalizeUuid(nChar.uuid)
+            // ANT BMS 在 iOS CoreBluetooth 上默认先用 WriteWithoutResponse（支持时更快），若 3 秒无回包自动翻转
+            writeWithResponse = if (family == DeviceExternalFamily.ANT && wChar.supportsWriteWithoutResponse) false else wChar.supportsWriteWithResponse
+            writeFlipped = false
+            protocol?.reset()
+            mutable.update { it.copy(connection = "SUBSCRIBING") }
+            val notifyOk = ble.enableNotifyAndWait(nChar.uuid, timeoutMs = 4_000L, serviceUuid = nChar.serviceUuid)
+            if ((!notifyOk && family != DeviceExternalFamily.YANYANG) || curSessionId != sessionId) return false
+            delay(120L)
+            channelStartedAtMs = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+            val label = if (index == 0) "默认通道" else "备用通道#$index"
+            IosAppLog.event("ant-bms", "iOS 保护板", "$label ch=${wChar.uuid}->${nChar.uuid} (候选 ${candidateChannels.size} 条)")
+            val initOk = sendFrames(proto.initialFrames())
+            if (!initOk && wChar.supportsWriteWithResponse && wChar.supportsWriteWithoutResponse) {
+                writeWithResponse = !writeWithResponse
+                writeFlipped = true
+                sendFrames(proto.initialFrames())
+            }
+            return true
+        }
+
+        if (!activateChannel(0)) {
             stopPolling()
             ble.disconnect()
             mutable.update { it.copy(busy = false, connected = false, connection = "DISCONNECTED", error = "NOTIFY_FAILED") }
+            scheduleAutoReconnectIfNeeded("notify_failed")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
-        delay(120L)
-        connectedAtMs = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+        connectedAtMs = channelStartedAtMs
         mutable.update {
             it.copy(
                 busy = false,
@@ -1821,27 +1869,32 @@ private class IosSharedExternalBmsHost(
                 error = "",
             )
         }
-        IosAppLog.event("ant-bms", "iOS 保护板", "connected name=${device.name} family=${family.name} ch=${writeChar.uuid}->${notifyChar.uuid}")
-        val initOk = sendFrames(proto.initialFrames())
-        if (!initOk && writeChar.supportsWriteWithResponse && writeChar.supportsWriteWithoutResponse) {
-            writeWithResponse = !writeWithResponse
-            writeFlipped = true
-            sendFrames(proto.initialFrames())
-        }
         pollJob = scope.launch {
-            val canFlip = writeChar.supportsWriteWithResponse && writeChar.supportsWriteWithoutResponse
             while (curSessionId == sessionId) {
                 delay(1_000L)
                 if (curSessionId != sessionId) break
                 val now = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
-                if (lastDataAtMs == 0L && canFlip && !writeFlipped && now - connectedAtMs >= 3_000L) {
+                val curPair = candidateChannels.getOrNull(activeChannelIndex)
+                val canFlip = curPair != null && curPair.first.supportsWriteWithResponse && curPair.first.supportsWriteWithoutResponse
+                if (lastDataAtMs == 0L && canFlip && !writeFlipped && now - channelStartedAtMs >= 3_000L) {
                     writeWithResponse = !writeWithResponse
                     writeFlipped = true
+                    IosAppLog.event("ant-bms", "iOS 保护板", "3s 无回包翻转写模式 withResponse=$writeWithResponse")
                     val retryFrames = proto.initialFrames().ifEmpty { proto.nextPollFrames() }
                     sendFrames(retryFrames)
                     continue
                 }
-                if (lastDataAtMs == 0L && now - connectedAtMs >= 15_000L) {
+                // Z-Link 同款备用通道顺次切换：当前通道 6 秒无有效帧则切下一条候选通道（如 FFE1→FFF3/FFF4→FFF5/FFF6）
+                if (lastDataAtMs == 0L && activeChannelIndex + 1 < candidateChannels.size && now - channelStartedAtMs >= 6_000L) {
+                    val nextIdx = activeChannelIndex + 1
+                    activeChannelIndex = nextIdx
+                    if (activateChannel(nextIdx)) {
+                        mutable.update { it.copy(connection = "WAITING_DATA", error = "") }
+                        continue
+                    }
+                }
+                val totalTimeoutMs = 15_000L + (candidateChannels.size - 1) * 6_000L
+                if (lastDataAtMs == 0L && now - connectedAtMs >= totalTimeoutMs) {
                     mutable.update { it.copy(stale = true, error = "DATA_TIMEOUT") }
                 } else if (lastDataAtMs > 0L && now - lastDataAtMs >= 15_000L) {
                     mutable.update { it.copy(stale = true) }
@@ -1854,7 +1907,43 @@ private class IosSharedExternalBmsHost(
         return DeviceHostResult("DEVICE_SAVED", true)
     }
 
+    private fun cancelAutoReconnect() {
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+    }
+
+    private fun scheduleAutoReconnectIfNeeded(reason: String) {
+        if (manuallyDisconnected || !ble.isAuthorized()) return
+        val remembered = mutable.value.remembered ?: loadRemembered() ?: return
+        if (!remembered.family.supportsConnection) return
+        if (autoReconnectAttempts >= RECONNECT_DELAYS_MS.size) {
+            IosAppLog.event("ant-bms", "iOS 保护板", "已达最大自动重连次数(${RECONNECT_DELAYS_MS.size})，等待回到首页或手动重试")
+            return
+        }
+        if (autoReconnectJob?.isActive == true) return
+        val attempt = autoReconnectAttempts + 1
+        val delayMs = RECONNECT_DELAYS_MS[autoReconnectAttempts]
+        autoReconnectAttempts = attempt
+        IosAppLog.event("ant-bms", "iOS 保护板", "排重连第 $attempt 次 · ${delayMs / 1000} 秒后（原因：$reason）")
+        autoReconnectJob = scope.launch {
+            delay(delayMs)
+            if (manuallyDisconnected || mutable.value.connected || mutable.value.busy) return@launch
+            if (!ble.waitForPoweredOn(2_000L)) return@launch
+            connectInternal(
+                params = buildMap {
+                    put("id", remembered.id)
+                    put("family", remembered.family.name)
+                    activeSecret?.let { put("secret", it) }
+                },
+                explicit = false,
+            )
+        }
+    }
+
     fun disconnect(): DeviceHostResult {
+        manuallyDisconnected = true
+        autoReconnectAttempts = 0
+        cancelAutoReconnect()
         stopPolling()
         ble.disconnect()
         mutable.update { it.copy(connected = false, busy = false, connection = "DISCONNECTED", telemetryDevice = null) }
@@ -1862,12 +1951,20 @@ private class IosSharedExternalBmsHost(
     }
 
     fun forget(): DeviceHostResult {
+        manuallyDisconnected = true
+        autoReconnectAttempts = 0
+        cancelAutoReconnect()
         stopPolling()
         ble.disconnect()
         activeSecret = null
         defaults.removeObjectForKey(KEY_EXTERNAL_REMEMBERED)
         defaults.synchronize()
-        mutable.update { it.copy(remembered = null, connected = false, telemetryDevice = null, connection = "DISCONNECTED", error = "") }
+        mutable.update {
+            it.copy(
+                remembered = null, connected = false, telemetryDevice = null, connection = "DISCONNECTED", error = "",
+                soc = null, soh = null, cellCount = null, chemistry = "", totalAh = null, remainingAh = null,
+            )
+        }
         return DeviceHostResult("DEVICE_SAVED", true)
     }
 
@@ -1894,11 +1991,38 @@ private class IosSharedExternalBmsHost(
                 deltaVoltage = r.deltaVoltage ?: merged.deltaVoltage,
                 temperature = r.temperature ?: merged.temperature,
                 chargeState = r.chargeState ?: merged.chargeState,
+                soc = r.soc ?: merged.soc,
+                soh = r.soh ?: merged.soh,
+                cellCount = r.cellCount ?: merged.cellCount,
+                chemistry = r.chemistry ?: merged.chemistry,
+                totalAh = r.totalAh ?: merged.totalAh,
+                remainingAh = r.remainingAh ?: merged.remainingAh,
             )
         }
         lastReading = merged
+        autoReconnectAttempts = 0
         val now = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
         lastDataAtMs = now
+        if (!loggedProfileThisSession && (merged.cellCount != null || merged.soc != null)) {
+            loggedProfileThisSession = true
+            IosAppLog.event(
+                "ant-bms",
+                "iOS 保护板",
+                "BMS 档案 · ${merged.cellCount?.let { "${it}S" } ?: "--"} ${merged.chemistry.orEmpty()} SOC=${merged.soc ?: -1}% SOH=${merged.soh ?: -1}%",
+            )
+        }
+        val checkV = merged.voltage
+        val checkI = merged.current
+        if (!loggedDirectionThisSession && checkV != null && checkI != null && kotlin.math.abs(checkI) >= 0.5) {
+            loggedDirectionThisSession = true
+            val calcW = (checkV * checkI).toInt()
+            val repW = merged.power?.toInt()
+            IosAppLog.event(
+                "ant-bms",
+                "iOS 保护板",
+                "方向自检 · I=${checkI}A 状态=${merged.chargeState?.name ?: "--"} P=U×I=${calcW}W 报=${repW ?: "--"}W",
+            )
+        }
         mutable.update {
             it.copy(
                 connected = true,
@@ -1910,6 +2034,12 @@ private class IosSharedExternalBmsHost(
                 deltaVoltage = merged.deltaVoltage,
                 temperature = merged.temperature,
                 chargeState = merged.chargeState?.name ?: "",
+                soc = merged.soc,
+                soh = merged.soh,
+                cellCount = merged.cellCount,
+                chemistry = merged.chemistry.orEmpty(),
+                totalAh = merged.totalAh,
+                remainingAh = merged.remainingAh,
                 stale = false,
                 lastDataAtMs = now,
                 error = "",
@@ -1948,22 +2078,30 @@ private class IosSharedExternalBmsHost(
         return hints.singleOrNull() ?: DeviceExternalFamily.UNKNOWN
     }
 
-    private fun selectChannel(family: DeviceExternalFamily, chars: List<IosBleCharacteristicInfo>): Pair<IosBleCharacteristicInfo, IosBleCharacteristicInfo>? {
+    private fun selectChannels(family: DeviceExternalFamily, chars: List<IosBleCharacteristicInfo>): List<Pair<IosBleCharacteristicInfo, IosBleCharacteristicInfo>> {
         val profiles = ExternalBmsIdentity.gattProfiles(family)
+        val out = mutableListOf<Pair<IosBleCharacteristicInfo, IosBleCharacteristicInfo>>()
+        val seen = LinkedHashSet<String>()
         for (profile in profiles) {
             val inService = chars.filter { ExternalBmsIdentity.normalizeUuid(it.serviceUuid) == profile.serviceUuid }
             if (inService.isEmpty()) continue
-            if (profile.discoverByProperties) {
+            val pair = if (profile.discoverByProperties) {
                 val w = inService.firstOrNull { it.writable }
                 val n = inService.firstOrNull { it.notifiable }
-                if (w != null && n != null) return w to n
-                continue
+                if (w != null && n != null) w to n else null
+            } else {
+                val w = inService.firstOrNull { ExternalBmsIdentity.normalizeUuid(it.uuid) == profile.writeUuid && it.writable }
+                val n = inService.firstOrNull { ExternalBmsIdentity.normalizeUuid(it.uuid) == profile.notifyUuid && it.notifiable }
+                if (w != null && n != null) w to n else null
             }
-            val w = inService.firstOrNull { ExternalBmsIdentity.normalizeUuid(it.uuid) == profile.writeUuid && it.writable }
-            val n = inService.firstOrNull { ExternalBmsIdentity.normalizeUuid(it.uuid) == profile.notifyUuid && it.notifiable }
-            if (w != null && n != null) return w to n
+            if (pair != null) {
+                val key = ExternalBmsIdentity.normalizeUuid(pair.first.serviceUuid) + "/" +
+                    ExternalBmsIdentity.normalizeUuid(pair.first.uuid) + "->" +
+                    ExternalBmsIdentity.normalizeUuid(pair.second.uuid)
+                if (seen.add(key)) out += pair
+            }
         }
-        return null
+        return out
     }
 
     private fun saveRemembered(device: DeviceExternalDevice) {
@@ -1982,6 +2120,7 @@ private class IosSharedExternalBmsHost(
     private companion object {
         private const val KEY_EXTERNAL_REMEMBERED = "zeehocoui.external.remembered.v1"
         private val BMS_KNOWN_SERVICES = listOf("FFE0", "FF00", "FEE9", "FA00")
+        private val RECONNECT_DELAYS_MS = longArrayOf(3_000L, 6_000L, 12_000L, 20_000L, 30_000L, 30_000L)
     }
 }
 

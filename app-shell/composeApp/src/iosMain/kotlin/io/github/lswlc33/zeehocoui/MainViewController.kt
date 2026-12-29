@@ -93,7 +93,9 @@ private fun createMainViewController(
         }
         val mallPort = remember(repository, client) { IosMallHostPort(repository, client) }
         val vehicleSettingsPort = remember { IosVehicleSettingsPlatformPort() }
-        val historyPort = remember(repository, delegate) { IosHistoryHostPort(repository, delegate?.appGroupIdentifier()) }
+        val historyPort = remember(repository, delegate, deviceHostPort) {
+            IosHistoryHostPort(repository, delegate?.appGroupIdentifier()) { deviceHostPort.snapshot.value.external }
+        }
         val phoneLoginPort = remember(repository, client) { IosPhoneLoginHostPort(repository, client) }
         val scope = rememberCoroutineScope()
         val surfaces = remember(repository, delegate) { delegate?.let {
@@ -106,6 +108,17 @@ private fun createMainViewController(
                 // off the Compose/UIKit dispatcher so refresh bursts cannot block a frame.
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     historyPort.recordObservation(state)
+                }
+            }
+        }
+        LaunchedEffect(deviceHostPort, repository, historyPort) {
+            deviceHostPort.snapshot.collect { snap ->
+                val bms = snap.external
+                if (bms.connected && !bms.stale && bms.lastDataAtMs > 0L) {
+                    val state = repository.state.value
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        historyPort.recordBmsObservation(state, bms)
+                    }
                 }
             }
         }
