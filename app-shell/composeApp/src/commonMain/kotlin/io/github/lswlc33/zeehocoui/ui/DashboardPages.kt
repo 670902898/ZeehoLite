@@ -30,11 +30,8 @@ import io.github.lswlc33.zeehocoui.vehicle.settings.VehicleSettingsPage
 import io.github.suqi8.coui.kmp.basic.*
 import io.github.suqi8.coui.kmp.blur.isRuntimeShaderSupported
 import io.github.suqi8.coui.kmp.icon.COUIIcons
-import io.github.suqi8.coui.kmp.icon.extended.Contacts
-import io.github.suqi8.coui.kmp.icon.extended.Recording
-import io.github.suqi8.coui.kmp.icon.extended.ScreenMirroring
+import io.github.suqi8.coui.kmp.icon.extended.GridView
 import io.github.suqi8.coui.kmp.icon.extended.Settings
-import io.github.suqi8.coui.kmp.icon.extended.Tasks
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import org.jetbrains.compose.resources.stringResource
 import kotlinx.coroutines.flow.collectLatest
@@ -60,7 +57,7 @@ internal fun DashboardPage(
     onThemeChange: (CouiThemePreferences) -> Unit,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val pagerState = rememberPagerState(initialPage = tab) { 3 }
+    val pagerState = rememberPagerState(initialPage = tab.coerceIn(0, 3)) { 4 }
     var programmaticTarget by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
     val task = rememberUiTask(replies = state.responses)
@@ -102,9 +99,11 @@ internal fun DashboardPage(
     fun open(path: String) = onOpen(parseCouiRoute(path))
     LaunchedEffect(pendingControl?.id) { if (pendingControl != null) tab = 0 }
     LaunchedEffect(tab) {
-        if (pagerState.currentPage != tab) {
-            programmaticTarget = tab
-            try { pagerState.animateScrollToPage(tab) }
+        val target = tab.coerceIn(0, 3)
+        if (target != tab) tab = target
+        if (pagerState.currentPage != target) {
+            programmaticTarget = target
+            try { pagerState.animateScrollToPage(target) }
             finally { programmaticTarget = null }
         }
     }
@@ -127,37 +126,19 @@ internal fun DashboardPage(
         artwork = currentMediaSnapshot?.artwork,
         playing = currentMediaSnapshot?.playing == true,
     ) {
-        val twinGaugeSupported = remember(state.vehicle?.raw) {
-            meterInductiveGeneration(null, state.vehicle?.raw) != 3
-        }
         var firmwareChange by remember { mutableIntStateOf(0) }
+        // Z-Link 同款底部四标签统一悬浮毛玻璃胶囊：车辆 / 今日行程 / 参数 / 设置
         CouiNavigationMaterialHost(modifier = firmwareTransition(firmwareChange), navigationBar = {
             val colors = FloatingNavigationBarDefaults.itemColors(selectedColor = COUITheme.colorScheme.primary)
-            FloatingAccessoryNavigationBar(
-                Modifier.align(Alignment.BottomCenter),
-                startAccessory = {
-                    FloatingNavigationBarAccessory(
-                        onClick = { onOpen(AppRoute.RideDay(androidRideToday(state))) },
-                        icon = COUIIcons.Recording,
-                        contentDescription = stringResource(Res.string.secondary_cf_ride),
-                    )
-                },
-                endAccessory = {
-                    FloatingNavigationBarAccessory(
-                        onClick = { onOpen(if (twinGaugeSupported) AppRoute.Gauge else AppRoute.Tasks) },
-                        icon = if (twinGaugeSupported) COUIIcons.ScreenMirroring else COUIIcons.Tasks,
-                        contentDescription = stringResource(
-                            if (twinGaugeSupported) Res.string.device_parity_cg_title else Res.string.profile_shared_tasks,
-                        ),
-                    )
-                },
-            ) {
+            FloatingNavigationBar(Modifier.align(Alignment.BottomCenter)) {
                 FloatingNavigationBarItem(tab == 0, { tab = 0 }, CouiMaterialSymbols.VehicleScooter,
-                    stringResource(Res.string.ios_home), colors = colors)
-                FloatingNavigationBarItem(tab == 1, { tab = 1 }, CouiMaterialSymbols.Settings,
-                    stringResource(Res.string.ios_vehicle_settings), colors = colors)
-                FloatingNavigationBarItem(tab == 2, { tab = 2 }, COUIIcons.Contacts,
-                    stringResource(Res.string.ios_profile), colors = colors)
+                    stringResource(Res.string.ios_nav_vehicle), colors = colors)
+                FloatingNavigationBarItem(tab == 1, { tab = 1 }, CouiMaterialSymbols.ConversionPath,
+                    stringResource(Res.string.ios_nav_today_ride), colors = colors)
+                FloatingNavigationBarItem(tab == 2, { tab = 2 }, COUIIcons.GridView,
+                    stringResource(Res.string.ios_nav_params), colors = colors)
+                FloatingNavigationBarItem(tab == 3, { tab = 3 }, COUIIcons.Settings,
+                    stringResource(Res.string.ios_nav_settings), colors = colors)
             }
         }) {
             CompositionLocalProvider(LocalCouiBottomBarClearance provides 86.dp) {
@@ -167,7 +148,7 @@ internal fun DashboardPage(
                         val emptyAccount = state.accountsLoaded && state.accounts.isEmpty()
                         val onProfileIconClick = rememberProfileTopBarIconClick()
                         val profileTrailing: @Composable RowScope.() -> Unit = {
-                            if (page == 2) {
+                            if (page == 3) {
                                 val interactionSource = remember { MutableInteractionSource() }
                                 val material = LocalCOUIMaterialEffectEnabled.current
                                 val indication = if (material) null else LocalIndication.current
@@ -221,9 +202,17 @@ internal fun DashboardPage(
                                 onOpenHiddenParking = onOpenHiddenParking,
                                 pageActive = tab == 0 && pagerState.currentPage == 0 && pagerState.settledPage == 0 && !pagerState.isScrollInProgress,
                                 onFirmwareChanged = { firmwareChange++ }, actions = header, overlays = overlays)
-                            page == 1 -> VehicleSettingsPage(settingsPort, modifier = Modifier.fillMaxSize(), actions = header,
-                                wsFirmware = usesWsFirmware(state, repository),
+                            page == 1 -> AndroidRideTodayTabPage(
+                                state = state,
+                                repository = repository,
+                                onOpen = ::open,
                                 pageActive = tab == 1 && pagerState.currentPage == 1 && pagerState.settledPage == 1 && !pagerState.isScrollInProgress,
+                                modifier = Modifier.fillMaxSize(),
+                                overlays = overlays,
+                            )
+                            page == 2 -> VehicleSettingsPage(settingsPort, modifier = Modifier.fillMaxSize(), actions = header,
+                                wsFirmware = usesWsFirmware(state, repository),
+                                pageActive = tab == 2 && pagerState.currentPage == 2 && pagerState.settledPage == 2 && !pagerState.isScrollInProgress,
                                 onOpen = ::open, overlays = overlays)
                             else -> SharedProfileHost(state = state, onOpen = ::open, modifier = Modifier.fillMaxSize(),
                                 refreshing = task.busy || state.busy,

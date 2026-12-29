@@ -15,19 +15,30 @@ import io.github.lswlc33.zeehocoui.resources.*
 import io.github.suqi8.coui.kmp.basic.*
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.ChevronForward
+import io.github.suqi8.coui.kmp.icon.extended.Months
+import io.github.suqi8.coui.kmp.preference.ArrowPreference
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.round
 
 @Composable
-internal fun AndroidRideDayPage(rawDate: String, source: AppState, onBack: () -> Unit, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
+internal fun AndroidRideDayPage(
+    rawDate: String,
+    source: AppState,
+    onBack: (() -> Unit)?,
+    onOpen: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    loadActive: Boolean = true,
+    embeddedInTab: Boolean = false,
+    overlays: @Composable () -> Unit = {},
+) {
     val date = androidRideDate(rawDate)
-    val load = rememberAndroidRideLoad(source, androidRideDayRequests(rawDate))
+    val load = rememberAndroidRideLoad(source, androidRideDayRequests(rawDate), active = loadActive)
     val state = load.state; val days = androidRideDays(state); val day = days.firstOrNull { it.date == date }
     val trips = if (date == null) emptyList() else androidRideTrips(state, date)
     val bounds = trips.mapNotNull(::androidRideTripBounds)
     val from = bounds.minOfOrNull { it.first }?.minus(600_000L); val to = bounds.maxOfOrNull { it.last }?.plus(600_000L)
-    val local = rememberAndroidRideLoad(state, range = if (from != null && to != null) "30d" else null, fromMs = from, toMs = to)
+    val local = rememberAndroidRideLoad(state, range = if (from != null && to != null) "30d" else null, fromMs = from, toMs = to, active = loadActive)
     val points = androidRideHistory(local.state).map { AndroidRidePoint(it.timeMs, it.soc, gapBefore = it.timeMs in local.socBreaks) }
     val monthMiles = date?.let { androidRideMonthMetric(state, it.take(7), "rideMileage", days) }
     val share = if (day?.mileage != null && monthMiles != null && monthMiles > 0) round(day.mileage!! / monthMiles * 100) else null
@@ -40,7 +51,23 @@ internal fun AndroidRideDayPage(rawDate: String, source: AppState, onBack: () ->
         date == null -> stringResource(Res.string.ride_parity_day)
         else -> date.substring(5).replace('-', '.') + " " + androidRideWeekdayLabel(date)
     }
-    AndroidRideScaffold(title, state, onBack, modifier, feedback, showVehicleSubtitle = false) {
+    AndroidRideScaffold(
+        title = title,
+        state = state,
+        onBack = onBack,
+        modifier = modifier,
+        feedback = feedback,
+        overlays = overlays,
+        showVehicleSubtitle = false,
+        useMaterialActionButtons = embeddedInTab,
+        extraActions = {
+            if (embeddedInTab) {
+                IconButton(onClick = { onOpen("ride") }, material = true) {
+                    Icon(COUIIcons.Months, stringResource(Res.string.ride_parity_history))
+                }
+            }
+        },
+    ) {
         item("ride_day_primary") {
             val metrics = listOf(
                 Triple(stringResource(Res.string.ride_parity_mileage), androidRideNumber(day?.mileage), "km"),
@@ -80,6 +107,29 @@ internal fun AndroidRideDayPage(rawDate: String, source: AppState, onBack: () ->
             else AndroidRideHourGrid(androidRideHourBuckets(trips))
         } }
         item("ride_day_more") { AndroidRideFold(stringResource(Res.string.ride_parity_more_stats)) { AndroidRideDrivingStatsOneRow(listOfNotNull(day?.row)) } }
+        if (embeddedInTab) {
+            item("ride_day_history") {
+                AndroidRideCard {
+                    CardListGroup {
+                        item {
+                            ArrowPreference(
+                                title = stringResource(Res.string.ride_parity_history),
+                                summary = stringResource(Res.string.ios_ride_all_history_hint),
+                                startAction = {
+                                    Icon(
+                                        COUIIcons.Months,
+                                        null,
+                                        Modifier.size(24.dp),
+                                        tint = COUITheme.colorScheme.primary,
+                                    )
+                                },
+                                onClick = { onOpen("ride") },
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

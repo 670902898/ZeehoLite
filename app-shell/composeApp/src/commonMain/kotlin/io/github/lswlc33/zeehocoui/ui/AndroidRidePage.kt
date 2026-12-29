@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
@@ -54,6 +55,51 @@ internal fun AndroidRidePage(
     }
 }
 
+/** 底部导航栏内嵌「今日行程」根标签页：隐藏返回按钮，按需激活加载并支持直达全部历史行程。 */
+@Composable
+internal fun AndroidRideTodayTabPage(
+    state: AppState,
+    repository: AppRepository,
+    onOpen: (String) -> Unit,
+    pageActive: Boolean,
+    modifier: Modifier = Modifier,
+    overlays: @Composable () -> Unit = {},
+) {
+    val today = androidRideToday(state)
+    var everActivated by remember(
+        today,
+        state.currentAccountId,
+        state.selectedVehicleAccountId,
+        state.selectedVin,
+        state.accountEpoch,
+        state.vehicleEpoch,
+    ) { mutableStateOf(false) }
+    LaunchedEffect(pageActive) {
+        if (pageActive) everActivated = true
+    }
+    CompositionLocalProvider(LocalAndroidRideRepository provides repository) {
+        key(
+            today,
+            state.currentAccountId,
+            state.selectedVehicleAccountId,
+            state.selectedVin,
+            state.accountEpoch,
+            state.vehicleEpoch,
+        ) {
+            AndroidRideDayPage(
+                rawDate = today,
+                source = state,
+                onBack = null,
+                onOpen = onOpen,
+                modifier = modifier,
+                loadActive = everActivated,
+                embeddedInTab = true,
+                overlays = overlays,
+            )
+        }
+    }
+}
+
 internal class AndroidRideFeedback(val snackbar: SnackbarHostState, val unavailable: () -> Unit,
     val refresh: () -> Unit, val loading: Boolean = false, val error: Boolean = false)
 
@@ -70,20 +116,37 @@ internal fun rememberAndroidRideFeedback(load: AndroidRideLoad? = null): Android
 internal fun AndroidRideScaffold(
     title: String,
     state: AppState,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     modifier: Modifier = Modifier,
     feedback: AndroidRideFeedback = rememberAndroidRideFeedback(),
     overlays: @Composable () -> Unit = {},
     showVehicleSubtitle: Boolean = true,
+    useMaterialActionButtons: Boolean = false,
+    extraActions: @Composable RowScope.() -> Unit = {},
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
     val (refreshing, refresh) = rememberCouiPullRefresh(feedback.loading, feedback.refresh)
     CouiPage(title = title, subtitle = if (showVehicleSubtitle) state.vehicle?.name.orEmpty() else "", onBack = onBack,
         modifier = modifier, wide = isWideWindow(), snackbarHostState = feedback.snackbar,
         refreshing = refreshing, onRefresh = refresh, overlays = overlays,
-        actions = { IconButton(onClick = feedback.refresh) {
-            Icon(COUIIcons.Refresh, stringResource(Res.string.ride_parity_refresh))
-        } }, content = {
+        actions = {
+            if (useMaterialActionButtons) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    extraActions()
+                    IconButton(onClick = feedback.refresh, material = true) {
+                        Icon(COUIIcons.Refresh, stringResource(Res.string.ride_parity_refresh))
+                    }
+                }
+            } else {
+                extraActions()
+                IconButton(onClick = feedback.refresh) {
+                    Icon(COUIIcons.Refresh, stringResource(Res.string.ride_parity_refresh))
+                }
+            }
+        }, content = {
             if (feedback.error) item("history_read_error") { AndroidRideNotice(stringResource(Res.string.history_shared_read_error)) }
             content()
         })

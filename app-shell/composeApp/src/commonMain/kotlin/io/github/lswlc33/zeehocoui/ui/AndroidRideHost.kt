@@ -23,6 +23,7 @@ internal fun rememberAndroidRideLoad(
     toMs: Long? = null,
     includeAnalysis: Boolean = false,
     telemetryOnly: Boolean = false,
+    active: Boolean = true,
 ): AndroidRideLoad {
     val repository = LocalAndroidRideRepository.current
     val host = LocalHistoryHostPort.current
@@ -33,10 +34,10 @@ internal fun rememberAndroidRideLoad(
     var failed by remember(repository, identity) { mutableStateOf(false) }
     var generation by remember(repository, identity) { mutableIntStateOf(0) }
     val currentSource = rememberUpdatedState(source)
-    val requestKey = listOf(requests, range, fromMs, toMs, includeAnalysis, telemetryOnly, generation)
+    val requestKey = listOf(requests, range, fromMs, toMs, includeAnalysis, telemetryOnly, generation, active)
     val currentKey = rememberUpdatedState(requestKey)
-    LaunchedEffect(repository, host, identity, requests, range, fromMs, toMs, includeAnalysis, telemetryOnly, generation) {
-        if (repository == null || identity == null || !repository.featureIdentityCurrent(identity)) return@LaunchedEffect
+    LaunchedEffect(repository, host, identity, requests, range, fromMs, toMs, includeAnalysis, telemetryOnly, generation, active) {
+        if (!active || repository == null || identity == null || !repository.featureIdentityCurrent(identity)) return@LaunchedEffect
         val capture = repository.captureFeatureIdentity()
         if (capture != identity) return@LaunchedEffect
         loading = true
