@@ -20,6 +20,7 @@ import androidx.compose.ui.viewinterop.UIKitView
 import io.github.lswlc33.zeehocoui.data.*
 import io.github.lswlc33.zeehocoui.projection.ProjectionContent
 import io.github.lswlc33.zeehocoui.ui.MediaHomeWallpaperHost
+import io.github.lswlc33.zeehocoui.ui.ProjectionHudState
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.statement.readRawBytes
@@ -82,7 +83,8 @@ public class IosMediaHostPort(
         MediaCapability.VehicleArtwork,
         MediaCapability.SoundTransfer,
         MediaCapability.WallpaperTransfer,
-    ) + if (screenCast?.targetAvailable == true) setOf(MediaCapability.ScreenCast) else emptySet()
+    ) + (if (screenCast?.targetAvailable == true) setOf(MediaCapability.ScreenCast) else emptySet()) +
+        (if (screenCast != null) setOf(MediaCapability.NavigationProjection) else emptySet())
 
     private val bleSound = IosBleTransport()
     private val documentPicker = IosMediaDocumentPicker(presenter)
@@ -97,6 +99,9 @@ public class IosMediaHostPort(
     private var carWithinConnecting = false
     private var carWithinSource = false
     private var carWithinOutput = false
+    private var navigationRunning = false
+    private var lastNavConnected = false
+    private var lastNavLogCount = 0
     private var carWithinPort = IosMeterNetworkClient.DEFAULT_PXC_PORT
     private var carWithinError = ""
     private var castNetwork = IosCastNetwork("192.168.0.1", "", "", "ZEEHO")
@@ -682,21 +687,24 @@ public class IosMediaHostPort(
             put("mirrorControlType", CARWITHIN_MIRROR_CONTROL)
             put("mirrorStartControl", CARWITHIN_MIRROR_START)
             put("mirrorStopControl", CARWITHIN_MIRROR_STOP)
-            put("connected", carWithinConnected)
+            val navRunning = navigationRunning && (screenCast?.isNavigationCastRunning() != false)
+            val vehicleConnected = carWithinConnected || castWifiVerified || (screenCast?.isNavigationVehicleConnected() == true)
+            put("connected", vehicleConnected)
             put("connecting", carWithinConnecting)
             put("carLifeRunning", carWithinSource)
             put("outputRunning", carWithinOutput)
+            put("navigationRunning", navRunning)
             put("connection", when {
                 carWithinConnecting -> "正在检查车机网络"
-                carWithinConnected -> "已连接 " + network.host
+                vehicleConnected -> "已连接 " + network.host
                 error.isNotBlank() -> "连接失败：" + error
                 else -> "车机网络未连接"
             })
-            put("source", if (carWithinSource) "已启动" else "未启动")
-            put("output", if (carWithinOutput) "投送中" else "未投送")
-            put("preview", "unavailable_ios_replaykit_decoder")
-            put("pagePreview", false)
-            put("fullscreen", false)
+            put("source", if (carWithinSource) "已启动" else if (navRunning) "导航帧输出中" else "未启动")
+            put("output", if (carWithinOutput || navRunning) "投送中" else "未投送")
+            put("preview", if (navRunning) "ios_mapkit_offscreen" else "unavailable_ios_replaykit_decoder")
+            put("pagePreview", navRunning)
+            put("fullscreen", navRunning)
             put("pip", false)
             put("ssid", network.ssid)
             put("credentialReady", network.ssid.isNotBlank() && network.password.isNotBlank())
@@ -706,7 +714,10 @@ public class IosMediaHostPort(
                     add(buildJsonObject { put("id", id); put("title", id) })
                 }
             })
-            put("logs", buildJsonArray { if (error.isNotBlank()) add("CarWithin: " + error) })
+            put("logs", buildJsonArray {
+                screenCast?.navigationLogs()?.forEach { line -> add(line) }
+                if (error.isNotBlank()) add("CarWithin: " + error)
+            })
         }) }
     }
 
@@ -780,10 +791,10 @@ public class IosMediaHostPort(
     }
 
     /**
-     * The single projection entry on iOS. The platform has two verified producers only:
-     * ReplayKit for whole-phone mirroring and the existing CarPlay accessory session for
-     * the phone link. Navigation has no native map-frame producer on iOS, so it is refused
-     * instead of being reported as started.
+     * iOS 端统一投屏入口，支持三种原生生产端：
+     * 1) ReplayKit 全屏录屏推流（FullScreenMirror）；
+     * 2) CarPlay 车机连接会话（LocalCarLink）；
+     * 3) 原生 MapKit 离屏地图导航推流（NavigationMap，通过 MKMapSnapshotter + VideoToolbox H.264 + CastWire TCP 输出）。
      */
     override suspend fun project(
         identity: AppFeatureIdentity,
@@ -795,14 +806,115 @@ public class IosMediaHostPort(
         return when (content) {
             is ProjectionContent.FullScreenMirror -> screenProject(identity, action, args)
             is ProjectionContent.LocalCarLink -> carPlayProject(identity, action, args)
-            is ProjectionContent.NavigationMap -> false
+            is ProjectionContent.NavigationMap -> navigationProject(identity, action, content, args)
             null -> when (action) {
                 "status" -> { updateCarWithin(); refreshCastStatus(args); true }
                 "request-permission" -> screenProject(identity, "request-permission", args)
-                "stop" -> { screenCast?.stop(); carPlay?.stop(); refreshCastStatus(args); true }
+                "stop" -> {
+                    screenCast?.stop()
+                    screenCast?.stopNavigationCast()
+                    navigationRunning = false
+                    carPlay?.stop()
+                    updateCarWithin()
+                    refreshCastStatus(args)
+                    true
+                }
                 "wifi-settings" -> openCastWifiSettings()
                 else -> false
             }
+        }
+    }
+
+    override suspend fun requestNavigationLocation(identity: AppFeatureIdentity): Boolean =
+        repository.featureIdentityCurrent(identity)
+
+    @Composable
+    override fun navigationSpeedKph(identity: AppFeatureIdentity): Double? {
+        val delegate = screenCast ?: return null
+        val speed by produceState<Double?>(initialValue = null, identity, delegate) {
+            while (true) {
+                val raw = delegate.navigationSpeedKph()
+                value = if (raw.isFinite() && raw >= 0.0) raw else null
+                // 同步原生推流引擎的连接状态与日志到共享快照，确保车机接入后界面及时刷新
+                if (navigationRunning) {
+                    val runningNow = delegate.isNavigationCastRunning()
+                    val connectedNow = delegate.isNavigationVehicleConnected()
+                    val logCount = delegate.navigationLogs().size
+                    if (!runningNow || connectedNow != lastNavConnected || logCount != lastNavLogCount) {
+                        navigationRunning = runningNow
+                        lastNavConnected = connectedNow
+                        lastNavLogCount = logCount
+                        updateCarWithin()
+                    }
+                }
+                delay(500L)
+            }
+        }
+        return speed
+    }
+
+    override fun updateNavigationHud(identity: AppFeatureIdentity, view: ProjectionHudState) {
+        val delegate = screenCast ?: return
+        if (!navigationRunning || !repository.featureIdentityCurrent(identity)) return
+        val payload = buildJsonObject {
+            put("headingMode", view.headingMode.name)
+            view.phoneHeading?.let { put("phoneHeading", it) }
+            put("overview", view.overview)
+            view.speedText?.let { put("speedText", it) }
+        }
+        delegate.updateNavigationHud(payload.toString())
+        updateCarWithin()
+    }
+
+    @Composable
+    override fun ProjectionNavigationPreview(identity: AppFeatureIdentity?, modifier: Modifier) {
+        val delegate = screenCast
+        if (delegate == null) {
+            Box(modifier)
+            return
+        }
+        UIKitView(modifier = modifier, factory = { delegate.navigationPreviewView }, update = {})
+    }
+
+    private suspend fun navigationProject(
+        identity: AppFeatureIdentity,
+        action: String,
+        content: ProjectionContent.NavigationMap,
+        args: JsonObject,
+    ): Boolean {
+        val delegate = screenCast ?: return false
+        if (!repository.featureIdentityCurrent(identity)) return false
+        return when (action) {
+            "status" -> {
+                navigationRunning = delegate.isNavigationCastRunning()
+                updateCarWithin()
+                true
+            }
+            "start" -> {
+                // 启动离屏地图导航推流前先停止全屏录屏，避免争用 10920/10921/10922 TCP 端口
+                if (delegate.status() in setOf(2, 3, 4)) delegate.stop()
+                val merged = buildJsonObject {
+                    content.frameArgs.forEach { (k, v) -> put(k, v) }
+                    args.forEach { (k, v) -> put(k, v) }
+                    put("mapKind", content.mapKind.name)
+                    put("cruise", content.cruise)
+                    put("routeReady", content.routeReady)
+                }
+                val started = delegate.startNavigationCast(merged.toString())
+                navigationRunning = started
+                if (started) addCastLog("iOS offscreen navigation cast started")
+                else addCastLog("iOS offscreen navigation cast failed to start")
+                updateCarWithin()
+                started
+            }
+            "stop" -> {
+                val stopped = delegate.stopNavigationCast()
+                navigationRunning = false
+                addCastLog("iOS offscreen navigation cast stopped")
+                updateCarWithin()
+                stopped
+            }
+            else -> false
         }
     }
 
@@ -815,19 +927,17 @@ public class IosMediaHostPort(
             castWifiVerified = false
             castBroadcastProbed = false
         }
-        if (!network.profileReady) {
-            addCastLog("Cast Wi-Fi profile is incomplete")
-            updateCastSnapshot(network)
-            return false
-        }
-        if (!manual) {
+        if (network.profileReady && !manual) {
             addCastLog("Cast Wi-Fi connect requested")
             joinCarWithinHotspot(network.ssid, network.password)
         }
         castWifiVerified = probeCast(network, "original")
-        addCastLog(if (castWifiVerified) "Vehicle cast probe succeeded" else "Vehicle cast probe did not answer")
+        carWithinConnected = castWifiVerified
+        addCastLog(if (castWifiVerified) "Vehicle cast probe succeeded" else "Vehicle cast probe did not answer; ready for direct listener")
         updateCastSnapshot(network)
-        return castWifiVerified
+        updateCarWithin()
+        // 即便车机 Wi-Fi 尚未应答探测，也允许导航推流先在 10920/10921/10922 监听并展示本地离屏预览
+        return castWifiVerified || (screenCast != null)
     }
 
     /** Changes one engine setting while idle. iOS owns only the instrument class. */

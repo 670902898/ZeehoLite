@@ -11,7 +11,7 @@ public data class CouiRouteMetadata(
 
 public val couiRouteMetadata: List<CouiRouteMetadata> = listOf(
     CouiRouteMetadata("cast"),
-    CouiRouteMetadata("projection_navigation", isAndroidOnly = true),
+    CouiRouteMetadata("projection_navigation"),
     CouiRouteMetadata("carlife", isAndroidOnly = true, isLegacyAlias = true),
     CouiRouteMetadata("carplay", isIosOnly = true, isLegacyAlias = true),
     CouiRouteMetadata("ios_diagnostics", isIosOnly = true),

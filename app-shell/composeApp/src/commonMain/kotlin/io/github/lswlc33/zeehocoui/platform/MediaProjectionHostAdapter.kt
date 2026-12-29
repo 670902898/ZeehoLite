@@ -64,9 +64,9 @@ public class MediaProjectionHostAdapter(
     override val capabilities: Set<ProjectionCapability> = buildSet {
         val cast = MediaCapability.ScreenCast in media.capabilities
         val carLife = MediaCapability.CarLife in media.capabilities
-        // Navigation frames are produced by the Android engine's CarLife transport; iOS has
-        // no native map-frame producer and must not advertise the capability.
-        if (carLife) add(ProjectionCapability.Navigation)
+        val navProjection = MediaCapability.NavigationProjection in media.capabilities
+        // Android uses CarLife transport; iOS uses native MapKit offscreen renderer + CastWire H.264.
+        if (carLife || navProjection) add(ProjectionCapability.Navigation)
         if (cast) {
             add(ProjectionCapability.ScreenCapture)
             add(ProjectionCapability.ManualWifi)

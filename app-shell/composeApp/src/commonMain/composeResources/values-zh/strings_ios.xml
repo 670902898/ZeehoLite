@@ -118,6 +118,7 @@
     <string name="ios_ride_all_history_hint">查看按月与年度骑行记录及历史轨迹</string>
     <string name="ios_ride_behavior_estimated_hint">含轨迹估算（服务端未上报或为 0 时按骑行速度与转向计算）</string>
     <string name="ios_vehicle_link_gauge_hint">蓝牙实时仪表</string>
+    <string name="ios_parking_nav_apple">Apple 地图</string>
     <string name="ios_diagnostics">iOS 诊断</string>
     <string name="ios_diagnostics_hint">只读 iOS 状态；请从“登录与账号”中的最后一个按钮进入。</string>
     <string name="ios_diagnostic_launch">启动入口</string>

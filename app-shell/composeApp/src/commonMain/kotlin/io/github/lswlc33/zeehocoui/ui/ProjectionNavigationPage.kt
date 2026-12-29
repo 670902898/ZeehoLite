@@ -85,7 +85,7 @@ internal fun ProjectionNavigationPage(repository: AppRepository, state: AppState
     val media = mediaSession.host
     val mediaSnapshot by media.snapshot.collectAsState()
     val carLifeStatus = mediaSnapshot.carLife
-    val carLifeAvailable = MediaCapability.CarLife in media.capabilities && identity != null
+    val carLifeAvailable = (MediaCapability.CarLife in media.capabilities || MediaCapability.NavigationProjection in media.capabilities) && identity != null
     val carConnected = carLifeStatus.text("connected") == "true"
     val carConnecting = carLifeStatus.text("connecting") == "true"
     val navigationRunning = carLifeStatus.text("navigationRunning") == "true"

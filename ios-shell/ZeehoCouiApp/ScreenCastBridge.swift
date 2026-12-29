@@ -1,8 +1,16 @@
+import CoreGraphics
+import CoreLocation
+import CoreMedia
+import CoreVideo
 import Foundation
+import MapKit
+import Network
+import ReplayKit
+import Security
+import UIKit
+import VideoToolbox
 import ZeehoCoui
 import ZeehoSystemShared
-import ReplayKit
-import UIKit
 
 /// Host-side ReplayKit sender bridge for the shared ScreenCast page.
 ///
@@ -174,10 +182,12 @@ public extension Notification.Name {
     static let screenCastBridgeStateDidChange = Notification.Name("ZeehoScreenCastBridgeStateDidChange")
 }
 
-/// Swift adapter exposed to Kotlin/Compose; the ReplayKit picker remains system-owned.
+/// Swift adapter exposed to Kotlin/Compose; the ReplayKit picker remains system-owned,
+/// while offscreen navigation cast renders MapKit + HUD frames directly over CastWire TCP.
 final class NativeScreenCastDelegate: IosScreenCastDelegate {
     static let shared = NativeScreenCastDelegate()
     private let bridge = ScreenCastBridge.shared
+    private let navEngine = OffscreenNavigationCastEngine.shared
 
     override var pickerView: UIView { bridge.makePickerView() }
     override var previewView: UIView { bridge.makePreviewView() }
@@ -186,6 +196,15 @@ final class NativeScreenCastDelegate: IosScreenCastDelegate {
     override func stop() -> Bool { bridge.stop() }
     override func status() -> Int32 { Int32(bridge.status().rawValue) }
     override func hasPreviewFrame() -> Bool { bridge.hasPreviewFrame() }
+
+    override var navigationPreviewView: UIView { navEngine.previewView }
+    override func startNavigationCast(argsJson: String) -> Bool { navEngine.start(argsJson: argsJson) }
+    override func updateNavigationHud(argsJson: String) { navEngine.updateHud(argsJson: argsJson) }
+    override func stopNavigationCast() -> Bool { navEngine.stop() }
+    override func isNavigationCastRunning() -> Bool { navEngine.isRunning }
+    override func isNavigationVehicleConnected() -> Bool { navEngine.isVehicleConnected }
+    override func navigationSpeedKph() -> Double { navEngine.currentSpeedKph }
+    override func navigationLogs() -> [String] { navEngine.recentLogs() }
 }
 
 
@@ -337,5 +356,1114 @@ private final class ScreenCastPreviewView: UIView {
 
     deinit {
         stopPolling()
+    }
+}
+
+// MARK: - iOS 离屏地图导航推流引擎（MKMapSnapshotter + CoreGraphics HUD + VideoToolbox H.264 + CastWire TCP）
+
+private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDelegate {
+    static let shared = OffscreenNavigationCastEngine()
+
+    private var _previewView: UIImageView?
+    var previewView: UIImageView {
+        if let existing = _previewView { return existing }
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFit
+        view.backgroundColor = .black
+        view.clipsToBounds = true
+        stateLock.lock()
+        let initialImage = _latestPreviewImage
+        stateLock.unlock()
+        view.image = initialImage
+        _previewView = view
+        return view
+    }
+
+    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.navcast", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private let phoneUUID = UUID().uuidString
+
+    // 导航参数状态（在 queue 内读写；中国大陆 Apple MapKit 底图与叠加层统一使用 GCJ-02 坐标）
+    private var maxWidth = 1280
+    private var maxHeight = 720
+    private var canvasWidth = 1280
+    private var canvasHeight = 720
+    private var dark = true
+    private var cruise = false
+    private var overview = false
+    private var headingMode = "Route"
+    private var routeBearing: Double = 0
+    private var phoneHeading: Double? = nil
+    private var currentHeading: Double = 0
+    private var originGcj: CLLocationCoordinate2D? = nil
+    private var destinationGcj: CLLocationCoordinate2D? = nil
+    private var routeGcj: [CLLocationCoordinate2D] = []
+    private var guidanceAction = "STRAIGHT"
+    private var guidanceDistance = ""
+    private var guidanceTitle = "沿路线行驶"
+    private var tripTitle = "导航中"
+    private var tripDetail = ""
+    private var speedUnit = "km/h"
+    private var speedOverrideText: String? = nil
+
+    // 地图快照与渲染缓存
+    private var activeSnapshotter: MKMapSnapshotter?
+    private var lastSnapshot: MKMapSnapshot?
+    private var lastSnapshotOrigin: CLLocationCoordinate2D?
+    private var lastSnapshotHeading: Double = 0
+    private var lastSnapshotAt: CFAbsoluteTime = 0
+    private var lastComposedImage: UIImage?
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var pixelPool: CVPixelBufferPool?
+    private var poolWidth = 0
+    private var poolHeight = 0
+    private var framePumpTimer: DispatchSourceTimer?
+
+    // CastWire TCP 服务端与 H.264 编码器
+    private var listeners: [NWListener] = []
+    private var connections: [NWConnection] = []
+    private var keepaliveTimers: [DispatchSourceTimer] = []
+    private var config: CastWire.CaptureConfig?
+    private var encoder: VTCompressionSession?
+    private var rsaPrivateKey: SecKey?
+    private var rsaPublicKeySPKI: Data?
+    private var pendingDataConnection: NWConnection?
+    private var pendingDataPulls = 0
+    private var latestFrame: Data?
+    private var sentFirstFrame = false
+    private var frameIndex: Int32 = 0
+    private var mediaStarted = false
+
+    // 主线程定位（GPS 车速 + 实时位置跟踪）
+    private var locationManager: CLLocationManager?
+
+    // 跨线程可读状态（由 stateLock 保护）
+    private var _running = false
+    private var _vehicleConnected = false
+    private var _speedKph: Double = -1.0
+    private var _logs: [String] = []
+    private var _latestPreviewImage: UIImage? = nil
+
+    var isRunning: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _running
+    }
+
+    var isVehicleConnected: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _vehicleConnected
+    }
+
+    var currentSpeedKph: Double {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _speedKph
+    }
+
+    func recentLogs() -> [String] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _logs
+    }
+
+    private func appendLog(_ message: String) {
+        stateLock.lock()
+        _logs.append(message)
+        if _logs.count > 30 { _logs.removeFirst(_logs.count - 30) }
+        stateLock.unlock()
+    }
+
+    func start(argsJson: String) -> Bool {
+        guard let data = argsJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            appendLog("导航参数解析失败")
+            return false
+        }
+        var ok = false
+        queue.sync {
+            self.stopLocked()
+            self.applyStartArgsLocked(obj)
+            guard self.originGcj != nil else {
+                self.appendLog("缺少定位起点，无法启动离屏导航")
+                ok = false
+                return
+            }
+            self.ensureSessionKeyPair()
+            self.startListenersLocked()
+            self.stateLock.lock()
+            self._running = true
+            self.stateLock.unlock()
+            self.appendLog("离屏地图推流已启动 (\(self.canvasWidth)x\(self.canvasHeight))")
+            self.drawAndPushFrameLocked(forceKeyFrame: true)
+            self.requestMapSnapshotLocked(force: true)
+            self.startFramePumpLocked()
+            ok = true
+        }
+        if ok {
+            DispatchQueue.main.async { [weak self] in
+                self?.startLocationUpdatesOnMain()
+            }
+        }
+        return ok
+    }
+
+    func updateHud(argsJson: String) {
+        guard let data = argsJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        queue.async {
+            guard self.isRunning else { return }
+            let prevOverview = self.overview
+            let prevMode = self.headingMode
+            if let mode = obj["headingMode"] as? String, !mode.isEmpty { self.headingMode = mode }
+            if let hd = obj["phoneHeading"] as? Double, hd.isFinite { self.phoneHeading = hd }
+            if let ov = obj["overview"] as? Bool { self.overview = ov }
+            if let sp = obj["speedText"] as? String {
+                self.speedOverrideText = sp.isEmpty ? nil : sp
+            } else {
+                self.speedOverrideText = nil
+            }
+            if prevOverview != self.overview || prevMode != self.headingMode {
+                self.requestMapSnapshotLocked(force: true)
+            } else {
+                let desired = self.desiredBearingLocked()
+                let delta = abs(((desired - self.lastSnapshotHeading) + 540.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
+                if delta >= 8.0 {
+                    self.requestMapSnapshotLocked(force: false)
+                }
+            }
+            self.drawAndPushFrameLocked(forceKeyFrame: false)
+        }
+    }
+
+    func stop() -> Bool {
+        DispatchQueue.main.async { [weak self] in
+            self?.stopLocationUpdatesOnMain()
+            self?._previewView?.image = nil
+        }
+        queue.sync {
+            self.stopLocked()
+            self.appendLog("离屏地图推流已停止")
+        }
+        return true
+    }
+
+    // MARK: - 参数解析与坐标转换
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let str = raw as? String, !str.isEmpty else { return nil }
+        return str
+    }
+
+    private func applyStartArgsLocked(_ obj: [String: Any]) {
+        maxWidth = max(320, min(3840, (obj["width"] as? NSNumber)?.intValue ?? 1280))
+        maxHeight = max(240, min(2160, (obj["height"] as? NSNumber)?.intValue ?? 720))
+        canvasWidth = (maxWidth / 2) * 2
+        canvasHeight = (maxHeight / 2) * 2
+        dark = (obj["dark"] as? Bool) ?? ((obj["dark"] as? String) == "true")
+        cruise = (obj["cruise"] as? Bool) ?? ((obj["cruise"] as? String) == "true")
+        overview = false
+        headingMode = Self.nonEmptyString(obj["headingMode"]) ?? "Route"
+        routeBearing = (obj["heading"] as? NSNumber)?.doubleValue ?? 0.0
+        guidanceAction = Self.nonEmptyString(obj["action"]) ?? "STRAIGHT"
+        guidanceDistance = (obj["guidanceDistance"] as? String) ?? ""
+        guidanceTitle = Self.nonEmptyString(obj["guidanceTitle"]) ?? (cruise ? "自由巡航" : "沿路线行驶")
+        tripTitle = Self.nonEmptyString(obj["tripTitle"]) ?? (cruise ? "巡航模式" : "导航中")
+        tripDetail = (obj["tripDetail"] as? String) ?? ""
+        speedUnit = Self.nonEmptyString(obj["speedUnit"]) ?? "km/h"
+        speedOverrideText = nil
+
+        if let orig = obj["origin"] as? [String: Any], let c = Self.parseGcjCoord(orig) {
+            originGcj = c
+        } else {
+            originGcj = nil
+        }
+        if let dest = obj["destination"] as? [String: Any], let c = Self.parseGcjCoord(dest) {
+            destinationGcj = c
+        } else {
+            destinationGcj = nil
+        }
+        if let arr = obj["route"] as? [[String: Any]] {
+            routeGcj = arr.compactMap { Self.parseGcjCoord($0) }
+        } else {
+            routeGcj = []
+        }
+        currentHeading = desiredBearingLocked()
+    }
+
+    private func desiredBearingLocked() -> Double {
+        if overview || headingMode == "North" { return 0.0 }
+        if headingMode == "Phone", let hd = phoneHeading { return hd }
+        return routeBearing
+    }
+
+    private static func parseGcjCoord(_ dict: [String: Any]) -> CLLocationCoordinate2D? {
+        guard let lat = (dict["lat"] as? NSNumber)?.doubleValue,
+              let lon = (dict["lon"] as? NSNumber)?.doubleValue,
+              lat.isFinite, lon.isFinite,
+              lat >= -85.05112878, lat <= 85.05112878,
+              lon >= -180.0, lon <= 180.0,
+              !(lat == 0 && lon == 0) else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    /// CoreLocation 返回硬件 WGS-84 坐标，在中国大陆需转为 GCJ-02 才能与 Apple MapKit 高德底图对齐。
+    private static func wgs84ToGcj02(lat wgsLat: Double, lon wgsLon: Double) -> CLLocationCoordinate2D {
+        if wgsLon < 72.004 || wgsLon > 137.8347 || wgsLat < 0.8293 || wgsLat > 55.8271 {
+            return CLLocationCoordinate2D(latitude: wgsLat, longitude: wgsLon)
+        }
+        let a = 6378245.0
+        let ee = 0.00669342162296594323
+        func tLat(_ x: Double, _ y: Double) -> Double {
+            var r = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+            r += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+            r += (20.0 * sin(y * .pi) + 40.0 * sin(y / 3.0 * .pi)) * 2.0 / 3.0
+            r += (160.0 * sin(y / 12.0 * .pi) + 320.0 * sin(y * .pi / 30.0)) * 2.0 / 3.0
+            return r
+        }
+        func tLon(_ x: Double, _ y: Double) -> Double {
+            var r = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+            r += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+            r += (20.0 * sin(x * .pi) + 40.0 * sin(x / 3.0 * .pi)) * 2.0 / 3.0
+            r += (150.0 * sin(x / 12.0 * .pi) + 300.0 * sin(x / 30.0 * .pi)) * 2.0 / 3.0
+            return r
+        }
+        let radLat = wgsLat / 180.0 * .pi
+        var magic = sin(radLat)
+        magic = 1.0 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        let dLat = (tLat(wgsLon - 105.0, wgsLat - 35.0) * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * .pi)
+        let dLon = (tLon(wgsLon - 105.0, wgsLat - 35.0) * 180.0) / (a / sqrtMagic * cos(radLat) * .pi)
+        return CLLocationCoordinate2D(latitude: wgsLat + dLat, longitude: wgsLon + dLon)
+    }
+
+    // MARK: - 主线程实时定位（GPS 车速与位置更新）
+
+    private func startLocationUpdatesOnMain() {
+        stopLocationUpdatesOnMain()
+        let mgr = CLLocationManager()
+        mgr.delegate = self
+        mgr.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        mgr.distanceFilter = 5
+        mgr.allowsBackgroundLocationUpdates = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("location") == true
+        mgr.pausesLocationUpdatesAutomatically = false
+        let auth = mgr.authorizationStatus
+        if auth == .notDetermined {
+            mgr.requestWhenInUseAuthorization()
+        } else if auth == .authorizedWhenInUse || auth == .authorizedAlways {
+            mgr.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() { mgr.startUpdatingHeading() }
+        }
+        locationManager = mgr
+    }
+
+    private func stopLocationUpdatesOnMain() {
+        locationManager?.stopUpdatingLocation()
+        locationManager?.stopUpdatingHeading()
+        locationManager?.delegate = nil
+        locationManager = nil
+        stateLock.lock()
+        _speedKph = -1.0
+        stateLock.unlock()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let auth = manager.authorizationStatus
+        if auth == .authorizedWhenInUse || auth == .authorizedAlways {
+            manager.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last, loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 120 else { return }
+        let speedKph = loc.speed >= 0 ? loc.speed * 3.6 : -1.0
+        stateLock.lock()
+        _speedKph = speedKph
+        stateLock.unlock()
+        let coord = Self.wgs84ToGcj02(lat: loc.coordinate.latitude, lon: loc.coordinate.longitude)
+        let course = loc.course >= 0 ? loc.course : nil
+        queue.async {
+            guard self.isRunning else { return }
+            self.originGcj = coord
+            if let course, speedKph >= 4.0 {
+                self.routeBearing = course
+            }
+            let moved: Double
+            if let prev = self.lastSnapshotOrigin {
+                moved = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                    .distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude))
+            } else {
+                moved = 999.0
+            }
+            if moved >= 12.0 {
+                self.requestMapSnapshotLocked(force: false)
+            }
+            self.drawAndPushFrameLocked(forceKeyFrame: false)
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let raw = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard raw.isFinite, raw >= 0 else { return }
+        queue.async {
+            guard self.isRunning else { return }
+            self.phoneHeading = raw
+            if self.headingMode == "Phone" && !self.overview {
+                let delta = abs(((raw - self.lastSnapshotHeading) + 540.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
+                if delta >= 10.0 {
+                    self.requestMapSnapshotLocked(force: false)
+                }
+            }
+        }
+    }
+
+    // MARK: - MKMapSnapshotter 离屏地图渲染 + CoreGraphics HUD 叠加
+
+    private func requestMapSnapshotLocked(force: Bool) {
+        guard let origin = originGcj else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && now - lastSnapshotAt < 1.2 { return }
+        lastSnapshotAt = now
+        activeSnapshotter?.cancel()
+
+        let w = CGFloat(canvasWidth)
+        let h = CGFloat(canvasHeight)
+        let heading = overview ? 0.0 : desiredBearingLocked()
+        currentHeading = heading
+        lastSnapshotOrigin = origin
+        lastSnapshotHeading = heading
+
+        let options = MKMapSnapshotter.Options()
+        options.size = CGSize(width: w, height: h)
+        options.scale = 1.0
+        options.mapType = .standard
+        options.showsBuildings = true
+        options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+
+        if overview && routeGcj.count >= 2 {
+            var minLat = origin.latitude
+            var maxLat = origin.latitude
+            var minLon = origin.longitude
+            var maxLon = origin.longitude
+            for p in routeGcj {
+                minLat = min(minLat, p.latitude)
+                maxLat = max(maxLat, p.latitude)
+                minLon = min(minLon, p.longitude)
+                maxLon = max(maxLon, p.longitude)
+            }
+            if let d = destinationGcj {
+                minLat = min(minLat, d.latitude)
+                maxLat = max(maxLat, d.latitude)
+                minLon = min(minLon, d.longitude)
+                maxLon = max(maxLon, d.longitude)
+            }
+            let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2.0, longitude: (minLon + maxLon) / 2.0)
+            let span = MKCoordinateSpan(
+                latitudeDelta: max(0.005, (maxLat - minLat) * 1.55),
+                longitudeDelta: max(0.005, (maxLon - minLon) * 1.55)
+            )
+            options.region = MKCoordinateRegion(center: center, span: span)
+        } else {
+            options.camera = MKMapCamera(
+                lookingAtCenter: origin,
+                fromDistance: cruise ? 480 : 380,
+                pitch: 45,
+                heading: heading
+            )
+        }
+
+        let snapshotter = MKMapSnapshotter(options: options)
+        activeSnapshotter = snapshotter
+        snapshotter.start(with: queue) { [weak self] snapshot, error in
+            guard let self, self.activeSnapshotter === snapshotter else { return }
+            self.activeSnapshotter = nil
+            if let snapshot {
+                self.lastSnapshot = snapshot
+                self.drawAndPushFrameLocked(forceKeyFrame: false)
+            } else if let error {
+                self.appendLog("地图快照暂不可用: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func drawAndPushFrameLocked(forceKeyFrame: Bool) {
+        let size = CGSize(width: canvasWidth, height: canvasHeight)
+        guard size.width >= 64, size.height >= 64 else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let snapshot = lastSnapshot
+        let isDark = dark
+        let origin = originGcj
+        let destination = destinationGcj
+        let route = routeGcj
+        let vehicleConnected = isVehicleConnected
+        let speedVal = currentSpeedKph
+        let speedText: String
+        if let override = speedOverrideText, !override.isEmpty {
+            speedText = override
+        } else if speedVal >= 0 {
+            speedText = speedVal > 0 && speedVal < 1 ? "<1" : String(Int(speedVal.rounded()))
+        } else {
+            speedText = "--"
+        }
+
+        let image = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+
+            // 1) 地图底图（无快照时铺纯色底板保证不黑屏）
+            if let snapshot {
+                snapshot.image.draw(in: rect)
+            } else {
+                (isDark ? UIColor(red: 0.04, green: 0.08, blue: 0.14, alpha: 1) : UIColor(red: 0.90, green: 0.94, blue: 0.96, alpha: 1)).setFill()
+                cg.fill(rect)
+            }
+
+            // 2) 导航路线与起终点标记
+            if let snapshot {
+                if !cruise && route.count >= 2 {
+                    let path = UIBezierPath()
+                    for (idx, pt) in route.enumerated() {
+                        let p = snapshot.point(for: pt)
+                        if idx == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                    }
+                    path.lineJoinStyle = .round
+                    path.lineCapStyle = .round
+                    UIColor(red: 0.0, green: 0.22, blue: 0.48, alpha: 0.88).setStroke()
+                    path.lineWidth = max(10, min(size.width, size.height) * 0.022)
+                    path.stroke()
+                    UIColor(red: 0.14, green: 0.72, blue: 1.0, alpha: 1.0).setStroke()
+                    path.lineWidth = max(6, min(size.width, size.height) * 0.013)
+                    path.stroke()
+                }
+                if !cruise, let dest = destination {
+                    let dp = snapshot.point(for: dest)
+                    let r = max(8, min(size.width, size.height) * 0.018)
+                    UIColor.white.setFill()
+                    cg.fillEllipse(in: CGRect(x: dp.x - r - 3, y: dp.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
+                    UIColor(red: 1.0, green: 0.34, blue: 0.20, alpha: 1).setFill()
+                    cg.fillEllipse(in: CGRect(x: dp.x - r, y: dp.y - r, width: r * 2, height: r * 2))
+                }
+                if let orig = origin {
+                    let op = snapshot.point(for: orig)
+                    let r = max(10, min(size.width, size.height) * 0.022)
+                    UIColor(red: 0.18, green: 0.65, blue: 1.0, alpha: 0.28).setFill()
+                    cg.fillEllipse(in: CGRect(x: op.x - r * 1.9, y: op.y - r * 1.9, width: r * 3.8, height: r * 3.8))
+                    UIColor.white.setFill()
+                    cg.fillEllipse(in: CGRect(x: op.x - r - 3, y: op.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
+                    UIColor(red: 0.05, green: 0.52, blue: 1.0, alpha: 1).setFill()
+                    cg.fillEllipse(in: CGRect(x: op.x - r, y: op.y - r, width: r * 2, height: r * 2))
+                }
+            }
+
+            // 3) 导航 HUD 叠加层（对齐 ProjectionHudLayout 比例）
+            let landscape = size.width >= size.height
+            let scale = min(size.width / (landscape ? 760.0 : 560.0), size.height / 480.0)
+            let inset = 16.0 * scale
+            let corner = 24.0 * scale
+            let cardW = size.width * (landscape ? 0.42 : 0.66)
+            let guidanceH = 168.0 * scale
+            let tripH = 116.0 * scale
+            let speedD = 124.0 * scale
+
+            let panelBg = isDark ? UIColor(red: 0.04, green: 0.09, blue: 0.15, alpha: 0.90) : UIColor(white: 1.0, alpha: 0.94)
+            let panelBorder = isDark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 0.0, alpha: 0.08)
+            let fgColor = isDark ? UIColor.white : UIColor(red: 0.04, green: 0.08, blue: 0.13, alpha: 1.0)
+            let mutedColor = isDark ? UIColor(red: 0.71, green: 0.78, blue: 0.87, alpha: 1.0) : UIColor(red: 0.28, green: 0.34, blue: 0.42, alpha: 1.0)
+            let accentColor = isDark ? UIColor(red: 0.35, green: 0.89, blue: 0.99, alpha: 1.0) : UIColor(red: 0.0, green: 0.42, blue: 0.71, alpha: 1.0)
+
+            // 左上：转向引导卡
+            let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
+            let gPath = UIBezierPath(roundedRect: guidanceRect, cornerRadius: corner)
+            panelBg.setFill(); gPath.fill()
+            panelBorder.setStroke(); gPath.lineWidth = max(1, 1.2 * scale); gPath.stroke()
+
+            let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 34 * scale, width: 68 * scale, height: 68 * scale)
+            Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
+
+            let textX = iconBox.maxX + 14 * scale
+            let textW = guidanceRect.maxX - textX - 16 * scale
+            let distStr = guidanceDistance.isEmpty ? (cruise ? "巡航" : "前方") : guidanceDistance
+            let distAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(18, 36 * scale), weight: .bold),
+                .foregroundColor: fgColor,
+            ]
+            (distStr as NSString).draw(in: CGRect(x: textX, y: guidanceRect.minY + 24 * scale, width: textW, height: 48 * scale), withAttributes: distAttr)
+
+            let titleAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(14, 24 * scale), weight: .semibold),
+                .foregroundColor: mutedColor,
+            ]
+            (guidanceTitle as NSString).draw(in: CGRect(x: textX, y: guidanceRect.minY + 84 * scale, width: textW, height: 62 * scale), withAttributes: titleAttr)
+
+            // 左下：行程摘要卡
+            let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
+            let tPath = UIBezierPath(roundedRect: tripRect, cornerRadius: corner)
+            panelBg.setFill(); tPath.fill()
+            panelBorder.setStroke(); tPath.lineWidth = max(1, 1.2 * scale); tPath.stroke()
+
+            let tripTitleAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(16, 30 * scale), weight: .bold),
+                .foregroundColor: fgColor,
+            ]
+            (tripTitle as NSString).draw(in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 18 * scale, width: tripRect.width - 40 * scale, height: 40 * scale), withAttributes: tripTitleAttr)
+
+            let tripSubAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(12, 20 * scale), weight: .medium),
+                .foregroundColor: mutedColor,
+            ]
+            let subText = tripDetail.isEmpty ? (vehicleConnected ? "车机已连接" : "等待车机 Wi-Fi 接入") : tripDetail
+            (subText as NSString).draw(in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 64 * scale, width: tripRect.width - 40 * scale, height: 34 * scale), withAttributes: tripSubAttr)
+
+            // 右上：实时车速圆环
+            let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
+            let sPath = UIBezierPath(ovalIn: speedRect)
+            panelBg.setFill(); sPath.fill()
+            panelBorder.setStroke(); sPath.lineWidth = max(1, 1.4 * scale); sPath.stroke()
+
+            let para = NSMutableParagraphStyle()
+            para.alignment = .center
+            let speedAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: max(18, 38 * scale), weight: .bold),
+                .foregroundColor: fgColor,
+                .paragraphStyle: para,
+            ]
+            (speedText as NSString).draw(in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), withAttributes: speedAttr)
+
+            let unitAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(10, 16 * scale), weight: .medium),
+                .foregroundColor: mutedColor,
+                .paragraphStyle: para,
+            ]
+            (speedUnit as NSString).draw(in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), withAttributes: unitAttr)
+        }
+
+        lastComposedImage = image
+        stateLock.lock()
+        _latestPreviewImage = image
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?._previewView?.image = image
+        }
+
+        if let cgImage = image.cgImage, let buffer = makePixelBufferLocked(from: cgImage, width: config?.width ?? canvasWidth, height: config?.height ?? canvasHeight) {
+            lastPixelBuffer = buffer
+            encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || latestFrame == nil)
+        }
+    }
+
+    private static func drawManeuverArrow(in cg: CGContext, rect: CGRect, action: String, color: UIColor) {
+        cg.saveGState()
+        color.setStroke()
+        color.setFill()
+        cg.setLineWidth(max(4, rect.width * 0.12))
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        let cx = rect.midX
+        let cy = rect.midY
+        let r = min(rect.width, rect.height) * 0.36
+        let upper = action.uppercased()
+        if upper.contains("LEFT") {
+            cg.move(to: CGPoint(x: cx + r * 0.2, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx + r * 0.2, y: cy - r * 0.1))
+            cg.addLine(to: CGPoint(x: cx - r, y: cy - r * 0.1))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx - r * 0.5, y: cy - r * 0.6))
+            cg.addLine(to: CGPoint(x: cx - r, y: cy - r * 0.1))
+            cg.addLine(to: CGPoint(x: cx - r * 0.5, y: cy + r * 0.4))
+            cg.strokePath()
+        } else if upper.contains("RIGHT") {
+            cg.move(to: CGPoint(x: cx - r * 0.2, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx - r * 0.2, y: cy - r * 0.1))
+            cg.addLine(to: CGPoint(x: cx + r, y: cy - r * 0.1))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx + r * 0.5, y: cy - r * 0.6))
+            cg.addLine(to: CGPoint(x: cx + r, y: cy - r * 0.1))
+            cg.addLine(to: CGPoint(x: cx + r * 0.5, y: cy + r * 0.4))
+            cg.strokePath()
+        } else if upper.contains("TURN") || upper.contains("UTURN") {
+            cg.move(to: CGPoint(x: cx + r * 0.5, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx + r * 0.5, y: cy - r * 0.2))
+            cg.addArc(center: CGPoint(x: cx, y: cy - r * 0.2), radius: r * 0.5, startAngle: 0, endAngle: .pi, clockwise: true)
+            cg.addLine(to: CGPoint(x: cx - r * 0.5, y: cy + r * 0.6))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx - r * 0.9, y: cy + r * 0.2))
+            cg.addLine(to: CGPoint(x: cx - r * 0.5, y: cy + r * 0.6))
+            cg.addLine(to: CGPoint(x: cx - r * 0.1, y: cy + r * 0.2))
+            cg.strokePath()
+        } else {
+            cg.move(to: CGPoint(x: cx, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx, y: cy - r))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx - r * 0.55, y: cy - r * 0.4))
+            cg.addLine(to: CGPoint(x: cx, y: cy - r))
+            cg.addLine(to: CGPoint(x: cx + r * 0.55, y: cy - r * 0.4))
+            cg.strokePath()
+        }
+        cg.restoreGState()
+    }
+
+    private func startFramePumpLocked() {
+        framePumpTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isRunning else { return }
+            if let buf = self.lastPixelBuffer, self.mediaStarted {
+                self.encodePixelBufferLocked(buf, forceKeyFrame: self.latestFrame == nil)
+            }
+        }
+        timer.resume()
+        framePumpTimer = timer
+    }
+
+    // MARK: - CVPixelBuffer & VideoToolbox H.264 编码
+
+    private func makePixelBufferLocked(from cgImage: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+        guard width >= 16, height >= 16 else { return nil }
+        if pixelPool == nil || poolWidth != width || poolHeight != height {
+            pixelPool = nil
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:],
+            ]
+            var pool: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool) == kCVReturnSuccess {
+                pixelPool = pool
+                poolWidth = width
+                poolHeight = height
+            }
+        }
+        guard let pool = pixelPool else { return nil }
+        var dest: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dest) == kCVReturnSuccess, let dest else { return nil }
+        CVPixelBufferLockBaseAddress(dest, [])
+        defer { CVPixelBufferUnlockBaseAddress(dest, []) }
+        guard let base = CVPixelBufferGetBaseAddress(dest) else { return nil }
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: base,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(dest),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return dest
+    }
+
+    private func createEncoderLocked(config: CastWire.CaptureConfig) {
+        guard config.encoder == Int32(CastWire.codecAVC) else { return }
+        if let old = encoder {
+            VTCompressionSessionInvalidate(old)
+            encoder = nil
+        }
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(config.width),
+            height: Int32(config.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: offscreenNavCastOutput,
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &session
+        )
+        guard status == noErr, let session else {
+            appendLog("H.264 编码器初始化失败 (\(status))")
+            return
+        }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: config.fps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: config.bitrate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            return
+        }
+        encoder = session
+    }
+
+    private func encodePixelBufferLocked(_ buffer: CVPixelBuffer, forceKeyFrame: Bool) {
+        guard let encoder else { return }
+        let pts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
+        let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+        VTCompressionSessionEncodeFrame(encoder, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    fileprivate func encodedFrame(_ sample: CMSampleBuffer) {
+        queue.async { [weak self] in
+            guard let self, self.mediaStarted, CMSampleBufferDataIsReady(sample) else { return }
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+            var total = 0
+            var lengthAtOffset = 0
+            var pointer: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else { return }
+            var output = Data()
+            let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
+            var offset = 0
+            while offset + 4 <= total {
+                let b0 = UInt32(bytes[offset])
+                let b1 = UInt32(bytes[offset + 1])
+                let b2 = UInt32(bytes[offset + 2])
+                let b3 = UInt32(bytes[offset + 3])
+                let length = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+                offset += 4
+                guard offset + length <= total else { return }
+                output.append(contentsOf: [0, 0, 0, 1])
+                output.append(contentsOf: bytes[offset..<(offset + length)])
+                offset += length
+            }
+            guard !output.isEmpty else { return }
+            if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+                if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+                    output = self.parameterSetsData(desc) + output
+                }
+            }
+            if self.latestFrame == nil { self.appendLog("导航首帧 H.264 编码完成 (\(output.count) B)") }
+            self.latestFrame = output
+            self.flushPendingDataPullLocked()
+        }
+    }
+
+    private func parameterSetsData(_ description: CMFormatDescription) -> Data {
+        var output = Data()
+        for index in 0..<2 {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            var count = 0
+            var header: Int32 = 0
+            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(description, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &header) == noErr, let pointer else { continue }
+            output.append(contentsOf: [0, 0, 0, 1])
+            output.append(UnsafeBufferPointer(start: pointer, count: size))
+        }
+        return output
+    }
+
+    // MARK: - CastWire 10920/10921/10922 TCP 协议栈
+
+    private func startListenersLocked() {
+        let endpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
+        for (port, name) in endpoints {
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
+                  let listener = try? NWListener(using: .tcp, on: nwPort) else {
+                appendLog("TCP 端口 \(port) 监听失败")
+                continue
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.acceptLocked(conn, channel: name)
+            }
+            listener.start(queue: queue)
+            listeners.append(listener)
+        }
+    }
+
+    private func acceptLocked(_ connection: NWConnection, channel: String) {
+        connections.append(connection)
+        stateLock.lock(); _vehicleConnected = true; stateLock.unlock()
+        appendLog("车机已接入 \(channel) 通道")
+        connection.start(queue: queue)
+        receiveLocked(connection, channel: channel, buffer: Data())
+    }
+
+    private func detachConnectionLocked(_ connection: NWConnection, channel: String) {
+        connection.cancel()
+        connections.removeAll { $0 === connection }
+        if pendingDataConnection === connection {
+            pendingDataConnection = nil
+            pendingDataPulls = 0
+        }
+        if connections.isEmpty {
+            stateLock.lock(); _vehicleConnected = false; stateLock.unlock()
+            mediaStarted = false
+            sentFirstFrame = false
+            appendLog("车机 \(channel) 通道已断开，等待重新接入")
+        }
+    }
+
+    private func receiveLocked(_ connection: NWConnection, channel: String, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, complete, error in
+            guard let self else { connection.cancel(); return }
+            var bytes = buffer
+            if let chunk { bytes.append(chunk) }
+            if error != nil {
+                self.detachConnectionLocked(connection, channel: channel)
+                return
+            }
+            do {
+                let consumed = try self.consumeLocked(bytes, connection: connection, channel: channel)
+                bytes.removeFirst(consumed)
+                if complete {
+                    self.detachConnectionLocked(connection, channel: channel)
+                    return
+                }
+                self.receiveLocked(connection, channel: channel, buffer: bytes)
+            } catch {
+                self.appendLog("车机协议帧异常 (\(channel))")
+                self.detachConnectionLocked(connection, channel: channel)
+            }
+        }
+    }
+
+    private func consumeLocked(_ bytes: Data, connection: NWConnection, channel: String) throws -> Int {
+        if channel == "control" {
+            guard bytes.count >= CastWire.controlHeader else { return 0 }
+            let count = Int(bytes.navReadI32LE(at: 4))
+            guard count >= CastWire.controlMin, count <= CastWire.controlMax else { throw CastWire.CodecError.invalidControlLength(count) }
+            guard bytes.count >= count else { return 0 }
+            guard let request = try CastWire.decodeControlFrame(bytes) else { return count }
+            switch request.type {
+            case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, 0x00010740, 0x00010040:
+                try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
+                if request.type == CastWire.msgInfoB {
+                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, body: Data("{\"control\":1}".utf8)), on: connection)
+                    startKeepaliveLocked(on: connection)
+                }
+            case CastWire.msgClientInfoRequest:
+                if let reply = phoneInfoReplyLocked(for: request.body) {
+                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgClientInfo, code: request.code, body: reply), on: connection)
+                    appendLog("车机身份握手完成")
+                }
+            case 0x00010450:
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let offsetMs = Int64(TimeZone.current.secondsFromGMT()) * 1000
+                let payload: [String: Any] = ["time": nowMs, "currentTime": nowMs + offsetMs, "currentTimeZone": TimeZone.current.identifier]
+                if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                    try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code, body: data), on: connection)
+                }
+            case CastWire.msgSerialCheck:
+                try sendLocked(CastWire.ControlFrame(type: CastWire.msgSerialAck, code: request.code), on: connection)
+            default: break
+            }
+            return count
+        }
+        guard bytes.count >= CastWire.mediaHeader else { return 0 }
+        let bodyLength = Int(bytes.navReadU16LE(at: 2))
+        let count = CastWire.mediaHeader + bodyLength
+        guard bytes.count >= count else { return 0 }
+        guard let request = try CastWire.decodeMediaFrame(bytes) else { return count }
+        if channel == "media" {
+            try handleMediaLocked(request, connection: connection)
+            return count
+        }
+        if request.command == CastWire.cmdPullFrame {
+            pendingDataConnection = connection
+            pendingDataPulls += 1
+            flushPendingDataPullLocked()
+        }
+        return count
+    }
+
+    private func handleMediaLocked(_ request: CastWire.MediaFrame, connection: NWConnection) throws {
+        switch request.command {
+        case CastWire.cmdConfigure:
+            let next = try CastWire.CaptureConfig.parse(request.body)
+            guard next.encoder == Int32(CastWire.codecAVC), next.fps > 0, next.bitrate > 0 else { return }
+            config = next
+            latestFrame = nil
+            sentFirstFrame = false
+            mediaStarted = false
+            frameIndex = 0
+            // 按车机协商分辨率自适应画幅（例如 AE3 Pro 1600x770）
+            canvasWidth = (next.width / 2) * 2
+            canvasHeight = (next.height / 2) * 2
+            createEncoderLocked(config: next)
+            appendLog("车机协商画幅 \(next.width)x\(next.height) @ \(next.fps)fps")
+            let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: next.width, height: next.height, extendedAck: next.extended)
+            let response = next.extended ? fullReply : fullReply.prefix(8)
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdConfigureAck, serial: request.serial, body: Data(response)).encoded(), on: connection)
+            requestMapSnapshotLocked(force: true)
+            drawAndPushFrameLocked(forceKeyFrame: true)
+        case CastWire.cmdHeartbeatA:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdHeartbeatAReply, serial: request.serial, body: CastWire.heartbeatReply).encoded(), on: connection)
+        case CastWire.cmdHeartbeatB:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdHeartbeatBReply, serial: request.serial).encoded(), on: connection)
+        case CastWire.cmdViewConfig:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdViewConfigReply, serial: request.serial, body: Data(CastWire.viewConfigReplyJSON.utf8)).encoded(), on: connection)
+        case CastWire.cmdStart:
+            guard config != nil, encoder != nil else { return }
+            mediaStarted = true
+            appendLog("车机开始拉取导航视频流")
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
+            if let buf = lastPixelBuffer {
+                encodePixelBufferLocked(buf, forceKeyFrame: true)
+            } else {
+                drawAndPushFrameLocked(forceKeyFrame: true)
+            }
+            flushPendingDataPullLocked()
+        default: break
+        }
+    }
+
+    private func flushPendingDataPullLocked() {
+        guard mediaStarted, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
+        pendingDataPulls -= 1
+        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: config?.extended == true)
+        if config?.extended == true { frameIndex &+= 1 }
+        if !sentFirstFrame {
+            if config?.extended != true {
+                payload = Data(repeating: 0, count: 8) + payload
+            }
+            sentFirstFrame = true
+            let byteCount = payload.count
+            connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                self?.appendLog(error == nil ? "导航首帧已投送至仪表 (\(byteCount) B)" : "导航帧发送失败")
+            })
+        } else {
+            connection.send(content: payload, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func startKeepaliveLocked(on connection: NWConnection) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
+        }
+        timer.resume()
+        keepaliveTimers.append(timer)
+    }
+
+    private func sendLocked(_ frame: CastWire.ControlFrame, on connection: NWConnection) throws { try sendLocked(frame.encoded(), on: connection) }
+    private func sendLocked(_ data: Data, on connection: NWConnection) throws { connection.send(content: data, completion: .contentProcessed { _ in }) }
+
+    private func ensureSessionKeyPair() {
+        guard rsaPrivateKey == nil else { return }
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 1024,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
+              let pub = SecKeyCopyPublicKey(priv),
+              let pkcs1 = SecKeyCopyExternalRepresentation(pub, &error) as Data? else { return }
+        rsaPrivateKey = priv
+        rsaPublicKeySPKI = Self.wrapRSAPublicKeySPKI(pkcs1)
+    }
+
+    private static func wrapRSAPublicKeySPKI(_ pkcs1: Data) -> Data {
+        let algId = Data([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00])
+        var bitStringBody = Data([0x00])
+        bitStringBody.append(pkcs1)
+        let bitString = asn1(tag: 0x03, content: bitStringBody)
+        var seqBody = Data()
+        seqBody.append(algId)
+        seqBody.append(bitString)
+        return asn1(tag: 0x30, content: seqBody)
+    }
+
+    private static func asn1(tag: UInt8, content: Data) -> Data {
+        var out = Data([tag])
+        let len = content.count
+        if len < 128 {
+            out.append(UInt8(len))
+        } else if len < 256 {
+            out.append(contentsOf: [0x81, UInt8(len)])
+        } else {
+            out.append(contentsOf: [0x82, UInt8((len >> 8) & 0xff), UInt8(len & 0xff)])
+        }
+        out.append(content)
+        return out
+    }
+
+    private func signHuid(_ huid: String) -> Data? {
+        ensureSessionKeyPair()
+        guard let priv = rsaPrivateKey else { return nil }
+        let payload = Data(huid.utf8)
+        let blockSize = SecKeyGetBlockSize(priv)
+        guard payload.count <= blockSize - 11 else { return nil }
+        var padded = Data([0x00, 0x01])
+        padded.append(Data(repeating: 0xff, count: blockSize - 3 - payload.count))
+        padded.append(0x00)
+        padded.append(payload)
+        var error: Unmanaged<CFError>?
+        return SecKeyCreateSignature(priv, .rsaSignatureRaw, padded as CFData, &error) as Data?
+    }
+
+    private func phoneInfoReplyLocked(for body: Data) -> Data? {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let huid = obj["HUID"] as? String, !huid.isEmpty,
+              let pubSpki = rsaPublicKeySPKI,
+              let signed = signHuid(huid) else { return nil }
+        let reply: [String: Any] = [
+            "pxcVersion": "1.0.2",
+            "phoneUUID": phoneUUID,
+            "phoneBrand": "Apple",
+            "phoneModel": "iPhone",
+            "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+            "phoneOs": "Android",
+            "package": "io.github.lswlc33.zeehocoui",
+            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 91,
+            "token": 0,
+            "pubkey": pubSpki.base64EncodedString(),
+            "encryptedHUID": signed.base64EncodedString(),
+            "bluetoothName": "",
+            "supportH264IFrame": true,
+            "supportFunctionEx": 1073741952,
+        ]
+        return try? JSONSerialization.data(withJSONObject: reply)
+    }
+
+    private func stopLocked() {
+        framePumpTimer?.cancel()
+        framePumpTimer = nil
+        activeSnapshotter?.cancel()
+        activeSnapshotter = nil
+        keepaliveTimers.forEach { $0.cancel() }
+        keepaliveTimers.removeAll()
+        listeners.forEach { $0.cancel() }
+        listeners.removeAll()
+        connections.forEach { $0.cancel() }
+        connections.removeAll()
+        if let encoder {
+            VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(encoder)
+            self.encoder = nil
+        }
+        pixelPool = nil
+        poolWidth = 0
+        poolHeight = 0
+        config = nil
+        lastSnapshot = nil
+        lastSnapshotOrigin = nil
+        lastComposedImage = nil
+        lastPixelBuffer = nil
+        pendingDataConnection = nil
+        pendingDataPulls = 0
+        latestFrame = nil
+        sentFirstFrame = false
+        mediaStarted = false
+        frameIndex = 0
+        stateLock.lock()
+        _running = false
+        _vehicleConnected = false
+        _latestPreviewImage = nil
+        stateLock.unlock()
+    }
+}
+
+private let offscreenNavCastOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+    guard status == noErr, let sampleBuffer, let refcon else { return }
+    Unmanaged<OffscreenNavigationCastEngine>.fromOpaque(refcon).takeUnretainedValue().encodedFrame(sampleBuffer)
+}
+
+private extension Data {
+    func navReadI32LE(at offset: Int) -> Int32 {
+        Int32(bitPattern: UInt32(self[offset]) | UInt32(self[offset + 1]) << 8 | UInt32(self[offset + 2]) << 16 | UInt32(self[offset + 3]) << 24)
+    }
+    func navReadU16LE(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | UInt16(self[offset + 1]) << 8
     }
 }

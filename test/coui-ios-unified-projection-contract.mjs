@@ -17,8 +17,10 @@ assert.match(iosHost, /override suspend fun project\(/);
 assert.match(iosHost, /override suspend fun connectProjection\(/);
 assert.match(iosHost, /is ProjectionContent\.FullScreenMirror -> screenProject\(/);
 assert.match(iosHost, /is ProjectionContent\.LocalCarLink -> carPlayProject\(/);
-assert.match(iosHost, /is ProjectionContent\.NavigationMap -> false/,
-  'iOS navigation stays unavailable until a native map producer exists');
+assert.match(iosHost, /is ProjectionContent\.NavigationMap -> navigationProject\(/,
+  'iOS navigation routes to the native MapKit offscreen navigation caster');
+assert.match(iosHost, /MediaCapability\.NavigationProjection/,
+  'iOS advertises native navigation projection without claiming CarLife');
 
 // Truthful boundaries: iOS has no verified CarLife decoder and no navigation frame producer.
 assert.match(iosHost, /IOS_PREVIEW_UNAVAILABLE/);

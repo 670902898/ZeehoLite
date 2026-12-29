@@ -288,10 +288,19 @@ internal fun AndroidRideLocationPage(source: AppState, onBack: () -> Unit, modif
                 } }
             }
             val target = navigation?.takeIf { displaySession && source.matchesHistory(it.identity) }
+            val availableProviders = remember(host, target != null) {
+                host?.availableNavigationProviders()?.ifEmpty { null } ?: listOf(
+                    HistoryMapNavigationProvider.Amap,
+                    HistoryMapNavigationProvider.Baidu,
+                    HistoryMapNavigationProvider.Tencent,
+                    HistoryMapNavigationProvider.Google,
+                )
+            }
             CouiBottomSheet(show = target != null, title = stringResource(Res.string.parking_navigation_title), onDismiss = { navigation = null }) {
                 Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { CardListGroup {
-                    HistoryMapNavigationProvider.entries.forEach { provider -> item {
+                    availableProviders.forEach { provider -> item {
                         BasicComponent(title = stringResource(when (provider) {
+                            HistoryMapNavigationProvider.Apple -> Res.string.ios_parking_nav_apple
                             HistoryMapNavigationProvider.Amap -> Res.string.parking_nav_amap
                             HistoryMapNavigationProvider.Baidu -> Res.string.parking_nav_baidu
                             HistoryMapNavigationProvider.Tencent -> Res.string.parking_nav_tencent

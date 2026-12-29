@@ -638,7 +638,22 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
     }
 
     override fun navigate(identity: AppFeatureIdentity, latitude: Double, longitude: Double, address: String): Boolean =
-        navigate(identity, latitude, longitude, address, HistoryMapNavigationProvider.Amap)
+        navigate(identity, latitude, longitude, address, HistoryMapNavigationProvider.Apple)
+
+    override fun availableNavigationProviders(): List<HistoryMapNavigationProvider> {
+        val app = UIApplication.sharedApplication
+        fun installed(scheme: String): Boolean {
+            val url = NSURL.URLWithString(scheme) ?: return false
+            return app.canOpenURL(url)
+        }
+        return buildList {
+            add(HistoryMapNavigationProvider.Apple)
+            if (installed("iosamap://")) add(HistoryMapNavigationProvider.Amap)
+            if (installed("baidumap://")) add(HistoryMapNavigationProvider.Baidu)
+            if (installed("qqmap://")) add(HistoryMapNavigationProvider.Tencent)
+            if (installed("comgooglemaps://")) add(HistoryMapNavigationProvider.Google)
+        }
+    }
 
     override fun navigate(
         identity: AppFeatureIdentity,
@@ -658,21 +673,21 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         ) ?: "Vehicle"
         val (wgsLat, wgsLon) = gcj02ToWgs84(latitude, longitude)
         val candidates = when (provider) {
+            HistoryMapNavigationProvider.Apple -> listOf(
+                "maps://?daddr=$wgsLat,$wgsLon&q=$encoded&dirflg=d",
+                "https://maps.apple.com/?daddr=$wgsLat,$wgsLon&q=$encoded&dirflg=d",
+            )
             HistoryMapNavigationProvider.Amap -> listOf(
                 "iosamap://navi?sourceApplication=ZeehoCoui&poiname=$encoded&lat=$latitude&lon=$longitude&dev=0&style=2",
-                "http://maps.apple.com/?daddr=$wgsLat,$wgsLon&dirflg=d",
             )
             HistoryMapNavigationProvider.Baidu -> listOf(
                 "baidumap://map/direction?destination=latlng:$latitude,$longitude|name:$encoded&coord_type=gcj02&mode=driving&src=ios.zeeho.coui",
-                "http://maps.apple.com/?daddr=$wgsLat,$wgsLon&dirflg=d",
             )
             HistoryMapNavigationProvider.Tencent -> listOf(
                 "qqmap://map/routeplan?type=drive&to=$encoded&tocoord=$latitude,$longitude&referer=ZeehoCoui",
-                "http://maps.apple.com/?daddr=$wgsLat,$wgsLon&dirflg=d",
             )
             HistoryMapNavigationProvider.Google -> listOf(
                 "comgooglemaps://?daddr=$wgsLat,$wgsLon&directionsmode=driving",
-                "http://maps.apple.com/?daddr=$wgsLat,$wgsLon&dirflg=d",
             )
         }
         val app = UIApplication.sharedApplication
@@ -683,9 +698,12 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                 return true
             }
         }
-        val appleUrl = NSURL.URLWithString("http://maps.apple.com/?daddr=$wgsLat,$wgsLon&dirflg=d") ?: return false
-        app.openURL(appleUrl, options = emptyMap<Any?, Any?>(), completionHandler = null)
-        return true
+        if (provider == HistoryMapNavigationProvider.Apple) {
+            val appleUrl = NSURL.URLWithString("https://maps.apple.com/?daddr=$wgsLat,$wgsLon&q=$encoded&dirflg=d") ?: return false
+            app.openURL(appleUrl, options = emptyMap<Any?, Any?>(), completionHandler = null)
+            return true
+        }
+        return false
     }
 
     override fun supportedMapProviders(): List<String> = listOf("apple")
@@ -752,6 +770,248 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         }
     }
 
+    // --- iOS 原生 MapKit 投屏导航：城市解析 / 附近 POI / 地点搜索 / 路线规划 / 设备罗盘 ---
+
+    private fun validCoord(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() && lat in -85.05112878..85.05112878 && lon in -180.0..180.0 && !(lat == 0.0 && lon == 0.0)
+
+    private fun mapItemToPlace(item: MKMapItem, index: Int): ProjectionNavPlace? {
+        val placemark = item.placemark
+        var gcjLat = 0.0
+        var gcjLon = 0.0
+        placemark.coordinate.useContents {
+            gcjLat = latitude
+            gcjLon = longitude
+        }
+        if (!validCoord(gcjLat, gcjLon)) return null
+        val name = item.name?.trim().orEmpty().ifBlank { placemark.name?.trim().orEmpty() }
+        if (name.isBlank()) return null
+        val district = placemark.subLocality?.trim().orEmpty()
+            .ifBlank { placemark.locality?.trim().orEmpty() }
+            .ifBlank { placemark.administrativeArea?.trim().orEmpty() }
+        val addr = listOfNotNull(
+            placemark.locality?.takeIf { it != district },
+            placemark.subLocality,
+            placemark.thoroughfare,
+            placemark.subThoroughfare,
+        ).distinct().joinToString("").trim().ifBlank { placemark.title?.trim().orEmpty() }
+        return ProjectionNavPlace(
+            id = "mk_${index}_${(gcjLat * 1e5).roundToInt()}_${(gcjLon * 1e5).roundToInt()}",
+            name = name.take(120),
+            district = district.take(80),
+            address = addr.take(200),
+            point = HistoryMapPoint(gcjLat, gcjLon),
+        )
+    }
+
+    override suspend fun projectionCity(identity: AppFeatureIdentity, point: HistoryMapPoint): ProjectionNavCity? {
+        if (!repository.featureIdentityCurrent(identity) || !validCoord(point.latitude, point.longitude)) return null
+        val (wgsLat, wgsLon) = gcj02ToWgs84(point.latitude, point.longitude)
+        return withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine { cont ->
+                val geocoder = CLGeocoder()
+                cont.invokeOnCancellation { geocoder.cancelGeocode() }
+                geocoder.reverseGeocodeLocation(CLLocation(latitude = wgsLat, longitude = wgsLon)) { placemarks, _ ->
+                    if (!cont.isActive) return@reverseGeocodeLocation
+                    if (!repository.featureIdentityCurrent(identity)) {
+                        cont.resume(null); return@reverseGeocodeLocation
+                    }
+                    val pm = placemarks?.firstOrNull() as? CLPlacemark
+                    val name = pm?.locality?.trim()?.takeIf { it.isNotBlank() }
+                        ?: pm?.administrativeArea?.trim()?.takeIf { it.isNotBlank() }
+                        ?: pm?.subAdministrativeArea?.trim()?.takeIf { it.isNotBlank() }
+                    val code = pm?.postalCode?.trim().orEmpty().ifBlank { pm?.ISOcountryCode?.trim().orEmpty() }
+                    cont.resume(name?.let { ProjectionNavCity(name = it, code = code, adcode = code) })
+                }
+            }
+        }
+    }
+
+    override suspend fun nearbyProjectionPlaces(identity: AppFeatureIdentity, point: HistoryMapPoint): List<ProjectionNavPlace>? {
+        if (!repository.featureIdentityCurrent(identity) || !validCoord(point.latitude, point.longitude)) return null
+        return withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine { cont ->
+                val req = MKLocalSearchRequest().apply {
+                    naturalLanguageQuery = "充电站"
+                    // MapKit 区域坐标在中国大陆使用 GCJ-02，与 MKMapView 保持一致
+                    region = MKCoordinateRegionMakeWithDistance(CLLocationCoordinate2DMake(point.latitude, point.longitude), 6_000.0, 6_000.0)
+                }
+                val search = MKLocalSearch(request = req)
+                cont.invokeOnCancellation { search.cancel() }
+                search.startWithCompletionHandler { response, _ ->
+                    if (!cont.isActive) return@startWithCompletionHandler
+                    if (!repository.featureIdentityCurrent(identity)) {
+                        cont.resume(null); return@startWithCompletionHandler
+                    }
+                    val items = (response?.mapItems as? List<*>)
+                        ?.mapNotNull { it as? MKMapItem }
+                        ?.mapIndexedNotNull { idx, item -> mapItemToPlace(item, idx) }
+                        ?.take(10)
+                        .orEmpty()
+                    cont.resume(items)
+                }
+            }
+        }
+    }
+
+    override suspend fun searchProjectionPlaces(
+        identity: AppFeatureIdentity,
+        city: ProjectionNavCity,
+        keyword: String,
+    ): List<ProjectionNavPlace>? {
+        val trimmed = keyword.trim().take(100)
+        if (!repository.featureIdentityCurrent(identity) || trimmed.isBlank()) return null
+        return withTimeoutOrNull(12_000L) {
+            suspendCancellableCoroutine { cont ->
+                val req = MKLocalSearchRequest().apply {
+                    naturalLanguageQuery = if (city.name.isNotBlank() && !trimmed.contains(city.name)) {
+                        "${city.name} $trimmed"
+                    } else trimmed
+                }
+                val search = MKLocalSearch(request = req)
+                cont.invokeOnCancellation { search.cancel() }
+                search.startWithCompletionHandler { response, error ->
+                    if (!cont.isActive) return@startWithCompletionHandler
+                    if (!repository.featureIdentityCurrent(identity)) {
+                        cont.resume(null); return@startWithCompletionHandler
+                    }
+                    if (response == null && error != null) {
+                        cont.resume(null); return@startWithCompletionHandler
+                    }
+                    val items = (response?.mapItems as? List<*>)
+                        ?.mapNotNull { it as? MKMapItem }
+                        ?.mapIndexedNotNull { idx, item -> mapItemToPlace(item, idx) }
+                        ?.take(15)
+                        .orEmpty()
+                    cont.resume(items)
+                }
+            }
+        }
+    }
+
+    override suspend fun planProjectionRoute(
+        identity: AppFeatureIdentity,
+        origin: HistoryMapPoint,
+        destination: HistoryMapPoint,
+        mode: ProjectionNavMode,
+    ): ProjectionNavRoute? {
+        if (!repository.featureIdentityCurrent(identity) ||
+            !validCoord(origin.latitude, origin.longitude) ||
+            !validCoord(destination.latitude, destination.longitude)) return null
+        val (origLat, origLon) = gcj02ToWgs84(origin.latitude, origin.longitude)
+        val (destLat, destLon) = gcj02ToWgs84(destination.latitude, destination.longitude)
+        val usedMode = if (mode == ProjectionNavMode.Bicycle) ProjectionNavMode.Bicycle else ProjectionNavMode.Driving
+        return withTimeoutOrNull(15_000L) {
+            suspendCancellableCoroutine { cont ->
+                val req = MKDirectionsRequest().apply {
+                    source = MKMapItem(placemark = MKPlacemark(coordinate = CLLocationCoordinate2DMake(origLat, origLon), addressDictionary = null))
+                    this.destination = MKMapItem(placemark = MKPlacemark(coordinate = CLLocationCoordinate2DMake(destLat, destLon), addressDictionary = null))
+                    transportType = if (usedMode == ProjectionNavMode.Bicycle) MKDirectionsTransportTypeWalking else MKDirectionsTransportTypeAutomobile
+                }
+                val directions = MKDirections(request = req)
+                cont.invokeOnCancellation { directions.cancel() }
+                directions.calculateDirectionsWithCompletionHandler { response, _ ->
+                    if (!cont.isActive) return@calculateDirectionsWithCompletionHandler
+                    if (!repository.featureIdentityCurrent(identity)) {
+                        cont.resume(null); return@calculateDirectionsWithCompletionHandler
+                    }
+                    val route = response?.routes?.firstOrNull() as? MKRoute
+                    if (route == null) {
+                        cont.resume(null); return@calculateDirectionsWithCompletionHandler
+                    }
+                    val polyline = route.polyline
+                    val rawCount = polyline.pointCount.toInt().coerceAtMost(4_000)
+                    val points = if (rawCount >= 2) {
+                        memScoped {
+                            val coords = allocArray<CLLocationCoordinate2D>(rawCount)
+                            polyline.getCoordinates(coords, range = NSMakeRange(0u.convert(), rawCount.convert()))
+                            // 中国大陆 Apple MapKit 路线折线坐标已为 GCJ-02（与 MKMapView 叠加层一致）
+                            List(rawCount) { idx ->
+                                HistoryMapPoint(coords[idx].latitude, coords[idx].longitude)
+                            }
+                        }
+                    } else listOf(origin, destination)
+                    val steps = (route.steps as? List<*>)
+                        ?.mapNotNull { it as? MKRouteStep }
+                        ?.mapNotNull { step ->
+                            val text = step.instructions.trim()
+                            if (text.isBlank()) null
+                            else ProjectionNavStep(
+                                instruction = text,
+                                distanceMeters = step.distance.roundToLong().coerceAtLeast(0L),
+                                action = inferStepAction(text),
+                                road = "",
+                            )
+                        }
+                        .orEmpty()
+                    cont.resume(
+                        ProjectionNavRoute(
+                            points = points,
+                            distanceMeters = route.distance.roundToLong().coerceAtLeast(0L),
+                            durationSeconds = route.expectedTravelTime.roundToLong().coerceAtLeast(60L),
+                            steps = steps,
+                            usedMode = usedMode,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun inferStepAction(instruction: String): String {
+        val text = instruction.lowercase()
+        return when {
+            "掉头" in instruction || "u-turn" in text -> "U_TURN"
+            "左转" in instruction || "向左" in instruction || "turn left" in text || "keep left" in text -> "LEFT"
+            "右转" in instruction || "向右" in instruction || "turn right" in text || "keep right" in text -> "RIGHT"
+            "到达" in instruction || "目的地" in instruction || "arrive" in text -> "ARRIVE"
+            else -> "STRAIGHT"
+        }
+    }
+
+    @Composable
+    override fun rememberDeviceHeading(): State<Double?> {
+        val heading = remember { mutableStateOf<Double?>(null) }
+        DisposableEffect(Unit) {
+            if (!CLLocationManager.headingAvailable()) {
+                onDispose { }
+            } else {
+                val manager = CLLocationManager()
+                val delegate = IosLocationDelegate(
+                    onResult = { _, _, _ -> },
+                    onHeading = { deg -> heading.value = deg },
+                    onError = {},
+                )
+                manager.delegate = delegate
+                manager.headingFilter = 2.0
+                manager.startUpdatingHeading()
+                onDispose {
+                    manager.stopUpdatingHeading()
+                    manager.delegate = null
+                }
+            }
+        }
+        return heading
+    }
+
+    @Composable
+    override fun ProjectionMap3D(request: ProjectionMapRequest, modifier: Modifier) {
+        if (!request.visible || !repository.featureIdentityCurrent(request.identity)) return
+        val origin = request.origin ?: request.destination?.point ?: request.route.firstOrNull() ?: return
+        val mapRequest = HistoryMapRequest(
+            identity = request.identity,
+            visible = true,
+            latitude = origin.latitude,
+            longitude = origin.longitude,
+            track = request.route,
+            interactive = request.interactive,
+            rideVisible = request.route.isNotEmpty(),
+            darkMode = request.dark,
+            zoom = request.zoom,
+        )
+        IosInteractiveMapView(mapRequest, locationActive = false, modifier = modifier)
+    }
+
     @Composable
     override fun MapSurface(request: HistoryMapRequest, modifier: Modifier) {
         val app by repository.state.collectAsState()
@@ -767,9 +1027,14 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             IosStaticSnapshotMap(request, modifier)
             return
         }
-        val isDark = request.darkMode ?: COUITheme.colorScheme.isDark
         val window = LocalWindowInfo.current
         val locationActive = request.locationActive && parkingVisible && window.isWindowFocused
+        IosInteractiveMapView(request, locationActive = locationActive, modifier = modifier)
+    }
+
+    @Composable
+    private fun IosInteractiveMapView(request: HistoryMapRequest, locationActive: Boolean, modifier: Modifier) {
+        val isDark = request.darkMode ?: COUITheme.colorScheme.isDark
         // Recreate the UIKit interop tree with the holder so identity changes cannot leave
         // an old map view bound to a new holder/delegate.
         key(request.identity) {

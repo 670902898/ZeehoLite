@@ -539,12 +539,14 @@ class AndroidHistoryHostPort(context: Context, private val repository: AppReposi
         val coord = "$latitude,$longitude"
         val (wLon, wLat) = historyMapWgs(longitude, latitude)
         val app = when (provider) {
+            HistoryMapNavigationProvider.Apple -> "https://maps.apple.com/?daddr=$wLat,$wLon&q=$name&dirflg=d"
             HistoryMapNavigationProvider.Amap -> "androidamap://route?sourceApplication=zeeho&dname=$name&dlat=$latitude&dlon=$longitude&dev=0&t=0"
             HistoryMapNavigationProvider.Baidu -> "baidumap://map/direction?destination=" + Uri.encode("latlng:$coord|name:$label") + "&mode=driving&coord_type=gcj02&src=webapp.zeeho.dashboard"
             HistoryMapNavigationProvider.Tencent -> "qqmap://map/routeplan?type=drive&fromcoord=CurrentLocation&to=$name&tocoord=$coord&referer=zeeho-dashboard"
             HistoryMapNavigationProvider.Google -> "google.navigation:q=$wLat,$wLon&mode=d"
         }
         val web = when (provider) {
+            HistoryMapNavigationProvider.Apple -> "https://maps.apple.com/?daddr=$wLat,$wLon&q=$name&dirflg=d"
             HistoryMapNavigationProvider.Amap -> "https://uri.amap.com/navigation?to=$longitude,$latitude,$name&mode=car&src=zeeho-dashboard&coordinate=gaode&callnative=1"
             HistoryMapNavigationProvider.Baidu -> "https://api.map.baidu.com/direction?origin=" + Uri.encode("我的位置") + "&destination=" + Uri.encode("latlng:$coord|name:$label") + "&mode=driving&coord_type=gcj02&output=html&src=webapp.zeeho.dashboard"
             HistoryMapNavigationProvider.Tencent -> "https://apis.map.qq.com/uri/v1/routeplan?type=drive&to=$name&tocoord=$coord&referer=zeeho-dashboard"

@@ -13,7 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Native work only. Cloud requests and their confirmation/readback live in common UI. */
-enum class MediaCapability { Files, Playback, AudioEditing, SoundTransfer, SoundDirect, WallpaperRendering, WallpaperTransfer, ScreenCast, CarLife, HomeWallpaper, VehicleArtwork }
+enum class MediaCapability { Files, Playback, AudioEditing, SoundTransfer, SoundDirect, WallpaperRendering, WallpaperTransfer, ScreenCast, CarLife, NavigationProjection, HomeWallpaper, VehicleArtwork }
 enum class MediaAssetKind { Audio, Image, Model }
 
 /** sourceRef is opaque to common UI; bytes are bounded and belong to this selection. */

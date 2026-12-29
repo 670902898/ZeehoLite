@@ -110,7 +110,7 @@ data class HistoryMapLocationState(
     val point: HistoryMapPoint? = null, val locating: Boolean = false, val error: HistoryMapLocationError? = null,
     val headingDegrees: Double? = null,
 )
-enum class HistoryMapNavigationProvider { Amap, Baidu, Tencent, Google }
+enum class HistoryMapNavigationProvider { Apple, Amap, Baidu, Tencent, Google }
 data class HistoryMapRequest(
     val identity: AppFeatureIdentity,
     val visible: Boolean,
@@ -150,6 +150,13 @@ interface HistoryHostPort {
     fun navigate(identity: AppFeatureIdentity, latitude: Double, longitude: Double, address: String): Boolean
     fun navigate(identity: AppFeatureIdentity, latitude: Double, longitude: Double, address: String,
         provider: HistoryMapNavigationProvider, visit: ParkingMapVisit? = null): Boolean = navigate(identity, latitude, longitude, address)
+    /** 返回本机可用的导航应用列表；iOS 端会过滤未安装应用并保留系统自带 Apple 地图。 */
+    fun availableNavigationProviders(): List<HistoryMapNavigationProvider> = listOf(
+        HistoryMapNavigationProvider.Amap,
+        HistoryMapNavigationProvider.Baidu,
+        HistoryMapNavigationProvider.Tencent,
+        HistoryMapNavigationProvider.Google,
+    )
     fun supportedMapProviders(): List<String> = listOf("amap", "amap2", "amap3")
     @Composable fun mapProvider(): String = "amap"
     suspend fun saveMapProvider(provider: String): Boolean = false
