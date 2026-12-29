@@ -43,12 +43,27 @@ internal fun VehiclesPage(repository: AppRepository, state: AppState, onBack: ()
 internal fun HistoryPage(repository: AppRepository, state: AppState, onBack: () -> Unit, onOpen: ((String) -> Unit)? = null) {
     val identity = state.historyIdentity()
     val host = LocalHistoryHostPort.current
+    val devicePort = io.github.lswlc33.zeehocoui.platform.LocalDeviceHostPort.current
+    val bmsFeed = remember(devicePort, identity) { identity?.let { devicePort?.homeExternal(it) } }
+    val bmsSnapshot = bmsFeed?.collectAsState()?.value
+    val bmsLive = bmsSnapshot != null && bmsSnapshot.connected &&
+        (bmsSnapshot.voltage != null || bmsSnapshot.cellVoltages.isNotEmpty())
     var settings by remember(repository, identity) { mutableStateOf(false) }
     var range by remember(repository, identity) { mutableStateOf("24h") }
     var revision by remember(repository, identity) { mutableIntStateOf(0) }
     var loading by remember(repository, identity) { mutableStateOf(false) }
     var failed by remember(repository, identity) { mutableStateOf(false) }
     var local by remember(repository, host, identity, range) { mutableStateOf<HistoryHostReadout?>(null) }
+    // 连接蓝牙电池并自动写入/覆盖持久化电池规格后，刷新一次页面以便电池设置与健康度立即可见最新值
+    val bmsSpecKey = remember(bmsSnapshot?.cellCount, bmsSnapshot?.totalAh, bmsSnapshot?.soh) {
+        if (bmsLive) Triple(bmsSnapshot?.cellCount, bmsSnapshot?.totalAh, bmsSnapshot?.soh) else null
+    }
+    LaunchedEffect(bmsSpecKey) {
+        if (bmsSpecKey != null && (bmsSpecKey.first != null || bmsSpecKey.second != null)) {
+            kotlinx.coroutines.delay(400L)
+            if (identity != null && repository.featureIdentityCurrent(identity)) revision++
+        }
+    }
     val requestKey = range to revision
     val currentRequest = rememberUpdatedState(requestKey)
     LaunchedEffect(repository, host, identity, range, revision) {
@@ -86,10 +101,22 @@ internal fun HistoryPage(repository: AppRepository, state: AppState, onBack: () 
             override fun formatTime(timeMs: Long): String = formatBatteryObservationTime(timeMs)
         }
     }
-    BatteryHistoryPage(port, onBack, overlays = {
-        AndroidRideBatterySettings(settings, snapshot, identity, repository, host,
-            onDismiss = { settings = false }, onSaved = { revision++ })
-    })
+    BatteryHistoryPage(
+        port = port,
+        onBack = onBack,
+        overlays = {
+            AndroidRideBatterySettings(settings, snapshot, identity, repository, host,
+                onDismiss = { settings = false }, onSaved = { revision++ })
+        },
+        bmsContent = {
+            if (bmsLive && bmsSnapshot != null) {
+                BatteryBmsLivePanel(
+                    snapshot = bmsSnapshot,
+                    onManage = onOpen?.let { open -> { open("external_devices") } },
+                )
+            }
+        },
+    )
 }
 
 @Composable

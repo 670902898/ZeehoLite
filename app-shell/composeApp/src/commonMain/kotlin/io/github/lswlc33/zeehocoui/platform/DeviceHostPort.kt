@@ -63,6 +63,12 @@ public data class DeviceExternalSnapshot(
     val stale: Boolean = false, val lastDataAtMs: Long = 0, val lastDataLabel: String = "",
     val soc: Int? = null, val soh: Int? = null, val cellCount: Int? = null,
     val chemistry: String = "", val totalAh: Double? = null, val remainingAh: Double? = null,
+    val cycleCount: Int? = null,
+    val chargeMosOn: Boolean? = null, val dischargeMosOn: Boolean? = null, val balanceOn: Boolean? = null,
+    val mosTemperature: Double? = null, val balanceTemperature: Double? = null,
+    val sensorTemperatures: List<Double> = emptyList(),
+    val cellVoltages: List<Double> = emptyList(),
+    val rxFrames: Int = 0, val txFrames: Int = 0,
 )
 
 public data class DeviceHostSnapshot(

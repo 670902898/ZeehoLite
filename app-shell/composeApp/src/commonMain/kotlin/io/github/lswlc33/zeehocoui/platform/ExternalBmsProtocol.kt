@@ -36,6 +36,14 @@ public data class ExternalBmsReading(
     val chemistry: String? = null,
     val totalAh: Double? = null,
     val remainingAh: Double? = null,
+    val cycleCount: Int? = null,
+    val chargeMosOn: Boolean? = null,
+    val dischargeMosOn: Boolean? = null,
+    val balanceOn: Boolean? = null,
+    val mosTemperature: Double? = null,
+    val balanceTemperature: Double? = null,
+    val sensorTemperatures: List<Double> = emptyList(),
+    val cellVoltages: List<Double> = emptyList(),
 )
 
 public data class ExternalBmsGattProfile(
@@ -414,9 +422,30 @@ private class AntBmsProtocol : ExternalBmsProtocol {
         val cellVolts = List(cells) { data.le16(28 + 2 * it) }
             .filter { it in 500..6000 && it != 0xFFFF }
             .map { it / 1000.0 }
-        val temperatures = List(sensors) { data.le16(28 + 2 * cells + 2 * it).toShort().toDouble() }
-            .plus(data.le16(offset).toShort().toDouble()).plus(data.le16(offset + 2).toShort().toDouble())
+        val sensorTemps = List(sensors) { data.le16(28 + 2 * cells + 2 * it).toShort().toDouble() }
             .filter { it != -40.0 && it in -50.0..150.0 }
+        val mosTemp = data.le16(offset).toShort().toDouble().takeIf { it != -40.0 && it in -50.0..150.0 }
+        val balTemp = data.le16(offset + 2).toShort().toDouble().takeIf { it != -40.0 && it in -50.0..150.0 }
+        val temperatures = buildList {
+            addAll(sensorTemps)
+            mosTemp?.let { add(it) }
+            balTemp?.let { add(it) }
+        }
+        val chargeMos = when (data.u8(4)) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+        val dischargeMos = when (data.u8(5)) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+        val balanceActive = when (data.u8(6)) {
+            0 -> false
+            1, 2 -> true
+            else -> null
+        }
         val charge = when (data.u8(1)) {
             1, 3 -> ExternalBmsChargeState.IDLE
             2 -> ExternalBmsChargeState.CHARGING
@@ -442,6 +471,10 @@ private class AntBmsProtocol : ExternalBmsProtocol {
         val soh = data.le16(offset + 10).takeIf { it in 1..100 }
         val totalAh = data.ule32(offset + 12).takeIf { it in 5_000_000L..500_000_000L }?.let { it / 1_000_000.0 }
         val remainingAh = data.ule32(offset + 16).takeIf { it in 0L..500_000_000L }?.let { it / 1_000_000.0 }
+        val cycleAh = data.ule32(offset + 20).takeIf { it in 0L..4_000_000_000L }?.let { it / 1_000_000.0 }
+        val cycleCount = if (cycleAh != null && totalAh != null && totalAh >= 5.0) {
+            kotlin.math.round(cycleAh / totalAh).toInt().takeIf { it in 0..20_000 }
+        } else null
         val maxCellV = cellVolts.maxOrNull()
         val chemistry = when (data.u8(0)) {
             1 -> "三元锂"
@@ -449,7 +482,6 @@ private class AntBmsProtocol : ExternalBmsProtocol {
             3 -> "钛酸锂"
             else -> when {
                 maxCellV != null && maxCellV > 3.68 -> "三元锂"
-                maxCellV != null && maxCellV in 2.60..3.65 && cells in listOf(4, 8, 12, 16, 20, 24) -> null
                 else -> null
             }
         }
@@ -466,6 +498,14 @@ private class AntBmsProtocol : ExternalBmsProtocol {
             chemistry = chemistry,
             totalAh = totalAh,
             remainingAh = remainingAh,
+            cycleCount = cycleCount,
+            chargeMosOn = chargeMos,
+            dischargeMosOn = dischargeMos,
+            balanceOn = balanceActive,
+            mosTemperature = mosTemp,
+            balanceTemperature = balTemp,
+            sensorTemperatures = sensorTemps,
+            cellVoltages = cellVolts,
         )
     }
     private fun query(): ByteArray = byteArrayOf(0x7E, 0xA1.toByte(), 1, 0, 0, 0xF5.toByte(), 0x58, 0x62, 0xAA.toByte(), 0x55)

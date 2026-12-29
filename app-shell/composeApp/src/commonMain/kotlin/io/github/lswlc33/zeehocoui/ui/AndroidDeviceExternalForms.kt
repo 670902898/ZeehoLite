@@ -159,7 +159,13 @@ internal fun AndroidDeviceExternalContent(onBack: () -> Unit, modifier: Modifier
                     })
             }
         }) {
-        if (snapshot.telemetryDevice != null) item("telemetry") { AndroidDeviceExternalTelemetry(snapshot) }
+        if (snapshot.telemetryDevice != null) item("telemetry") {
+            if (snapshot.connected && (snapshot.voltage != null || snapshot.cellVoltages.isNotEmpty())) {
+                BatteryBmsLivePanel(snapshot)
+            } else {
+                AndroidDeviceExternalTelemetry(snapshot)
+            }
+        }
         if (!snapshot.vehicleAvailable) item("vehicle_required") { EmptyState(title = stringResource(Res.string.device_acceptance_cext_vehicle_required)) }
         else {
             item("remembered") {

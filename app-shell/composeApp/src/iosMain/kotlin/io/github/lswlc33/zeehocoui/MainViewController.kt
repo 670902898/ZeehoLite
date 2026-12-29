@@ -94,7 +94,7 @@ private fun createMainViewController(
         val mallPort = remember(repository, client) { IosMallHostPort(repository, client) }
         val vehicleSettingsPort = remember { IosVehicleSettingsPlatformPort() }
         val historyPort = remember(repository, delegate, deviceHostPort) {
-            IosHistoryHostPort(repository, delegate?.appGroupIdentifier()) { deviceHostPort.snapshot.value.external }
+            IosHistoryHostPort(repository, delegate?.appGroupIdentifier()) { deviceHostPort.externalState.value }
         }
         val phoneLoginPort = remember(repository, client) { IosPhoneLoginHostPort(repository, client) }
         val scope = rememberCoroutineScope()
@@ -112,8 +112,7 @@ private fun createMainViewController(
             }
         }
         LaunchedEffect(deviceHostPort, repository, historyPort) {
-            deviceHostPort.snapshot.collect { snap ->
-                val bms = snap.external
+            deviceHostPort.externalState.collect { bms ->
                 if (bms.connected && !bms.stale && bms.lastDataAtMs > 0L) {
                     val state = repository.state.value
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {

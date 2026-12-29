@@ -92,6 +92,7 @@ public class IosHistoryHostPort(
     private fun samplesKey(vin: String): String = "zeehocoui.ios.samples.v1." + normVin(vin)
     private fun chargeLedgerKey(scope: IosLedgerScope): String = "zeehocoui.ios.charge_ledger.v2." + scope.key
     private fun telemetryKey(scope: IosLedgerScope): String = "zeehocoui.ios.telemetry.v2." + scope.key
+    private fun bmsProfileKey(scope: IosLedgerScope): String = "zeehocoui.ios.bms_profile.v1." + scope.key
 
     private fun importWidgetHistory(scope: IosLedgerScope, now: Long) {
         val defaults = widgetAppGroupIdentifier?.let { NSUserDefaults(suiteName = it) } ?: return
@@ -433,9 +434,101 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         return true
     }
 
+    private data class PersistedBmsProfile(
+        val soh: Int? = null,
+        val totalAh: Double? = null,
+        val cycleCount: Int? = null,
+        val cellCount: Int? = null,
+        val chemistry: String = "",
+    )
+
+    private fun loadPersistedBmsProfile(scope: IosLedgerScope): PersistedBmsProfile? {
+        val raw = defaults.stringForKey(bmsProfileKey(scope)) ?: return null
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+        return PersistedBmsProfile(
+            soh = (obj["soh"] as? JsonPrimitive)?.doubleOrNull?.toInt()?.takeIf { it in 1..100 },
+            totalAh = obj.num("totalAh")?.takeIf { it in 5.0..500.0 },
+            cycleCount = (obj["cycles"] as? JsonPrimitive)?.doubleOrNull?.toInt()?.takeIf { it in 0..20_000 },
+            cellCount = (obj["cells"] as? JsonPrimitive)?.doubleOrNull?.toInt()?.takeIf { it in 1..40 },
+            chemistry = obj.text("chemistry"),
+        )
+    }
+
+    /** 连接上蓝牙保护板并读出真实电池参数后，直接覆写并持久化电池设置（标称电压/总容量/串数）与 BMS 档案。 */
+    private fun syncBatterySpecFromBms(scope: IosLedgerScope, bms: DeviceExternalSnapshot) {
+        val cells = bms.cellCount?.takeIf { it in 1..40 }
+        val totalAh = bms.totalAh?.takeIf { it.isFinite() && it in 5.0..500.0 }
+            ?.let { kotlin.math.round(it * 10.0) / 10.0 }
+        val nominalV = when {
+            cells != null -> {
+                val perCell = when (bms.chemistry) {
+                    "磷酸铁锂" -> 3.2
+                    "钛酸锂" -> 2.4
+                    else -> 3.6
+                }
+                kotlin.math.round(cells * perCell * 10.0) / 10.0
+            }
+            bms.voltage != null && bms.voltage in 12.0..150.0 ->
+                kotlin.math.round(bms.voltage).toDouble()
+            else -> null
+        }
+
+        // 1) 直接覆写并持久化电池设置（specKey），使「电池设置」弹窗与后续估算续航永久保持板卡真实参数
+        if (cells != null || (nominalV != null && totalAh != null)) {
+            val current = loadBatterySpec(scope)
+            val nextVoltage = if (totalAh != null) nominalV ?: current?.voltage else current?.voltage
+            val nextAh = if (nextVoltage != null) totalAh ?: current?.ampHours else current?.ampHours
+            val nextCells = cells ?: current?.series
+            val nextDual = current?.dual ?: false
+            val candidate = HistoryBatterySpec(
+                voltage = nextVoltage,
+                ampHours = nextAh,
+                series = nextCells,
+                dual = nextDual,
+            )
+            if (candidate.valid && candidate != current) {
+                val obj = buildJsonObject {
+                    candidate.voltage?.let { put("v", it) }
+                    candidate.ampHours?.let { put("ah", it) }
+                    candidate.series?.let { put("cells", it) }
+                    put("dual", candidate.dual)
+                }
+                defaults.setObject(obj.toString(), forKey = specKey(scope))
+                defaults.synchronize()
+                IosAppLog.event(
+                    "ant-bms",
+                    "电池设置同步",
+                    "已覆盖并持久化电池设置 v=${candidate.voltage}V ah=${candidate.ampHours}Ah cells=${candidate.series}S",
+                )
+            }
+        }
+
+        // 2) 持久化 BMS 硬件健康度/容量/循环档案，断开蓝牙后电池详情页依然可读到真实档案
+        if (bms.soh != null || totalAh != null || bms.cycleCount != null || cells != null) {
+            val prev = loadPersistedBmsProfile(scope)
+            val nextSoh = bms.soh ?: prev?.soh
+            val nextTotalAh = totalAh ?: prev?.totalAh
+            val nextCycles = bms.cycleCount ?: prev?.cycleCount
+            val nextCells = cells ?: prev?.cellCount
+            val nextChem = bms.chemistry.ifBlank { prev?.chemistry.orEmpty() }
+            val next = PersistedBmsProfile(nextSoh, nextTotalAh, nextCycles, nextCells, nextChem)
+            if (next != prev) {
+                val obj = buildJsonObject {
+                    next.soh?.let { put("soh", it) }
+                    next.totalAh?.let { put("totalAh", it) }
+                    next.cycleCount?.let { put("cycles", it) }
+                    next.cellCount?.let { put("cells", it) }
+                    if (next.chemistry.isNotBlank()) put("chemistry", next.chemistry)
+                }
+                defaults.setObject(obj.toString(), forKey = bmsProfileKey(scope))
+                defaults.synchronize()
+            }
+        }
+    }
+
     /**
      * 将外接蓝牙保护板（如蚂蚁 ANT~BLE24EKCB-3A8L）的实时高精读数（电压/电流/功率/SOC/充放电态）
-     * 节流并入本地电池台账，供 ZLinkRangeLearner 与电池健康分析持续自学习。
+     * 节流并入本地电池台账，同时将真实电池规格自动覆盖并持久化至电池设置。
      */
     public fun recordBmsObservation(state: AppState, bms: DeviceExternalSnapshot) {
         if (!bms.connected || bms.stale) return
@@ -443,6 +536,7 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         val scope = scopeOf(identity) ?: return
         val now = nowMillis()
         if (bms.lastDataAtMs <= 0L || now - bms.lastDataAtMs > 15_000L) return
+        syncBatterySpecFromBms(scope, bms)
         val voltage = bms.voltage?.takeIf { it.isFinite() && it in 1.0..160.0 } ?: return
         val current = bms.current?.takeIf { it.isFinite() && it in -500.0..500.0 } ?: return
         val power = bms.power?.takeIf { it.isFinite() } ?: (voltage * current)
@@ -623,10 +717,19 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                 soc = newer.soc ?: older.soc,
             ) }
         }.sortedBy { it.timeMs }
-        val analysis = if (request.includeAnalysis) analyze(records, scope?.let(::loadBatterySpec), request.range, now) else BatteryAnalysis()
+        val spec = scope?.let(::loadBatterySpec)
+        val persistedBms = scope?.let(::loadPersistedBmsProfile)
+        val analysis = if (request.includeAnalysis) analyze(records, spec, persistedBms, request.range, now) else BatteryAnalysis()
         val charge = if (request.includeAnalysis) scope?.let { chargeHistory(it, records, now) } else null
         val breaks = records.filter { it.state == 1 }.map { it.t }.toSet()
-        return HistoryHostReadout(request.identity, samples, analysis, chargeHistory = charge, localAnalysisAvailable = records.isNotEmpty() || telemetry.isNotEmpty(), socBreaks = breaks)
+        return HistoryHostReadout(
+            request.identity,
+            samples,
+            analysis,
+            chargeHistory = charge,
+            localAnalysisAvailable = records.isNotEmpty() || telemetry.isNotEmpty() || spec != null || persistedBms != null,
+            socBreaks = breaks,
+        )
     }
 
     private fun loadLegacyRecords(vin: String): List<BatteryRecord> =
@@ -647,7 +750,13 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         else -> 86_400_000L
     }
 
-    private fun analyze(all: List<BatteryRecord>, spec: HistoryBatterySpec?, range: String, now: Long): BatteryAnalysis {
+    private fun analyze(
+        all: List<BatteryRecord>,
+        spec: HistoryBatterySpec?,
+        persistedBms: PersistedBmsProfile?,
+        range: String,
+        now: Long,
+    ): BatteryAnalysis {
         val report = BatteryHistory.buildReport(all, range, now)
         val normalized = BatteryHistory.normalizeRange(range)
         val from = maxOf(now - when (normalized) {
@@ -684,22 +793,59 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             previous = record
         }
         flush(previous?.soc)
-        if (estimates.isEmpty()) return BatteryAnalysis(history = report)
-        val sorted = estimates.sorted()
-        val median = sorted[sorted.size / 2]
+
+        val estimatedAh = estimates.takeIf { it.isNotEmpty() }?.sorted()?.let { it[it.size / 2] }
+        // 若已从蓝牙保护板读取并持久化了真实总容量 / 健康度，优先使用板卡真实值；否则回退充电台账估算
+        val capacityAh = persistedBms?.totalAh ?: estimatedAh
         val rated = spec?.ampHours?.takeIf { it > 0 }
-        val health = if (rated != null) buildJsonObject {
-            put("classification", "estimate"); put("reason", "estimate")
-            put("percent", ((median / rated) * 100.0).coerceIn(10.0, 120.0))
-        } else buildJsonObject { put("classification", "reference"); put("reason", "no-spec") }
+        val health = when {
+            persistedBms?.soh != null -> buildJsonObject {
+                put("classification", "estimate")
+                put("reason", "bms")
+                put("percent", persistedBms.soh.toDouble().coerceIn(10.0, 100.0))
+            }
+            estimatedAh != null && rated != null -> buildJsonObject {
+                put("classification", "estimate")
+                put("reason", "estimate")
+                put("percent", ((estimatedAh / rated) * 100.0).coerceIn(10.0, 120.0))
+            }
+            estimatedAh != null -> buildJsonObject {
+                put("classification", "reference")
+                put("reason", "no-spec")
+            }
+            else -> null
+        }
+
+        // 无论是否存在完整充电估算分段，都必须回填持久化电池设置（nominal 与 scale），确保「电池设置」始终回显真实规格
+        val nominalObj = when {
+            spec != null -> buildJsonObject {
+                spec.voltage?.let { put("v", it) }
+                spec.ampHours?.let { put("ah", it) }
+                spec.series?.let { put("series", it) }
+                put("dual", spec.dual)
+            }
+            persistedBms != null && (persistedBms.cellCount != null || persistedBms.totalAh != null) -> buildJsonObject {
+                persistedBms.cellCount?.let { cells ->
+                    val perCell = when (persistedBms.chemistry) {
+                        "磷酸铁锂" -> 3.2
+                        "钛酸锂" -> 2.4
+                        else -> 3.6
+                    }
+                    put("v", kotlin.math.round(cells * perCell * 10.0) / 10.0)
+                    put("series", cells)
+                }
+                persistedBms.totalAh?.let { put("ah", it) }
+                put("dual", false)
+            }
+            else -> null
+        }
+
         val payload = buildJsonObject {
             put("history", report)
-            put("capacity", buildJsonObject { put("ah", median) })
-            put("health", health)
-            if (spec != null) put("nominal", buildJsonObject {
-                spec.voltage?.let { put("v", it) }; spec.ampHours?.let { put("ah", it) }
-                spec.series?.let { put("series", it) }; put("dual", spec.dual)
-            })
+            put("scale", if (spec?.dual == true) 2 else 1)
+            capacityAh?.let { put("capacity", buildJsonObject { put("ah", it) }) }
+            health?.let { put("health", it) }
+            nominalObj?.let { put("nominal", it) }
         }
         return BatteryAnalysis.fromJson(payload)
     }

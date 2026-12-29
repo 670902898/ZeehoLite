@@ -59,6 +59,9 @@ public class IosDeviceHostPort(
 ) : DeviceHostPort {
     private val externalHost = IosSharedExternalBmsHost(repository)
 
+    /** 供 iOS 宿主常驻监听外接蓝牙保护板（如蚂蚁 BMS）实时读数，同步台账与持久化电池设置。 */
+    public val externalState: StateFlow<DeviceExternalSnapshot> get() = externalHost.state
+
     override fun open(identity: AppFeatureIdentity, route: String): DeviceHostSession =
         IosDeviceHostSession(repository, identity, route, meterApps, presenter, externalHost)
 
@@ -1604,6 +1607,8 @@ private class IosSharedExternalBmsHost(
     private var autoReconnectAttempts: Int = 0
     private var loggedProfileThisSession: Boolean = false
     private var loggedDirectionThisSession: Boolean = false
+    private var sessionRxFrames: Int = 0
+    private var sessionTxFrames: Int = 0
 
     private val mutable = MutableStateFlow(
         DeviceExternalSnapshot(
@@ -1770,6 +1775,16 @@ private class IosSharedExternalBmsHost(
                 chemistry = "",
                 totalAh = null,
                 remainingAh = null,
+                cycleCount = null,
+                chargeMosOn = null,
+                dischargeMosOn = null,
+                balanceOn = null,
+                mosTemperature = null,
+                balanceTemperature = null,
+                sensorTemperatures = emptyList(),
+                cellVoltages = emptyList(),
+                rxFrames = 0,
+                txFrames = 0,
                 stale = false,
                 lastDataAtMs = 0L,
                 error = "",
@@ -1799,6 +1814,8 @@ private class IosSharedExternalBmsHost(
         lastDataAtMs = 0L
         loggedProfileThisSession = false
         loggedDirectionThisSession = false
+        sessionRxFrames = 0
+        sessionTxFrames = 0
         val chars = ble.connect(
             peripheral = peripheral,
             onNotify = { charUuid, bytes -> handleNotify(curSessionId, charUuid, bytes) },
@@ -1963,6 +1980,9 @@ private class IosSharedExternalBmsHost(
             it.copy(
                 remembered = null, connected = false, telemetryDevice = null, connection = "DISCONNECTED", error = "",
                 soc = null, soh = null, cellCount = null, chemistry = "", totalAh = null, remainingAh = null,
+                cycleCount = null, chargeMosOn = null, dischargeMosOn = null, balanceOn = null,
+                mosTemperature = null, balanceTemperature = null, sensorTemperatures = emptyList(),
+                cellVoltages = emptyList(), rxFrames = 0, txFrames = 0,
             )
         }
         return DeviceHostResult("DEVICE_SAVED", true)
@@ -1984,6 +2004,7 @@ private class IosSharedExternalBmsHost(
         if (readings.isEmpty()) return
         var merged = lastReading
         for (r in readings) {
+            sessionRxFrames += 1
             merged = merged.copy(
                 voltage = r.voltage ?: merged.voltage,
                 current = r.current ?: merged.current,
@@ -1997,6 +2018,14 @@ private class IosSharedExternalBmsHost(
                 chemistry = r.chemistry ?: merged.chemistry,
                 totalAh = r.totalAh ?: merged.totalAh,
                 remainingAh = r.remainingAh ?: merged.remainingAh,
+                cycleCount = r.cycleCount ?: merged.cycleCount,
+                chargeMosOn = r.chargeMosOn ?: merged.chargeMosOn,
+                dischargeMosOn = r.dischargeMosOn ?: merged.dischargeMosOn,
+                balanceOn = r.balanceOn ?: merged.balanceOn,
+                mosTemperature = r.mosTemperature ?: merged.mosTemperature,
+                balanceTemperature = r.balanceTemperature ?: merged.balanceTemperature,
+                sensorTemperatures = if (r.sensorTemperatures.isNotEmpty()) r.sensorTemperatures else merged.sensorTemperatures,
+                cellVoltages = if (r.cellVoltages.isNotEmpty()) r.cellVoltages else merged.cellVoltages,
             )
         }
         lastReading = merged
@@ -2040,6 +2069,16 @@ private class IosSharedExternalBmsHost(
                 chemistry = merged.chemistry.orEmpty(),
                 totalAh = merged.totalAh,
                 remainingAh = merged.remainingAh,
+                cycleCount = merged.cycleCount,
+                chargeMosOn = merged.chargeMosOn,
+                dischargeMosOn = merged.dischargeMosOn,
+                balanceOn = merged.balanceOn,
+                mosTemperature = merged.mosTemperature,
+                balanceTemperature = merged.balanceTemperature,
+                sensorTemperatures = merged.sensorTemperatures,
+                cellVoltages = merged.cellVoltages,
+                rxFrames = sessionRxFrames,
+                txFrames = sessionTxFrames,
                 stale = false,
                 lastDataAtMs = now,
                 error = "",
@@ -2060,6 +2099,7 @@ private class IosSharedExternalBmsHost(
                 maxChunkBytes = 20,
             )
             if (!ok) return false
+            sessionTxFrames += 1
             if (frames.size > 1) delay(60L)
         }
         return true

@@ -26,7 +26,13 @@ import org.jetbrains.compose.resources.stringResource
 import kotlin.math.round
 
 @Composable
-fun BatteryHistoryPage(port: BatteryHistoryPort, onBack: () -> Unit, modifier: Modifier = Modifier, overlays: @Composable () -> Unit = {}) {
+fun BatteryHistoryPage(
+    port: BatteryHistoryPort,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    overlays: @Composable () -> Unit = {},
+    bmsContent: @Composable () -> Unit = {},
+) {
     val state by port.state.collectAsState()
     val (pulling, pull) = rememberCouiPullRefresh(state.loading, port::refresh)
     CouiPage(title = stringResource(Res.string.bsh_title), subtitle = state.vehicleName,
@@ -39,6 +45,9 @@ fun BatteryHistoryPage(port: BatteryHistoryPort, onBack: () -> Unit, modifier: M
                 Text(stringResource(Res.string.bsh_settings), style = COUITheme.textStyles.bodyS)
             }
         }) {
+        item("battery_bms_live") {
+            bmsContent()
+        }
         item("battery_sections") {
             BatteryHistorySections(state, port::selectRange, port::openChargeSession, formatTime = port::formatTime)
         }
