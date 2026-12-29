@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cl_title">手机互联</string>
+    <string name="cl_instrument">仪表</string>
+    <string name="cl_connect">连接仪表</string>
+    <string name="cl_disconnect">断开仪表</string>
+    <string name="cl_protocol">连接协议</string>
+    <string name="cl_protocol_summary">自动本机车联组件或手动指定协议</string>
+    <string name="cl_protocol_auto">自动</string>
+    <string name="cl_protocol_xiaomi">小米</string>
+    <string name="cl_protocol_oppo">OPPO Car+</string>
+    <string name="cl_protocol_vivo">vivo</string>
+    <string name="cl_protocol_baidu">百度</string>
+    <string name="cl_protocol_honor">荣耀</string>
+    <string name="cl_start_source">启动车机互联</string>
+    <string name="cl_stop_source">停止车机互联</string>
+    <string name="cl_send_output">投送到仪表</string>
+    <string name="cl_stop_output">停止仪表投屏</string>
+    <string name="cl_test_pattern">动态测试图</string>
+    <string name="cl_fps">画面帧率</string>
+    <string name="cl_fps_value">%1$d FPS</string>
+    <string name="cl_display">显示区域</string>
+    <string name="cl_touch">CarLife 画面与触控区域</string>
+    <string name="cl_fullscreen">横屏全屏</string>
+    <string name="cl_exit_fullscreen">退出全屏</string>
+    <string name="cl_area_size">画面区域 %1$d × %2$d px</string>
+    <string name="cl_margin_size">%1$d px</string>
+    <string name="cl_left">左留白</string>
+    <string name="cl_right">右留白</string>
+    <string name="cl_top">上留白</string>
+    <string name="cl_bottom">下留白</string>
+    <string name="cl_reset">恢复默认</string>
+    <string name="cl_open_car_plus">请打开兼容的 Car+ 并进入 CarLife 连接界面</string>
+    <string name="cl_projection_settings">投屏设置</string>
+    <string name="cl_display_mode">投屏模式</string>
+    <string name="cl_mode_fullscreen">全屏投屏</string>
+    <string name="cl_mode_original">原版投屏</string>
+    <string name="cl_mode_fallback">优先全屏，仪表未确认支持时自动回退原版。帧率和画质以仪表协商结果为准。</string>
+    <string name="cl_quality">画质</string>
+    <string name="cl_quality_high">高清 · 6.29 Mbps</string>
+    <string name="cl_quality_standard">车型标准</string>
+</resources>
