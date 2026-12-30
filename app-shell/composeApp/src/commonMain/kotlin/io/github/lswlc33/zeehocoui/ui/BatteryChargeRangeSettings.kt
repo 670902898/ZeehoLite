@@ -1,12 +1,17 @@
 package io.github.lswlc33.zeehocoui.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import io.github.lswlc33.zeehocoui.data.AppFeatureIdentity
 import io.github.lswlc33.zeehocoui.data.AppRepository
 import io.github.lswlc33.zeehocoui.resources.*
@@ -151,6 +156,88 @@ internal fun BatteryChargeRangeSettings(show: Boolean, identity: AppFeatureIdent
                     }
                 },
             )
+        }
+
+        if (data != null && mode == "estimated") item {
+            val readout = data!!
+            val targetDrop = readout.learningTargetSocDrop.takeIf { it > 0.0 } ?: 60.0
+            val progress = (readout.learnedSocDrop / targetDrop).coerceIn(0.0, 1.0).toFloat()
+            val progressPct = (progress * 100f).roundToInt().coerceIn(0, 100)
+            val stageLabel = when {
+                readout.learnedSegments <= 0 || progressPct <= 0 -> "冷启动基准 · 0%"
+                progressPct < 100 -> "自学习校准中 · $progressPct%"
+                else -> "已完成实跑收敛 · 100%"
+            }
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("自学习进度", style = COUITheme.textStyles.bodyM, fontWeight = FontWeight.Medium)
+                    Text(
+                        stageLabel,
+                        style = COUITheme.textStyles.bodyS,
+                        color = if (progressPct >= 100) COUITheme.colorScheme.primary else COUITheme.colorScheme.labelSecondary,
+                        fontWeight = if (progressPct >= 100) FontWeight.Medium else FontWeight.Normal,
+                    )
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(7.dp)
+                        .clip(CircleShape)
+                        .background(COUITheme.colorScheme.container8),
+                ) {
+                    if (progress > 0f) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(progress.coerceAtLeast(0.03f))
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(COUITheme.colorScheme.primary),
+                        )
+                    }
+                }
+                val dropText = androidRideNumber(readout.learnedSocDrop, 1)
+                val targetText = targetDrop.roundToInt().toString()
+                val fullText = readout.fullKm?.let { "${androidRideNumber(it, 1)} km" } ?: "—"
+                val per10Text = readout.kmPerTenPercent?.let { "${androidRideNumber(it, 1)} km" } ?: "—"
+                Text(
+                    "推算满电 $fullText · 每 10% 约 $per10Text",
+                    style = COUITheme.textStyles.bodyS,
+                    color = COUITheme.colorScheme.labelPrimary,
+                )
+                Text(
+                    "累计有效掉电 $dropText% / $targetText% · 已采集 ${readout.learnedSegments} 段骑行",
+                    style = COUITheme.textStyles.bodyXS,
+                    color = COUITheme.colorScheme.labelSecondary,
+                )
+                if (readout.standbyRatePctPerDay > 0.0) {
+                    Text(
+                        "停车静置自耗 ≈ ${androidRideNumber(readout.standbyRatePctPerDay, 1)}%/天（已自动从骑行掉电中扣除）",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = COUITheme.colorScheme.labelSecondary,
+                    )
+                }
+                if (readout.drivenKm != null && readout.usedPercent != null) {
+                    Text(
+                        "上次充电后已跑 ${androidRideNumber(readout.drivenKm, 1)} km · 消耗 ${androidRideNumber(readout.usedPercent, 1)}%",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = COUITheme.colorScheme.labelSecondary,
+                    )
+                }
+                if (progressPct < 100) {
+                    Text(
+                        "单次连续骑行掉电 ≥5% 且 ≥2.5 km 计入有效样本，累计满 $targetText% 后将 100% 按你的真实路况与脚法收敛。",
+                        style = COUITheme.textStyles.bodyXS,
+                        color = COUITheme.colorScheme.labelTertiary,
+                    )
+                }
+            }
         }
 
     } }

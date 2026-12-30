@@ -653,6 +653,11 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                 kmPerTenPercent = zlink.kmPerTenPercent,
                 lowReserve = zlink.lowReserve,
                 depleted = zlink.depleted,
+                fullKm = zlink.fullKm,
+                learnedSegments = zlink.segmentCount,
+                learnedSocDrop = zlink.totalLearnedSocDrop,
+                learningTargetSocDrop = 60.0,
+                standbyRatePctPerDay = zlink.standbyRatePctPerDay,
             )
             "custom" -> {
                 val customRemaining = if (soc != null && pref.fullKm != null) {
@@ -670,6 +675,11 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                     kmPerTenPercent = pref.fullKm?.let { kotlin.math.floor(it + 0.5) / 10.0 },
                     lowReserve = zlink.lowReserve,
                     depleted = zlink.depleted,
+                    fullKm = pref.fullKm,
+                    learnedSegments = zlink.segmentCount,
+                    learnedSocDrop = zlink.totalLearnedSocDrop,
+                    learningTargetSocDrop = 60.0,
+                    standbyRatePctPerDay = zlink.standbyRatePctPerDay,
                 )
             }
             else -> BatteryRangeReadout(
@@ -681,6 +691,11 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                 drivenKm = zlink.drivenKmSinceCharge,
                 usedPercent = zlink.usedSocSinceCharge,
                 kmPerTenPercent = zlink.kmPerTenPercent,
+                fullKm = zlink.fullKm,
+                learnedSegments = zlink.segmentCount,
+                learnedSocDrop = zlink.totalLearnedSocDrop,
+                learningTargetSocDrop = 60.0,
+                standbyRatePctPerDay = zlink.standbyRatePctPerDay,
             )
         }
     }

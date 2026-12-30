@@ -13,7 +13,9 @@ data class BatteryRangePreferences(val mode: String = "default", val fullKm: Dou
 data class BatteryRangeReadout(val identity: AppFeatureIdentity, val preferences: BatteryRangePreferences,
     val basis: String = "", val reason: String = "", val remainingKm: Double? = null,
     val daysSinceCharge: Int? = null, val drivenKm: Double? = null, val usedPercent: Double? = null,
-    val kmPerTenPercent: Double? = null, val lowReserve: Boolean = false, val depleted: Boolean = false)
+    val kmPerTenPercent: Double? = null, val lowReserve: Boolean = false, val depleted: Boolean = false,
+    val fullKm: Double? = null, val learnedSegments: Int = 0, val learnedSocDrop: Double = 0.0,
+    val learningTargetSocDrop: Double = 60.0, val standbyRatePctPerDay: Double = 0.0)
 
 internal data class BatteryChargeEnergy(
     val kwh: Double?, val estimatedMinutes: Double?, val observedMinutes: Double?, val missingMinutes: Double?,
