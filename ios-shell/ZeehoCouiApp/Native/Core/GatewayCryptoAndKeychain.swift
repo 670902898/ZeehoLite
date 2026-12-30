@@ -24,16 +24,16 @@ enum GatewaySigner {
         let appId: String
     }
 
-    /// App 网关签名：md5(sha1(query + bodyJSON + param + appSecret))
+    /// App 网关签名（100% 对齐原版 AppCredentials.kt）：md5(sha1(rawQuery + bodyJSON + param + appSecret))
     static func signApp(
-        query: String = "",
+        rawQuery: String = "",
         bodyJSON: String = "",
         config: GatewayConfig
     ) -> SignedHeaders {
         let timestamp = String(Int64(Date().timeIntervalSince1970 * 1000))
         let nonce = timestamp + randomAlphanumeric(16)
         let param = "appId=\(config.appId)&nonce=\(nonce)&timestamp=\(timestamp)"
-        let raw = query + bodyJSON + param + config.appSecret
+        let raw = rawQuery + bodyJSON + param + config.appSecret
         return SignedHeaders(
             sign: md5Hex(sha1Hex(raw)),
             param: param,
@@ -43,21 +43,25 @@ enum GatewaySigner {
         )
     }
 
-    /// H5 网关签名（签到 / 盲盒）：md5(sha1(query + param + h5AppSecret))
+    /// H5 网关签名（100% 对齐原版 AppCredentials.kt：signin 类走 h5AppId/h5Secret 并纳入 body；普通 H5 如胎压统计走 appId/appSecret 且不纳入 body）
     static func signH5(
-        query: String = "",
+        rawQuery: String = "",
+        bodyJSON: String = "",
+        isSignIn: Bool = true,
         config: GatewayConfig
     ) -> SignedHeaders {
         let timestamp = String(Int64(Date().timeIntervalSince1970 * 1000))
         let nonce = UUID().uuidString.lowercased()
-        let param = "appId=\(config.h5AppId)&nonce=\(nonce)&timestamp=\(timestamp)"
-        let raw = query + param + config.h5AppSecret
+        let appId = isSignIn ? config.h5AppId : config.appId
+        let secret = isSignIn ? config.h5AppSecret : config.appSecret
+        let param = "appId=\(appId)&nonce=\(nonce)&timestamp=\(timestamp)"
+        let raw = rawQuery + (isSignIn ? bodyJSON : "") + param + secret
         return SignedHeaders(
             sign: md5Hex(sha1Hex(raw)),
             param: param,
             timestamp: timestamp,
             nonce: nonce,
-            appId: config.h5AppId
+            appId: appId
         )
     }
 

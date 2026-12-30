@@ -21,7 +21,16 @@ struct OffscreenNavCastView: View {
     @State private var darkMap = true
     @State private var headingMode = "Route"
     @State private var overviewMode = false
+    @State private var meterResolutionId = "ZEEHO_AE3"
     @State private var isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
+
+    private let resolutionProfiles: [(id: String, title: String, width: Int, height: Int)] = [
+        ("ZEEHO_AE3", "AE3 / AE3 Pro (1600×770)", 1600, 770),
+        ("HD_16_9", "标准 720p (1280×720)", 1280, 720),
+        ("ZEEHO_AE5I", "AE5i (1024×600)", 1024, 600),
+        ("ZEEHO_AE4I", "AE4i / AE6 (2048×968)", 2048, 968),
+        ("ZEEHO_SEPLUS", "SE+ (800×480)", 800, 480),
+    ]
     @State private var isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
     @State private var logs: [String] = NativeScreenCastDelegate.shared.navigationLogs()
     @State private var pollTimer = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
@@ -155,10 +164,16 @@ struct OffscreenNavCastView: View {
                 .padding(16)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-                // 投屏画面偏好与全览视角
+                // 投屏画面偏好、车型画幅与全览视角
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("仪表画面控制")
+                    Text("仪表画面与车型画幅")
                         .font(.headline)
+
+                    Picker("仪表分辨率档位", selection: $meterResolutionId) {
+                        ForEach(resolutionProfiles, id: \.id) { prof in
+                            Text(prof.title).tag(prof.id)
+                        }
+                    }
 
                     Toggle("深色夜间高对比底图", isOn: $darkMap)
                     Toggle("路线全览视角", isOn: $overviewMode)
@@ -268,9 +283,10 @@ struct OffscreenNavCastView: View {
             locHelper.requestLocation()
             return
         }
+        let prof = resolutionProfiles.first(where: { $0.id == meterResolutionId }) ?? resolutionProfiles[0]
         var payload: [String: Any] = [
-            "width": 1280,
-            "height": 720,
+            "width": prof.width,
+            "height": prof.height,
             "dark": darkMap,
             "cruise": cruiseOnly,
             "headingMode": headingMode,

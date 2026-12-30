@@ -62,12 +62,15 @@ final class NativeAppState: ObservableObject {
     @Published var batteryStatus: BatteryStatus?
     @Published var tireStatus: TireStatus?
 
-    // 骑行与设置
+    // 骑行、能力表与设置
     @Published var rideSummary = RideSummaryStats()
     @Published var monthRides: [RideTrack] = []
     @Published var selectedRideMonth: Date = Date()
     @Published var vehicleSettingsMap: [String: Any] = [:]
-    @Published var customModes: [CustomDrivingModeProfile] = [.defaultM1, .defaultM2]
+    @Published var vehicleCapabilities = VehicleCapabilities()
+    @Published var chargePowerOptions: [ChargePowerOptionItem] = ChargePowerOptionItem.defaultOptions
+    @Published var drivingModes: [DrivingModeItem] = []
+    @Published var vehicleServiceStatus = VehicleServiceStatus()
     @Published var pointsDashboard = PointsDashboard()
     @Published var messages: [MessageItem] = []
 
@@ -465,11 +468,15 @@ final class NativeAppState: ObservableObject {
         let rideSummaryTask = Task<RideSummaryStats, Never> {
             await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: rideMonth, token: token, userId: userId)
         }
+        let serviceTask = Task<VehicleServiceStatus, Never> {
+            await ZeehoCloudClient.shared.fetchVehicleServiceStatus(vin: vin, token: token, userId: userId)
+        }
 
         let detail = await detailTask.value
         let bat = await batteryTask.value
         let tire = await tireTask.value
         let rSum = await rideSummaryTask.value
+        let svc = await serviceTask.value
 
         var merged = vehicle
         if let detail {
@@ -482,6 +489,9 @@ final class NativeAppState: ObservableObject {
         if let bat { batteryStatus = bat }
         if let tire { tireStatus = tire }
         rideSummary = rSum
+        if !svc.endDateText.isEmpty || svc.daysLeft != nil {
+            vehicleServiceStatus = svc
+        }
 
         let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
         BatteryAndRangeStore.shared.recordObservation(vehicle: merged, battery: bat, liveBms: liveBms)
@@ -526,6 +536,7 @@ final class NativeAppState: ObservableObject {
         let vin = vehicle.vinNo
         let token = ownerAcc.token
         let userId = ownerAcc.userId
+
         let mapTask = Task<SendableJSONBox, Never> {
             do {
                 let dict = try await ZeehoCloudClient.shared.fetchVehicleSettings(vin: vin, token: token, userId: userId)
@@ -534,13 +545,27 @@ final class NativeAppState: ObservableObject {
                 return SendableJSONBox(value: nil)
             }
         }
-        let modesTask = Task<[CustomDrivingModeProfile], Never> {
-            await ZeehoCloudClient.shared.fetchCustomDrivingModes(vin: vin, token: token, userId: userId)
+        let capsTask = Task<VehicleCapabilities, Never> {
+            await ZeehoCloudClient.shared.fetchVehicleCapabilities(vin: vin, token: token, userId: userId)
         }
+        let powersTask = Task<[ChargePowerOptionItem], Never> {
+            await ZeehoCloudClient.shared.fetchChargePowerOptions(vin: vin, token: token, userId: userId)
+        }
+
         let map = (await mapTask.value).value
-        let modes = await modesTask.value
+        let caps = await capsTask.value
+        let powers = await powersTask.value
         if let map { vehicleSettingsMap = map }
-        customModes = modes
+        if caps.hasLoaded { vehicleCapabilities = caps }
+        if !powers.isEmpty { chargePowerOptions = powers }
+
+        let modes = await ZeehoCloudClient.shared.fetchDrivingModes(
+            vin: vin,
+            settingsMap: vehicleSettingsMap,
+            token: token,
+            userId: userId
+        )
+        if !modes.isEmpty { drivingModes = modes }
     }
 
     func executeRemoteControl(_ action: ZeehoCloudClient.RemoteControlAction) async {

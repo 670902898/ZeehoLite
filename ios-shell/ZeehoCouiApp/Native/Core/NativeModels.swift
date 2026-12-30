@@ -95,9 +95,20 @@ struct Vehicle: Identifiable, Equatable, Sendable {
     var hmiBluetoothMac: String?
     var broadcastType: Int?
     var inductiveUnlock3Flag: Bool
+    var inductiveUnlock2Flag: Bool = false
+    var inductiveUnlock1Flag: Bool = false
+    var isShared: Bool = false
+    var greenContribution: String?
+    var mmiWifiIp: String?
 
     var id: String { "\(ownerAccountId):\(vinNo)" }
     var vinSuffix: String { String(vinNo.suffix(6)) }
+    var inductiveGeneration: Int {
+        if inductiveUnlock3Flag { return 3 }
+        if inductiveUnlock2Flag { return 2 }
+        if inductiveUnlock1Flag { return 1 }
+        return 0
+    }
 
     static func list(from response: [String: Any], ownerAccountId: String) -> [Vehicle] {
         let rows: [[String: Any]]
@@ -192,6 +203,12 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         self.hmiBluetoothMac = JSONValue.string(json["hmiBluetoothAddress"] ?? json["ble2Mac"] ?? bleDict["hmiBluetoothAddress"])
         self.broadcastType = JSONValue.int(json["broadcastType"] ?? bleDict["broadcastType"])
         self.inductiveUnlock3Flag = JSONValue.bool(json["inductiveUnlocking3Flag"] ?? bleDict["inductiveUnlocking3Flag"]) ?? false
+        self.inductiveUnlock2Flag = JSONValue.bool(json["inductiveUnlocking2"] ?? bleDict["inductiveUnlocking2"]) ?? false
+        self.inductiveUnlock1Flag = JSONValue.bool(json["inductiveUnlocking"] ?? bleDict["inductiveUnlocking"]) ?? false
+        self.isShared = (JSONValue.bool(json["isShare"] ?? json["shared"]) ?? false)
+            || (JSONValue.int(json["bindType"]) == 2)
+        self.greenContribution = JSONValue.string(json["greenContribution"] ?? json["green"])
+        self.mmiWifiIp = JSONValue.string(json["mmiWifiIp"])
     }
 
     func merged(with detail: Vehicle) -> Vehicle {
@@ -229,6 +246,11 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         copy.hmiBluetoothMac = detail.hmiBluetoothMac ?? copy.hmiBluetoothMac
         copy.broadcastType = detail.broadcastType ?? copy.broadcastType
         copy.inductiveUnlock3Flag = detail.inductiveUnlock3Flag || copy.inductiveUnlock3Flag
+        copy.inductiveUnlock2Flag = detail.inductiveUnlock2Flag || copy.inductiveUnlock2Flag
+        copy.inductiveUnlock1Flag = detail.inductiveUnlock1Flag || copy.inductiveUnlock1Flag
+        copy.isShared = detail.isShared || copy.isShared
+        copy.greenContribution = detail.greenContribution ?? copy.greenContribution
+        copy.mmiWifiIp = detail.mmiWifiIp ?? copy.mmiWifiIp
         return copy
     }
 
@@ -306,12 +328,14 @@ struct BatteryStatus: Equatable, Sendable {
     }
 }
 
-/// 胎压监测数据
+/// 胎压监测数据（含前后轮传感器 ID，供云端告警上下限读写）
 struct TireStatus: Equatable, Sendable {
     var frontBar: Double?
     var frontTempC: Double?
+    var frontSensorId: String?
     var rearBar: Double?
     var rearTempC: Double?
+    var rearSensorId: String?
     var updatedAt: Date = Date()
 
     var hasAnyValue: Bool { frontBar != nil || rearBar != nil }
@@ -323,16 +347,46 @@ struct TireStatus: Equatable, Sendable {
             guard let pos = JSONValue.double(row["sensorPosition"]) else { continue }
             let pressure = JSONValue.double(row["tirePressure"]).flatMap { ($0 > 0 && $0 <= 20) ? $0 : nil }
             let temp = JSONValue.double(row["tireTemp"]).flatMap { ($0 >= -60 && $0 <= 200) ? $0 : nil }
+            let sid = JSONValue.string(row["sensorId"])
             if pos == 1 {
                 result.frontBar = pressure
                 result.frontTempC = temp
+                result.frontSensorId = sid
             } else if pos == 2 {
                 result.rearBar = pressure
                 result.rearTempC = temp
+                result.rearSensorId = sid
             }
         }
         return result
     }
+}
+
+/// 胎压历史曲线采样点（来自 H5 /cfmotoserverapp/H5/vehicle/tire/statistics）
+struct TireSamplePoint: Identifiable, Equatable, Sendable {
+    let timeMs: Int64
+    let value: Double
+    var id: Int64 { timeMs }
+}
+
+struct TireWheelHistory: Identifiable, Equatable, Sendable {
+    let position: Int // 1=前轮, 2=后轮
+    var pressureBar: Double?
+    var tempC: Double?
+    var sensorId: String?
+    var pressurePoints: [TireSamplePoint]
+    var tempPoints: [TireSamplePoint]
+    var id: Int { position }
+    var title: String { position == 1 ? "前轮" : (position == 2 ? "后轮" : "传感器 \(position)") }
+}
+
+struct TireSensorThreshold: Equatable, Sendable {
+    let sensorId: String
+    let position: Int
+    var safeMin: Double
+    var safeMax: Double
+    var optionalMin: Double
+    var optionalMax: Double
 }
 
 /// V2 滑块验证码内存实体
@@ -353,29 +407,33 @@ struct SliderTrackSample {
     let elapsedMs: Int64
 }
 
-/// 车辆设置项定义
-struct VehicleSettingOption: Identifiable, Hashable {
+/// 车辆设置项定义（100% 对齐原版 0.26.8 VehicleSettingsCatalog.kt 全部 10 大分组协议项）
+struct VehicleSettingOption: Identifiable, Hashable, Sendable {
     let value: String
     let label: String
     var id: String { value }
 }
 
-enum VehicleSettingKind {
+enum VehicleSettingKind: Sendable {
     case toggle
     case select([VehicleSettingOption])
+    case slider(min: Int, max: Int, step: Int, unit: String)
+    case readOnly(unit: String)
 }
 
-enum VehicleSettingEndpoint {
+enum VehicleSettingEndpoint: Sendable {
     case property
     case propertyTwo
+    case maxSpeedPair      // 最高限速双写：0 -> 71/0；其它 -> 先 71/1 再 69/<速度>
+    case easyReadyGo       // 便捷骑行：开 -> 63/1，关 -> 62/1
+    case chargePower       // 充电功率：commond 45, version ""
     case soundSize
     case lowPower
     case lowPowerPhone
     case motoPlay
-    case chargePower
 }
 
-struct VehicleSettingItem: Identifiable {
+struct VehicleSettingItem: Identifiable, Sendable {
     let key: String
     let title: String
     let subtitle: String
@@ -384,125 +442,476 @@ struct VehicleSettingItem: Identifiable {
     var version: String = "v2"
     let kind: VehicleSettingKind
     let readKeys: [String]
+    var gateKey: String? = nil
+    var capabilityCodes: Set<String> = []
     var endpoint: VehicleSettingEndpoint = .property
 
     var id: String { key }
 }
 
-struct VehicleSettingGroup: Identifiable {
+struct VehicleSettingGroup: Identifiable, Sendable {
     let title: String
     let items: [VehicleSettingItem]
     var id: String { title }
 
-    static let catalog: [VehicleSettingGroup] = [
-        VehicleSettingGroup(title: "骑行与主动安全", items: [
-            VehicleSettingItem(
-                key: "kineticEnergyRecovery", title: "动能回收", subtitle: "松把减速能量回收强度", icon: "bolt.arrow.clock",
-                cmd: "62", kind: .select([
-                    .init(value: "0", label: "关闭"),
-                    .init(value: "1", label: "标准"),
-                    .init(value: "2", label: "增强"),
-                ]), readKeys: ["kineticEnergyRecovery"]
-            ),
-            VehicleSettingItem(
-                key: "etcsTractionControl", title: "eTCS 牵引力控制", subtitle: "抑制湿滑路面后轮打滑", icon: "tirepressure",
-                cmd: "59", kind: .toggle, readKeys: ["tcsTractionControl", "etcsTractionControl"]
-            ),
-            VehicleSettingItem(
-                key: "slopeParking", title: "坡道驻车辅助", subtitle: "坡道刹停自动保持防溜车", icon: "triangle.righthalf.filled",
-                cmd: "60", kind: .toggle, readKeys: ["slopeParking", "hillAssist"]
-            ),
-            VehicleSettingItem(
-                key: "cushionSensor", title: "座垫落座感应", subtitle: "落座后方允许挂挡骑行", icon: "chair.lounge.fill",
-                cmd: "66", kind: .toggle, readKeys: ["cushionSensor", "ecushionSensor"]
-            ),
-            VehicleSettingItem(
-                key: "edgeSupportSensing", title: "边撑驻车感应", subtitle: "边撑放下时自动驻车断动力", icon: "parkingsign.circle",
-                cmd: "73", kind: .toggle, readKeys: ["edgeSupportSensing"]
-            ),
-        ]),
-        VehicleSettingGroup(title: "无感解锁与防盗", items: [
-            VehicleSettingItem(
-                key: "inductiveDistance", title: "蓝牙感应距离", subtitle: "无感靠近解锁/离车落锁灵敏度", icon: "dot.radiowaves.left.and.right",
-                cmd: "54", kind: .select([
-                    .init(value: "1", label: "更近"),
-                    .init(value: "3", label: "标准"),
-                    .init(value: "5", label: "更远"),
-                ]), readKeys: ["inductiveDistance"]
-            ),
-            VehicleSettingItem(
-                key: "passwordUnlocking", title: "仪表密码解锁", subtitle: "允许在仪表输入 PIN 码应急解锁", icon: "number.square",
-                cmd: "74", kind: .toggle, readKeys: ["passwordUnlocking"]
-            ),
-            VehicleSettingItem(
-                key: "originNfc", title: "NFC 刷卡解锁", subtitle: "NFC 卡片/手机贴近仪表解锁", icon: "wave.3.right.circle",
-                cmd: "90", kind: .toggle, readKeys: ["originNfc"]
-            ),
-            VehicleSettingItem(
-                key: "inducedVibration", title: "驻车震动报警", subtitle: "锁车状态下异动报警灵敏度", icon: "bell.and.waves.left.and.right",
-                cmd: "61", kind: .select([
-                    .init(value: "0", label: "微弱"),
-                    .init(value: "1", label: "标准"),
-                    .init(value: "2", label: "灵敏"),
-                    .init(value: "3", label: "关闭"),
-                ]), readKeys: ["inducedVibration"]
-            ),
-            VehicleSettingItem(
-                key: "automaticShutdown", title: "离车自动关机", subtitle: "驻车无人操作后自动下电落锁", icon: "power.circle",
-                cmd: "32", kind: .toggle, readKeys: ["automaticShutdown"]
-            ),
-            VehicleSettingItem(
-                key: "leaveOffTime", title: "离车关机延时", subtitle: "离开后等待多久自动关机", icon: "timer",
-                cmd: "33", kind: .select([
-                    .init(value: "5", label: "5 秒"),
-                    .init(value: "10", label: "10 秒"),
-                    .init(value: "30", label: "30 秒"),
-                    .init(value: "60", label: "60 秒"),
-                ]), readKeys: ["leaveOffTime"]
-            ),
-        ]),
-        VehicleSettingGroup(title: "仪表、声音与充电", items: [
-            VehicleSettingItem(
-                key: "soundSize", title: "车机提示音量", subtitle: "开关机、寻车与转向提示音量", icon: "speaker.wave.2.fill",
-                cmd: "", kind: .select([
-                    .init(value: "0", label: "静音"),
-                    .init(value: "20", label: "20%"),
-                    .init(value: "40", label: "40%"),
-                    .init(value: "60", label: "60%"),
-                    .init(value: "80", label: "80%"),
-                    .init(value: "100", label: "100%"),
-                ]), readKeys: ["soundEffectSetting.soundSize", "soundSize"], endpoint: .soundSize
-            ),
-            VehicleSettingItem(
-                key: "lowPower", title: "低电量告警阈值", subtitle: "低于该百分比时触发充电提醒", icon: "battery.25",
-                cmd: "", kind: .select([
-                    .init(value: "10", label: "10%"),
-                    .init(value: "15", label: "15%"),
-                    .init(value: "20", label: "20%"),
-                    .init(value: "25", label: "25%"),
-                    .init(value: "30", label: "30%"),
-                ]), readKeys: ["lowPower"], endpoint: .lowPower
-            ),
-            VehicleSettingItem(
-                key: "motoPlay", title: "车机投屏接收开关", subtitle: "开启仪表 Wi-Fi 导航与屏幕投屏通道", icon: "airplayvideo",
-                cmd: "", kind: .toggle, readKeys: ["motoPlay"], endpoint: .motoPlay
-            ),
-        ]),
+    static let buttonActionsLegacy: [VehicleSettingOption] = [
+        .init(value: "31", label: "无操作"),
+        .init(value: "1", label: "Hello 音效 1"),
+        .init(value: "2", label: "Hello 音效 2"),
+        .init(value: "3", label: "解锁坐垫"),
+        .init(value: "4", label: "截图"),
+        .init(value: "5", label: "TCS 设置"),
+        .init(value: "6", label: "ACC 车距调节"),
+        .init(value: "7", label: "切换信息组"),
+        .init(value: "8", label: "解锁坐垫 (备用)"),
+        .init(value: "9", label: "车辆音效静音"),
+        .init(value: "10", label: "媒体音量静音"),
+        .init(value: "11", label: "动能回收设置"),
+        .init(value: "12", label: "BSD 灵敏度"),
+        .init(value: "13", label: "FCW 预警灵敏度"),
+        .init(value: "14", label: "RCW 预警灵敏度"),
+        .init(value: "15", label: "导航"),
+        .init(value: "16", label: "录屏"),
+        .init(value: "17", label: "极速限制"),
+        .init(value: "18", label: "熄屏"),
+        .init(value: "19", label: "陡坡缓降强度"),
+        .init(value: "20", label: "媒体音量调节"),
+        .init(value: "21", label: "切换曲目"),
+        .init(value: "28", label: "音乐播放/暂停"),
     ]
+
+    static let buttonActionsGen3: [VehicleSettingOption] = [
+        .init(value: "0", label: "无操作"),
+        .init(value: "1", label: "Hello 音效"),
+        .init(value: "7", label: "TCS 设置"),
+        .init(value: "11", label: "媒体音量静音"),
+        .init(value: "12", label: "车辆音效静音"),
+        .init(value: "13", label: "动能回收设置"),
+        .init(value: "18", label: "解锁座垫"),
+        .init(value: "19", label: "陡坡缓降设置"),
+    ]
+
+    static func catalog(inductiveGen: Int = 3, chargePowerOptions: [ChargePowerOptionItem] = []) -> [VehicleSettingGroup] {
+        let powerOpts: [VehicleSettingOption] = (chargePowerOptions.isEmpty
+            ? ChargePowerOptionItem.defaultOptions
+            : chargePowerOptions).map { opt in
+            VehicleSettingOption(value: "\(opt.watts)", label: opt.watts == 1900 ? "无限制 (1900W)" : "\(opt.watts) W")
+        }
+        let btnOpts = inductiveGen == 3 ? buttonActionsGen3 : buttonActionsLegacy
+
+        return [
+            VehicleSettingGroup(title: "解锁与便捷骑行", items: [
+                VehicleSettingItem(
+                    key: "inductiveDistance", title: "蓝牙感应距离", subtitle: "无感靠近解锁 / 离车落锁灵敏度", icon: "dot.radiowaves.left.and.right",
+                    cmd: "54", kind: .select([
+                        .init(value: "1", label: "更近"),
+                        .init(value: "3", label: "标准"),
+                        .init(value: "5", label: "更远"),
+                    ]), readKeys: ["inductiveDistance"], capabilityCodes: ["INDUCTIVE_UNLOCKING_2", "INDUCTIVE_UNLOCKING"]
+                ),
+                VehicleSettingItem(
+                    key: "passwordUnlocking", title: "仪表密码解锁", subtitle: "允许在仪表输入 PIN 码应急解锁", icon: "number.square",
+                    cmd: "74", kind: .toggle, readKeys: ["passwordUnlocking"], capabilityCodes: ["PASSWORD_UNLOCKING"]
+                ),
+                VehicleSettingItem(
+                    key: "easyReadyGo", title: "便捷骑行 (Easy Ride)", subtitle: "自动开启高效起步与动能联动", icon: "figure.outdoor.cycle",
+                    cmd: "63", kind: .toggle, readKeys: ["easyReadyGo"], capabilityCodes: ["EASY_RIDE", "QUICK_RIDE"], endpoint: .easyReadyGo
+                ),
+                VehicleSettingItem(
+                    key: "easyReadyGoV2", title: "快速骑行独立开关", subtitle: "独立控制仪表快捷上电通道 (38)", icon: "bolt.circle",
+                    cmd: "38", kind: .toggle, readKeys: ["easyReadyGo"], capabilityCodes: ["EASY_RIDE", "QUICK_RIDE"]
+                ),
+                VehicleSettingItem(
+                    key: "cushionSensor", title: "座垫落座感应", subtitle: "落座后方允许挂挡骑行", icon: "chair.lounge.fill",
+                    cmd: "66", kind: .toggle, readKeys: ["cushionSensor", "ecushionSensor"], capabilityCodes: ["E_CUSHION_SENSOR"]
+                ),
+                VehicleSettingItem(
+                    key: "edgeSupportSensing", title: "边撑驻车感应", subtitle: "边撑放下时自动驻车断动力", icon: "parkingsign.circle",
+                    cmd: "73", kind: .toggle, readKeys: ["edgeSupportSensing"], capabilityCodes: ["EDGE_SUPPORT_SENSING"]
+                ),
+            ]),
+            VehicleSettingGroup(title: "骑行与主动安全", items: [
+                VehicleSettingItem(
+                    key: "etcsTractionControl", title: "eTCS 牵引力控制", subtitle: "抑制湿滑路面后轮打滑", icon: "tirepressure",
+                    cmd: "59", kind: .toggle, readKeys: ["etcsTractionControl", "tcsTractionControl"], capabilityCodes: ["E_TCS_TRACTION_CONTROL", "TCS_TRACTION_CONTROL"]
+                ),
+                VehicleSettingItem(
+                    key: "barkePower", title: "刹车助力 / 电子刹车", subtitle: "捏刹增强能量回收辅助制动", icon: "hand.raised.brakesignal",
+                    cmd: "57", kind: .toggle, readKeys: ["barkePower", "brakePower"], capabilityCodes: ["BRAKE_POWER"]
+                ),
+                VehicleSettingItem(
+                    key: "kineticEnergyRecovery", title: "动能回收", subtitle: "松把减速能量回收强度", icon: "bolt.arrow.clock",
+                    cmd: "62", kind: .select([
+                        .init(value: "0", label: "关闭"),
+                        .init(value: "1", label: "标准"),
+                        .init(value: "2", label: "增强"),
+                    ]), readKeys: ["kineticEnergyRecovery"], capabilityCodes: ["KINETIC_ENERGY_RECOVERY"]
+                ),
+                VehicleSettingItem(
+                    key: "maximumSpeed", title: "最高车速限制", subtitle: "限速保护开关与限速档位 (71+69)", icon: "speedometer",
+                    cmd: "71", kind: .select([
+                        .init(value: "0", label: "关闭限速"),
+                        .init(value: "10", label: "10 km/h"),
+                        .init(value: "15", label: "15 km/h"),
+                        .init(value: "20", label: "20 km/h"),
+                        .init(value: "25", label: "25 km/h"),
+                    ]), readKeys: ["maximumSpeedLimit", "maximumSpeed"], gateKey: "maximumSpeed", capabilityCodes: ["MAXIMUM_SPEED"], endpoint: .maxSpeedPair
+                ),
+                VehicleSettingItem(
+                    key: "cruiseControlHold", title: "定速巡航保持", subtitle: "长按巡航键保持当前车速巡航", icon: "gauge.with.dots.needle.67percent",
+                    cmd: "64", kind: .toggle, readKeys: ["cruiseControlHold"], capabilityCodes: ["CRUISE_CONTROL_HOLD"]
+                ),
+                VehicleSettingItem(
+                    key: "automaticParking", title: "自动坡道驻车", subtitle: "坡道刹停自动锁定防止溜车", icon: "triangle.righthalf.filled",
+                    cmd: "51", kind: .toggle, readKeys: ["automaticParking", "slopeParking"], capabilityCodes: ["AUTOMATIC_PARKING_GO"]
+                ),
+                VehicleSettingItem(
+                    key: "steepSlopeDescent", title: "陡坡缓降辅助", subtitle: "下陡坡自动限速控车 (109)", icon: "arrow.down.right.circle",
+                    cmd: "109", kind: .toggle, readKeys: ["steepSlopeDescent"], capabilityCodes: ["STEEP_SLOPE_DESCENT"]
+                ),
+                VehicleSettingItem(
+                    key: "nitro", title: "NITRO 氮气加速模式", subtitle: "短时爆发最高功率输出 (161)", icon: "flame.fill",
+                    cmd: "161", kind: .toggle, readKeys: ["nitro"], capabilityCodes: ["NITRO"]
+                ),
+            ]),
+            VehicleSettingGroup(title: "辅助驾驶与预警", items: [
+                VehicleSettingItem(
+                    key: "radarBsd", title: "BSD 盲区监测雷达", subtitle: "侧后方来车盲区雷达预警", icon: "sensor.tag.radiowaves.forward",
+                    cmd: "81", kind: .select([
+                        .init(value: "0", label: "关闭"),
+                        .init(value: "1", label: "标准"),
+                        .init(value: "2", label: "灵敏"),
+                    ]), readKeys: ["radarBsd"], capabilityCodes: ["RADAR_BLIND_MONITOR"]
+                ),
+                VehicleSettingItem(
+                    key: "radarRcw", title: "RCW 后向碰撞预警", subtitle: "后方快速逼近车辆警示", icon: "exclamationmark.triangle",
+                    cmd: "82", kind: .select([
+                        .init(value: "0", label: "关闭"),
+                        .init(value: "1", label: "标准"),
+                        .init(value: "2", label: "灵敏"),
+                    ]), readKeys: ["radarRcw"], capabilityCodes: ["RADAR_RCW", "RADAR_BLIND_MONITOR"]
+                ),
+                VehicleSettingItem(
+                    key: "laneAssist", title: "视觉辅助驾驶提示", subtitle: "车道偏离与视觉辅助告警", icon: "road.lanes",
+                    cmd: "180", kind: .toggle, readKeys: ["driverAssistSetting.laneAssist"], capabilityCodes: ["VISUAL_ASSIST_DRIVING"]
+                ),
+                VehicleSettingItem(
+                    key: "reverseImage", title: "倒车后视影像", subtitle: "切换倒车挡自动拉起后视画面", icon: "video.circle",
+                    cmd: "181", kind: .toggle, readKeys: ["driverAssistSetting.reverseImage"], capabilityCodes: ["REVERSE_IMAGING"]
+                ),
+            ]),
+            VehicleSettingGroup(title: "仪表显示与按键", items: [
+                VehicleSettingItem(
+                    key: "mileageUnit", title: "里程单位", subtitle: "公制 km / 英制 mile", icon: "ruler",
+                    cmd: "2", kind: .select([
+                        .init(value: "1", label: "公制 (km)"),
+                        .init(value: "2", label: "英制 (mile)"),
+                    ]), readKeys: ["mileageUnit"], capabilityCodes: ["INSTRUMENT_SETTING", "MILEAGE_UNIT"]
+                ),
+                VehicleSettingItem(
+                    key: "temperatureUnit", title: "温度单位", subtitle: "摄氏度 °C / 华氏度 °F", icon: "thermometer.medium",
+                    cmd: "3", kind: .select([
+                        .init(value: "1", label: "摄氏度 (°C)"),
+                        .init(value: "2", label: "华氏度 (°F)"),
+                    ]), readKeys: ["temperatureUnit"], capabilityCodes: ["INSTRUMENT_SETTING", "TEMPERATURE_UNIT"]
+                ),
+                VehicleSettingItem(
+                    key: "timeFormat", title: "仪表时间格式", subtitle: "12 小时制 / 24 小时制", icon: "clock",
+                    cmd: "5", kind: .select([
+                        .init(value: "1", label: "12 小时制"),
+                        .init(value: "2", label: "24 小时制"),
+                    ]), readKeys: ["timeFormat"], capabilityCodes: ["INSTRUMENT_SETTING", "TIME_FORMAT"]
+                ),
+                VehicleSettingItem(
+                    key: "customButtonSingle", title: "自定义快捷键功能", subtitle: "车把自定义单键短按/长按动作 (142)", icon: "command.square",
+                    cmd: "142", kind: .select(btnOpts), readKeys: ["customButtonSingle"], capabilityCodes: ["CUSTOM_KEY_SET"]
+                ),
+            ]),
+            VehicleSettingGroup(title: "电池与充电管理", items: [
+                VehicleSettingItem(
+                    key: "precisionEndurance", title: "精准续航模式", subtitle: "由车机动态修正剩余续航", icon: "leaf.arrow.circlepath",
+                    cmd: "55", version: "", kind: .toggle, readKeys: ["precisionEndurance"], capabilityCodes: ["PRECISION_ENDURANCE"]
+                ),
+                VehicleSettingItem(
+                    key: "extendedRange", title: "低电量长续航保护", subtitle: "低电量自动柔和限制功率延长里程", icon: "battery.50percent",
+                    cmd: "72", version: "", kind: .toggle, readKeys: ["extendedRange"], capabilityCodes: ["LOW_BATTERY_LONG_RANGE", "EXTENDED_RANGE"]
+                ),
+                VehicleSettingItem(
+                    key: "chargePower", title: "充电功率限制", subtitle: "按车辆支持档位调节交流充电功率 (45)", icon: "bolt.fill",
+                    cmd: "45", version: "", kind: .select(powerOpts), readKeys: ["chargingPower"], capabilityCodes: ["CHARGING_POWER_AE8", "CHARGING_POWER_STANDARD", "BATTERY_INFO_AND_SETTINGS"], endpoint: .chargePower
+                ),
+                VehicleSettingItem(
+                    key: "lowPower", title: "低电量告警阈值", subtitle: "电量低于该百分比时推送提醒", icon: "battery.25",
+                    cmd: "", kind: .slider(min: 10, max: 50, step: 5, unit: "%"), readKeys: ["lowPower"], capabilityCodes: ["LOW_BATTERY_WARN"], endpoint: .lowPower
+                ),
+                VehicleSettingItem(
+                    key: "lowPowerPhoneReminder", title: "低电量电话提醒", subtitle: "07:00–21:00 低电自动语音电话通知", icon: "phone.badge.waveform",
+                    cmd: "", kind: .toggle, readKeys: ["lowPowerPhoneReminder"], capabilityCodes: ["LOW_POWER_PHONE_REMIND"], endpoint: .lowPowerPhone
+                ),
+            ]),
+            VehicleSettingGroup(title: "音效与灯效", items: [
+                VehicleSettingItem(
+                    key: "soundSize", title: "车机提示音量", subtitle: "开关机、寻车与转向提示音量 (0–100)", icon: "speaker.wave.2.fill",
+                    cmd: "", kind: .slider(min: 0, max: 100, step: 10, unit: "%"), readKeys: ["soundEffectSetting.soundSize", "soundSize"], endpoint: .soundSize
+                ),
+                VehicleSettingItem(
+                    key: "emergencyBrakeFlash", title: "紧急制动爆闪", subtitle: "急刹时尾灯自动高频爆闪警示后车", icon: "light.beacon.max",
+                    cmd: "107", kind: .toggle, readKeys: ["emergencyBrakeFlash"], capabilityCodes: ["EMERGENCY_BRAKE_FLASH"]
+                ),
+                VehicleSettingItem(
+                    key: "comeHomeWithYou", title: "伴我回家延时大灯", subtitle: "锁车后大灯延时熄灭照明", icon: "headlight.low.beam",
+                    cmd: "56", kind: .toggle, readKeys: ["comeHomeWithYou"], capabilityCodes: ["COME_HOME_WITH_YOU"]
+                ),
+                VehicleSettingItem(
+                    key: "comeHomeWithYouTime", title: "伴我回家照明时长", subtitle: "锁车后大灯持续点亮秒数", icon: "timer",
+                    cmd: "58", kind: .select([
+                        .init(value: "3", label: "3 秒"),
+                        .init(value: "10", label: "10 秒"),
+                        .init(value: "30", label: "30 秒"),
+                        .init(value: "60", label: "60 秒"),
+                        .init(value: "120", label: "120 秒"),
+                        .init(value: "180", label: "180 秒"),
+                    ]), readKeys: ["comeHomeWithYouTime"], capabilityCodes: ["COME_HOME_WITH_YOU"]
+                ),
+                VehicleSettingItem(
+                    key: "lowBeamLight", title: "自动近光灯", subtitle: "暗光环境自动开启近光大灯", icon: "lightbulb.max",
+                    cmd: "156", kind: .toggle, readKeys: ["lightEffectSetting.lowBeamLight"], capabilityCodes: ["LIGHTING_EFFECT"]
+                ),
+            ]),
+            VehicleSettingGroup(title: "安防与自动关机", items: [
+                VehicleSettingItem(
+                    key: "inducedVibration", title: "驻车震动报警", subtitle: "锁车状态下异动报警灵敏度", icon: "bell.and.waves.left.and.right",
+                    cmd: "61", kind: .select([
+                        .init(value: "0", label: "微弱"),
+                        .init(value: "1", label: "标准"),
+                        .init(value: "2", label: "灵敏"),
+                        .init(value: "3", label: "关闭"),
+                    ]), readKeys: ["inducedVibration"], capabilityCodes: ["INDUCED_VIBRATION_GO"]
+                ),
+                VehicleSettingItem(
+                    key: "automaticShutdown", title: "离车自动关机", subtitle: "离车无人操作后自动下电落锁", icon: "power.circle",
+                    cmd: "32", kind: .toggle, readKeys: ["automaticShutdown"], capabilityCodes: ["AUTO_SHUTDOWN_TIME_GO"]
+                ),
+                VehicleSettingItem(
+                    key: "leaveOffTime", title: "离车关机延时", subtitle: "离开车辆后等待自动关机秒数", icon: "hourglass",
+                    cmd: "33", kind: .select([
+                        .init(value: "3", label: "3 秒"),
+                        .init(value: "5", label: "5 秒"),
+                        .init(value: "10", label: "10 秒"),
+                        .init(value: "30", label: "30 秒"),
+                        .init(value: "60", label: "60 秒"),
+                        .init(value: "120", label: "120 秒"),
+                        .init(value: "180", label: "180 秒"),
+                    ]), readKeys: ["leaveOffTime"], capabilityCodes: ["AUTO_SHUTDOWN_TIME_GO"]
+                ),
+                VehicleSettingItem(
+                    key: "automaticShutdownSwitch", title: "驻车超时自动关机", subtitle: "原地通电久置自动断电防亏电", icon: "clock.badge.exclamationmark",
+                    cmd: "103", kind: .toggle, readKeys: ["automaticShutdownSwitch"], capabilityCodes: ["AUTOMATIC_SHUTDOWN_TIMEOUT"]
+                ),
+                VehicleSettingItem(
+                    key: "automaticShutdownTimeout", title: "超时关机时长", subtitle: "原地通电静止自动断电时间", icon: "timer.circle",
+                    cmd: "108", kind: .select([
+                        .init(value: "5", label: "5 分钟"),
+                        .init(value: "10", label: "10 分钟"),
+                        .init(value: "20", label: "20 分钟"),
+                        .init(value: "30", label: "30 分钟"),
+                        .init(value: "60", label: "60 分钟"),
+                    ]), readKeys: ["automaticShutdownTimeout"], capabilityCodes: ["AUTOMATIC_SHUTDOWN_TIMEOUT"]
+                ),
+            ]),
+        ]
+    }
 }
 
-/// 自定义驾驶模式（M1 / M2）参数
-struct CustomDrivingModeProfile: Identifiable, Codable, Equatable, Sendable {
-    var id: Int // 1 = M1, 2 = M2
-    var name: String
-    var enabled: Bool
-    var maxSpeedKph: Int
-    var throttleResponse: Int // 1..3 (柔和/标准/运动)
-    var energyRecovery: Int   // 0..2 (关/标准/强)
-    var torquePercent: Int    // 40..100
+struct ChargePowerOptionItem: Identifiable, Equatable, Sendable {
+    let watts: Int
+    let gear: String
+    var id: Int { watts }
 
-    static let defaultM1 = CustomDrivingModeProfile(id: 1, name: "M1 通勤模式", enabled: true, maxSpeedKph: 65, throttleResponse: 2, energyRecovery: 1, torquePercent: 80)
-    static let defaultM2 = CustomDrivingModeProfile(id: 2, name: "M2 狂暴模式", enabled: false, maxSpeedKph: 85, throttleResponse: 3, energyRecovery: 2, torquePercent: 100)
+    static let defaultOptions: [ChargePowerOptionItem] = {
+        let watts = stride(from: 350, through: 1750, by: 100).map { $0 } + [1900]
+        return watts.enumerated().map { idx, w in
+            ChargePowerOptionItem(watts: w, gear: w == 1900 ? "0" : "\(idx + 1)")
+        }
+    }()
+}
+
+/// 车辆能力表（来自 /v1.0/app/cfmotoserverapp/vehicleSet/items）
+struct VehicleCapabilities: Equatable, Sendable {
+    var hasLoaded: Bool = false
+    var supportedCodes: Set<String> = []
+    var unsupportedCodes: Set<String> = []
+    var supportsCustomDriveMode: Bool = true
+    var customSpeedMin: Int = 15
+    var customSpeedMax: Int = 90
+    var modeSpeedRanges: [String: ClosedRange<Int>] = [:]
+
+    func isSupported(_ codes: Set<String>) -> Bool? {
+        guard hasLoaded, !codes.isEmpty else { return nil }
+        if !codes.isDisjoint(with: supportedCodes) { return true }
+        if !codes.isDisjoint(with: unsupportedCodes) { return false }
+        return nil
+    }
+}
+
+/// 原版 0.26.8 真实自定义驾驶模式协议模型（100% 对齐 CustomDriveModePolicy.kt）
+enum DrivingModeCode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case assist = "ASSIST"
+    case eco = "ECO"
+    case street = "STREET"
+    case sport = "SPORT"
+    case customM1 = "CUSTOM_M1"
+    case customM2 = "CUSTOM_M2"
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .assist: return "助力推行 (ASSIST)"
+        case .eco: return "节能模式 (ECO)"
+        case .street: return "街道模式 (STREET)"
+        case .sport: return "运动模式 (SPORT)"
+        case .customM1: return "自定义 M1"
+        case .customM2: return "自定义 M2"
+        }
+    }
+    var isToggleable: Bool { self != .assist }
+    var isCustom: Bool { self == .customM1 || self == .customM2 }
+    var speedField: String? {
+        switch self {
+        case .eco: return "ecoMaxSpeed"
+        case .street: return "streetMaxSpeed"
+        case .sport: return "sportMaxSpeed"
+        default: return nil
+        }
+    }
+    var rideModelWire: String? {
+        switch self {
+        case .eco: return "eco"
+        case .street: return "street"
+        case .sport: return "sport"
+        default: return nil
+        }
+    }
+}
+
+struct PowerCurvePoint: Codable, Equatable, Sendable {
+    var throttle: Int // 1..10
+    var output: Int   // 0..100
+}
+
+struct CustomDriveModeParam: Codable, Equatable, Sendable {
+    var modeName: String
+    var energyRecLevel: Int // 0..4
+    var powerCurve: [PowerCurvePoint]
+    var maxSpeed: Int
+    var maxSpeedPercent: Int = 100
+    var throttleSen: Int = 3 // 1(柔和) / 3(标准) / 5(运动)
+    var eleBrake: Int = 1
+    var tcs: Int = 1
+    var eleTcs: Int = 1
+    var abs: Int = 1
+    var isSetParam: Int = 1
+
+    static func defaultLinearCurve() -> [PowerCurvePoint] {
+        (1...10).map { PowerCurvePoint(throttle: $0, output: $0 * 10) }
+    }
+
+    static func defaultParam(for mode: DrivingModeCode) -> CustomDriveModeParam {
+        CustomDriveModeParam(
+            modeName: mode == .customM1 ? "M1" : "M2",
+            energyRecLevel: 2,
+            powerCurve: defaultLinearCurve(),
+            maxSpeed: 65,
+            maxSpeedPercent: 100,
+            throttleSen: 3,
+            eleBrake: 1,
+            tcs: 1,
+            eleTcs: 1,
+            abs: 1,
+            isSetParam: 0
+        )
+    }
+
+    mutating func updateCurvePoint(index: Int, rawOutput: Int) {
+        guard powerCurve.indices.contains(index) else { return }
+        let snapped = max(0, min(100, ((rawOutput + 5) / 10) * 10))
+        powerCurve[index].output = snapped
+        for i in 0..<index where powerCurve[i].output > snapped {
+            powerCurve[i].output = snapped
+        }
+        for i in (index + 1)..<powerCurve.count where powerCurve[i].output < snapped {
+            powerCurve[i].output = snapped
+        }
+    }
+}
+
+struct DrivingModeItem: Identifiable, Equatable, Sendable {
+    var id: String { mode.rawValue }
+    var serverId: String?
+    var mode: DrivingModeCode
+    var enabled: Bool
+    var switchReported: Bool = true
+    var param: CustomDriveModeParam?
+    var modeMaxSpeed: Int?
+}
+
+/// 云端仪表壁纸条目（来自 /vehicle/wallpaper/pageVehicleWallpaper）
+struct MeterWallpaperItem: Identifiable, Equatable, Sendable {
+    let id: String
+    var name: String
+    var thumbUrl: String
+    var mainUrl: String
+    var statusText: String
+    var isCurrent: Bool
+    var canApply: Bool
+}
+
+/// 官方仪表主题商城条目（来自 /app/theme/product/page，仅保留仪表侧 themeScope 1 或 3）
+struct MeterThemeItem: Identifiable, Equatable, Sendable {
+    let id: Int64
+    var name: String
+    var coverUrl: String
+    var detailImages: [String]
+    var summary: String
+    var priceText: String
+    var isFree: Bool
+    var isPurchased: Bool
+    var isInUse: Bool
+    var isNew: Bool
+    var source: Int // 1=商城 2=我的主题
+
+    var canApply: Bool { isFree || isPurchased }
+}
+
+/// 云端自定义音效与 4 槽位动作条目（来自 /vehicleSet/customAudio/list）
+struct CloudAudioActionSlot: Identifiable, Equatable, Sendable {
+    let code: Int // 1..4
+    var name: String
+    var currentAudioId: String
+    var currentAudioName: String
+    var id: Int { code }
+}
+
+struct CloudAudioItem: Identifiable, Equatable, Sendable {
+    let id: String
+    var name: String
+    var audioUrl: String
+    var nr: String
+}
+
+/// 4G 车联网服务到期状态（来自 /app/service/recharge/vehicle）
+struct VehicleServiceStatus: Equatable, Sendable {
+    var endDateText: String = ""
+    var daysLeft: Int?
+}
+
+/// 历史 OTA 升级记录
+struct OtaRecordItem: Identifiable, Equatable, Sendable {
+    let id: String
+    var version: String
+    var timeText: String
+    var statusText: String
+    var notes: String
 }
 
 /// NFC 钥匙卡条目
@@ -542,13 +951,14 @@ struct AudioMarketItem: Identifiable, Codable, Equatable {
     let durationText: String
 }
 
-/// OTA 固件版本摘要
-struct OtaVersionInfo: Equatable {
+/// OTA 固件版本摘要与升级历史
+struct OtaVersionInfo: Equatable, Sendable {
     var currentVersion: String = "—"
     var targetVersion: String?
     var releaseNotes: String = ""
     var hasUpdate: Bool = false
     var updatedAtText: String = ""
+    var records: [OtaRecordItem] = []
 }
 
 /// 轨迹坐标点
@@ -682,7 +1092,7 @@ struct RideSummaryStats: Equatable, Sendable {
 }
 
 /// 签到与积分模型
-struct SignInDayEntry: Identifiable, Equatable {
+struct SignInDayEntry: Identifiable, Equatable, Sendable {
     let date: String
     let status: Int
     let score: Int
@@ -690,7 +1100,7 @@ struct SignInDayEntry: Identifiable, Equatable {
     var isSigned: Bool { status == 1 }
 }
 
-struct SignInStatusInfo: Equatable {
+struct SignInStatusInfo: Equatable, Sendable {
     var signedToday: Bool = false
     var signCount: Int = 0
     var continueDays: Int = 0
@@ -714,24 +1124,30 @@ struct SignInStatusInfo: Equatable {
     }
 }
 
-struct PointsRecord: Identifiable, Equatable {
+struct PointsRecord: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let delta: Int
     let timeText: String
 }
 
-struct DailyTaskItem: Identifiable, Equatable {
+struct DailyTaskItem: Identifiable, Equatable, Sendable {
     let code: String
     let name: String
     let pointsText: String
     let remarks: String
     let isDone: Bool
+    let isActionable: Bool
     var id: String { code }
 }
 
-struct PointsDashboard: Equatable {
+struct PointsDashboard: Equatable, Sendable {
     var totalPoints: Int = 0
+    var integralUuid: String = ""
+    var growthLevelName: String = ""
+    var growthValue: Int = 0
+    var badgeAcquiredCount: Int = 0
+    var badgeTotalCount: Int = 0
     var signIn: SignInStatusInfo = SignInStatusInfo()
     var records: [PointsRecord] = []
     var tasks: [DailyTaskItem] = []

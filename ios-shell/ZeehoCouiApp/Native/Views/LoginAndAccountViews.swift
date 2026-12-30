@@ -451,8 +451,22 @@ struct GarageAndAccountsView: View {
                             Text("\(v.modelName) · VIN …\(v.vinSuffix) · 电量 \(v.soc)%")
                                 .font(.caption)
                                 .foregroundStyle(Color.secondary)
+                            if appState.selectedVehicle?.id == v.id, !appState.vehicleServiceStatus.endDateText.isEmpty {
+                                let days = appState.vehicleServiceStatus.daysLeft.map { "（剩余 \($0) 天）" } ?? ""
+                                Text("4G 服务到期：\(appState.vehicleServiceStatus.endDateText)\(days)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         }
                         Spacer()
+                        Button("编辑") {
+                            editName = v.name
+                            editPlate = v.plateNo ?? ""
+                            editingVehicle = v
+                        }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                         if appState.selectedVehicle?.id == v.id {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(Color.accentColor)
@@ -503,9 +517,13 @@ struct GarageAndAccountsView: View {
                       let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
                 editingVehicle = nil
                 Task {
-                    try? await ZeehoCloudClient.shared.saveVehicleAliasAndPlate(vin: v.vinNo, name: editName, plateNo: editPlate, token: acc.token, userId: acc.userId)
-                    await appState.refreshAll(silent: false)
-                    appState.showToast("车辆名称与车牌已更新")
+                    do {
+                        try await ZeehoCloudClient.shared.saveVehicleAliasAndPlate(vin: v.vinNo, name: editName, plateNo: editPlate, token: acc.token, userId: acc.userId)
+                        await appState.refreshAll(silent: false)
+                        appState.showToast("车辆名称与车牌已更新")
+                    } catch {
+                        appState.showToast(error.localizedDescription)
+                    }
                 }
             }
         }
@@ -544,13 +562,11 @@ private struct BindNewVehicleSheet: View {
         NavigationStack {
             Form {
                 Section("实名绑车信息（官方 bindCar_v3 接口）") {
-                    TextField("17 位完整车架号 (VIN)", text: $frameNo)
+                    TextField("15 或 17 位完整车架号 (VIN)", text: $frameNo)
                         .textInputAutocapitalization(.characters)
-                    TextField("车主真实姓名", text: $realName)
-                    TextField("车主身份证号", text: $idNumber)
+                    TextField("车主真实姓名（2~20 字）", text: $realName)
+                    TextField("18 位居民身份证号", text: $idNumber)
                         .textInputAutocapitalization(.characters)
-                    TextField("购车预留手机号", text: $phone)
-                        .keyboardType(.numberPad)
                 }
             }
             .navigationTitle("绑定新车辆")
@@ -578,7 +594,7 @@ private struct BindNewVehicleSheet: View {
                             isSubmitting = false
                         }
                     }
-                    .disabled(isSubmitting || frameNo.count < 10 || realName.isEmpty || phone.count != 11)
+                    .disabled(isSubmitting || !(frameNo.trimmingCharacters(in: .whitespaces).count == 15 || frameNo.trimmingCharacters(in: .whitespaces).count == 17) || realName.trimmingCharacters(in: .whitespaces).count < 2 || idNumber.trimmingCharacters(in: .whitespaces).count != 18)
                 }
             }
         }

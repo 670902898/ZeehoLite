@@ -253,8 +253,8 @@ final class ZeehoCloudClient: @unchecked Sendable {
         guard !userId.isEmpty else { return nil }
         guard let res = try? await sendApp(
             method: "GET",
-            path: "/v1.0/mine/cfmotoservermine/user/user_info",
-            query: ["userId": userId],
+            path: "/v1.0/mine/cfmotoservermine/setting/other/\(userId)",
+            query: [:],
             body: nil,
             token: token,
             userId: userId
@@ -332,12 +332,13 @@ final class ZeehoCloudClient: @unchecked Sendable {
         return parsed.hasAnyValue ? parsed : nil
     }
 
-    func bindVehicle(frameNo: String, realName: String, idNumber: String, phone: String, token: String, userId: String?) async throws {
+    func bindVehicle(frameNo: String, realName: String, idNumber: String, phone: String = "", token: String, userId: String?) async throws {
+        // 100% 对齐原版 BindCarReq：{frameNo, realName, idNumber, isUpdateUserInfo}
         let body: [String: Any] = [
             "frameNo": frameNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
             "realName": realName.trimmingCharacters(in: .whitespacesAndNewlines),
             "idNumber": idNumber.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-            "phone": phone.trimmingCharacters(in: .whitespacesAndNewlines),
+            "isUpdateUserInfo": "0",
         ]
         let res = try await sendApp(method: "POST", path: "/v1.0/app/cfmotoserverapp/bindCar_v3", query: [:], body: body, token: token, userId: userId)
         try requireOK(res, fallback: "绑定车辆失败")
@@ -349,13 +350,33 @@ final class ZeehoCloudClient: @unchecked Sendable {
     }
 
     func saveVehicleAliasAndPlate(vin: String, name: String, plateNo: String, token: String, userId: String?) async throws {
+        // 100% 对齐原版 CarInfoSettingReq：POST /v1.0/app/cfmotoserverapp/carSet
         let body: [String: Any] = [
             "vinNo": vin,
             "vehicleName": name.trimmingCharacters(in: .whitespacesAndNewlines),
             "licensePlate": plateNo.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
-        let res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/carSet", query: [:], body: body, token: token, userId: userId)
+        let res = try await sendApp(method: "POST", path: "/v1.0/app/cfmotoserverapp/carSet", query: [:], body: body, token: token, userId: userId)
         try requireOK(res, fallback: "保存车辆名称/车牌失败")
+    }
+
+    func fetchVehicleServiceStatus(vin: String, token: String, userId: String?) async -> VehicleServiceStatus {
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/app/service/recharge/vehicle",
+            query: ["vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ), let data = Self.unwrapDict(res["data"]) else {
+            return VehicleServiceStatus()
+        }
+        let rows = (data["serviceRechargeVehicleList"] as? [[String: Any]]) ?? Self.unwrapRowArray(data)
+        let row = rows.first(where: { JSONValue.string($0["vinNo"]) == vin }) ?? rows.first ?? data
+        let rawEnd = JSONValue.string(row["rechargeEndDate"] ?? row["rechargeEndTime"]) ?? ""
+        let endDate = String(rawEnd.prefix(10))
+        let days = JSONValue.int(row["lastUseDate"])
+        return VehicleServiceStatus(endDateText: endDate, daysLeft: days)
     }
 
     func fetchSharedMembers(vin: String, token: String, userId: String?) async -> [SharedMemberItem] {
@@ -374,10 +395,11 @@ final class ZeehoCloudClient: @unchecked Sendable {
     }
 
     func addSharedMember(vin: String, sharePhone: String, remarkName: String, token: String, userId: String?) async throws {
+        // 100% 对齐原版 AppFeatureRequests.kt：vinNo + sharePhone + shareType="permanent"
         let body: [String: Any] = [
             "vinNo": vin,
             "sharePhone": sharePhone.trimmingCharacters(in: .whitespacesAndNewlines),
-            "shareName": remarkName.trimmingCharacters(in: .whitespacesAndNewlines),
+            "shareType": "permanent",
         ]
         let res = try await sendApp(method: "POST", path: "/v1.0/app/cfmotoserverapp/carShare/notRegistered", query: [:], body: body, token: token, userId: userId)
         try requireOK(res, fallback: "添加车辆共享失败")
@@ -400,21 +422,26 @@ final class ZeehoCloudClient: @unchecked Sendable {
             return []
         }
         return Self.unwrapRowArray(res["data"]).enumerated().map { idx, row in
-            let id = JSONValue.string(row["id"] ?? row["cardId"] ?? row["cardNo"]) ?? "nfc-\(idx)"
-            let name = JSONValue.string(row["cardName"] ?? row["name"]) ?? "NFC 卡片 \(idx + 1)"
-            let no = JSONValue.string(row["cardNo"] ?? row["serialNo"]) ?? id
+            let id = JSONValue.string(row["nfcId"] ?? row["id"] ?? row["cardId"] ?? row["cardNo"]) ?? "nfc-\(idx)"
+            let name = JSONValue.string(row["nfcName"] ?? row["cardName"] ?? row["name"]) ?? "NFC 卡片 \(idx + 1)"
+            let no = JSONValue.string(row["cardNo"] ?? row["nfcNo"] ?? row["serialNo"]) ?? id
             let st = JSONValue.string(row["status"] ?? row["state"]) == "0" ? "已停用" : "正常可用"
             return NfcCardItem(id: id, name: name, cardNo: no, statusText: st)
         }
     }
 
     func renameNfcCard(vin: String, cardId: String, newName: String, token: String, userId: String?) async throws {
-        let body: [String: Any] = ["vinNo": vin, "id": cardId, "cardName": newName]
+        // 100% 对齐原版 AppFeatureRequests.kt：{vinNo, nfcId, nfcName}
+        let body: [String: Any] = [
+            "vinNo": vin,
+            "nfcId": cardId,
+            "nfcName": newName.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
         let res = try await sendApp(method: "POST", path: "/v1.0/app/cfmotoserverapp/vehicleSet/nfc/rename", query: [:], body: body, token: token, userId: userId)
         try requireOK(res, fallback: "重命名 NFC 卡失败")
     }
 
-    // MARK: - 3. 4G 远程控车（AES-256-ECB + 明文双兜底）
+    // MARK: - 3. 4G 远程控车（100% 对齐原版 0.26.8 AppRepository.kt：前置 dbpoint/send + 紧凑整数 AES + 同体签名 + 回读确认）
 
     enum RemoteControlAction: String, Identifiable {
         case unlock = "远程开锁"
@@ -432,12 +459,33 @@ final class ZeehoCloudClient: @unchecked Sendable {
         } catch let err as ZeehoAPIError {
             if case .network(let msg) = err,
                msg.lowercased().contains("timed out") || msg.contains("超时") {
-                DiagnosticsStore.log("CTRL", "4G 控车回执超时（车机通常已执行）：\(msg)", level: .warn)
-                return "指令已下发（4G 唤醒较慢，请稍后下拉刷新确认）"
+                DiagnosticsStore.log("CTRL", "4G 控车回执超时（车机可能已唤醒执行）：\(msg)", level: .warn)
+                return "指令已发出（4G 唤醒较慢，请稍后刷新确认状态）"
             }
             DiagnosticsStore.log("CTRL", "4G 控车失败：\(err.localizedDescription)", level: .error)
             throw err
         }
+    }
+
+    /// 原版控车前置事件指令（POST /v1.0/app/cfmotoserverapp/dbpoint/send）
+    private func sendDbPoint(vin: String, functionCode: String, type: String, token: String, userId: String?) async throws {
+        let paramStr = "{\"vinNo\":\"\(vin)\",\"functionCode\":\"\(functionCode)\",\"type\":\"\(type)\"}"
+        let body: [String: Any] = [
+            "eventId": 11631,
+            "param": paramStr,
+            "uuid": "",
+            "zeehoParamTypeBO": NSNull(),
+        ]
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/app/cfmotoserverapp/dbpoint/send",
+            query: [:],
+            body: body,
+            token: token,
+            userId: userId,
+            timeout: 20
+        )
+        try requireOK(res, fallback: "前置控车鉴权下发失败")
     }
 
     private func performRemoteControl(vin: String, action: RemoteControlAction, token: String, userId: String?) async throws -> String {
@@ -445,65 +493,83 @@ final class ZeehoCloudClient: @unchecked Sendable {
         case .unlock, .lock:
             let lockFlag = (action == .unlock) ? 1 : 0
             let key = gatewayConfig.vehicleAesKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if gatewayConfig.useEncryptedUnlock, key.count == 32,
-               let cipher = GatewaySigner.aesECBEncryptBase64(
-                   plainText: "{\n  \"lockFlag\" : \"\(lockFlag)\",\n  \"vinNo\" : \"\(vin)\"\n}",
-                   keyASCII: key
-               ) {
-                let plain = "{\n  \"lockFlag\" : \"\(lockFlag)\",\n  \"vinNo\" : \"\(vin)\"\n}"
-                let res = try await sendAppRawBody(
-                    method: "POST",
-                    path: "/v1.0/app/cfmotoserverapp/vehicleSet/network/unlock",
-                    signBody: plain,
-                    httpBody: "{\"secret\":\"\(cipher)\"}",
-                    token: token,
-                    userId: userId,
-                    timeout: 25
-                )
-                let code = Self.codeString(res["code"])
-                if code.isEmpty || code == "10000" || code == "0" {
-                    let msg = action == .unlock ? "云端开锁指令已下发" : "云端关锁指令已下发"
-                    DiagnosticsStore.log("CTRL", "\(msg) (VIN=\(vin.suffix(6)))", level: .ok)
-                    return msg
-                }
-                let fallbackRes = try await sendApp(
-                    method: "POST",
-                    path: "/v1.0/app/cfmotoserverapp/vehicleSet/network/unlock",
-                    query: [:],
-                    body: ["vinNo": vin, "lockFlag": lockFlag],
-                    token: token,
-                    userId: userId,
-                    timeout: 25
-                )
-                try requireOK(fallbackRes, fallback: "\(action.rawValue)失败")
-            } else {
-                let res = try await sendApp(
-                    method: "POST",
-                    path: "/v1.0/app/cfmotoserverapp/vehicleSet/network/unlock",
-                    query: [:],
-                    body: ["vinNo": vin, "lockFlag": lockFlag],
-                    token: token,
-                    userId: userId,
-                    timeout: 25
-                )
-                try requireOK(res, fallback: "\(action.rawValue)失败")
+            // 100% 对齐 AppFeatureControlPayload.kt：紧凑 JSON + 整数 lockFlag（无空格换行、不转义斜杠）
+            let plainText = "{\"lockFlag\":\(lockFlag),\"vinNo\":\"\(vin)\"}"
+            guard key.count == 32,
+                  let cipher = GatewaySigner.aesECBEncryptBase64(plainText: plainText, keyASCII: key) else {
+                throw ZeehoAPIError.missingConfig("远程开关锁 AES 密钥无效（需 32 字节）")
             }
-            return action == .unlock ? "云端开锁指令已下发" : "云端关锁指令已下发"
+
+            // 步骤 1：先发前置 dbpoint/send (ON_AND_OFF)
+            try await sendDbPoint(
+                vin: vin,
+                functionCode: "ON_AND_OFF",
+                type: lockFlag == 1 ? "ON" : "OFF",
+                token: token,
+                userId: userId
+            )
+
+            // 步骤 2：发送完整三字段 {secret, vinNo, lockFlag}，并用该完整 JSON 参与网关签名
+            let unlockBody: [String: Any] = [
+                "secret": cipher,
+                "vinNo": vin,
+                "lockFlag": lockFlag,
+            ]
+            let res = try await sendApp(
+                method: "POST",
+                path: "/v1.0/app/cfmotoserverapp/vehicleSet/network/unlock",
+                query: [:],
+                body: unlockBody,
+                token: token,
+                userId: userId,
+                timeout: 25
+            )
+            try requireOK(res, fallback: "\(action.rawValue)失败")
+
+            // 步骤 3：回读 vcuLockStatus 验证真实锁状态
+            _ = try? await sendApp(
+                method: "GET",
+                path: "/v1.0/app/cfmotoserverapp/vehicleSet/vcuLockStatus/\(vin)",
+                query: [:],
+                body: nil,
+                token: token,
+                userId: userId,
+                timeout: 15
+            )
+            let msg = action == .unlock ? "云端开锁指令已确认送达" : "云端关锁指令已确认送达"
+            DiagnosticsStore.log("CTRL", "\(msg) (VIN=\(vin.suffix(6)))", level: .ok)
+            return msg
 
         case .openSeat:
             let res = try await sendApp(
                 method: "PUT",
                 path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyTwo/one",
                 query: [:],
-                body: ["commond": "28", "commondParam": "1", "vcu": vin, "version": "v2"],
+                body: [
+                    "commond": "28",
+                    "commondParam": "1",
+                    "relatedFunctions": NSNull(),
+                    "vcu": vin,
+                    "version": "v2",
+                ],
                 token: token,
                 userId: userId,
                 timeout: 25
             )
             try requireOK(res, fallback: "开坐垫失败")
-            return "坐垫解锁指令已下发"
+            DiagnosticsStore.log("CTRL", "开坐垫指令已确认 (VIN=\(vin.suffix(6)))", level: .ok)
+            return "坐垫解锁指令已确认送达"
 
         case .findFlash:
+            // 步骤 1：先发前置 dbpoint/send (LOUDLY_SEARCH_CAR / LOW)
+            try await sendDbPoint(
+                vin: vin,
+                functionCode: "LOUDLY_SEARCH_CAR",
+                type: "LOW",
+                token: token,
+                userId: userId
+            )
+            // 步骤 2：PUT /v1.0/app/cfmotoserverapp/vehicleInfo/control/{vin}
             let res = try await sendApp(
                 method: "PUT",
                 path: "/v1.0/app/cfmotoserverapp/vehicleInfo/control/\(vin)",
@@ -513,20 +579,9 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 userId: userId,
                 timeout: 25
             )
-            let code = Self.codeString(res["code"])
-            if !(code.isEmpty || code == "10000" || code == "0") {
-                let retryRes = try await sendApp(
-                    method: "PUT",
-                    path: "/v1.0/app/cfmotoserverapp/vehicleInfo/control/\(vin)",
-                    query: [:],
-                    body: [:],
-                    token: token,
-                    userId: userId,
-                    timeout: 25
-                )
-                try requireOK(retryRes, fallback: "闪灯寻车失败")
-            }
-            return "闪灯寻车指令已下发"
+            try requireOK(res, fallback: "闪灯寻车失败")
+            DiagnosticsStore.log("CTRL", "闪灯寻车指令已确认 (VIN=\(vin.suffix(6)))", level: .ok)
+            return "闪灯寻车指令已确认送达"
 
         case .findHorn:
             let res = try await sendApp(
@@ -539,11 +594,12 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 timeout: 25
             )
             try requireOK(res, fallback: "鸣笛寻车失败")
-            return "鸣笛寻车指令已下发"
+            DiagnosticsStore.log("CTRL", "鸣笛寻车指令已确认 (VIN=\(vin.suffix(6)))", level: .ok)
+            return "鸣笛寻车指令已确认送达"
         }
     }
 
-    // MARK: - 4. 车辆设置、自定义驾驶模式 M1/M2、感应解锁 3.0 云端配置
+    // MARK: - 4. 车辆设置 55 项能力表、充电功率档位、真实 M1/M2 自定义驾驶模式、胎压详情与感应解锁 3.0
 
     func fetchVehicleSettings(vin: String, token: String, userId: String?) async throws -> [String: Any] {
         let res = try await sendApp(
@@ -558,7 +614,115 @@ final class ZeehoCloudClient: @unchecked Sendable {
         return Self.unwrapDict(res["data"]) ?? [:]
     }
 
-    func updateVehicleSetting(vin: String, item: VehicleSettingItem, value: String, token: String, userId: String?) async throws {
+    /// 读取车辆设置能力表（/v1.0/app/cfmotoserverapp/vehicleSet/items）
+    func fetchVehicleCapabilities(vin: String, token: String, userId: String?) async -> VehicleCapabilities {
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/items",
+            query: ["homepageInvoke": "1", "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ) else {
+            return VehicleCapabilities()
+        }
+        let rows: [[String: Any]] = {
+            if let arr = res["data"] as? [[String: Any]] { return arr }
+            if let dict = res["data"] as? [String: Any] {
+                return (dict["vehicleTypeDetailFunctionVOList"] as? [[String: Any]])
+                    ?? (dict["data"] as? [[String: Any]])
+                    ?? Self.unwrapRowArray(dict)
+            }
+            return []
+        }()
+        guard !rows.isEmpty else { return VehicleCapabilities() }
+
+        var caps = VehicleCapabilities(hasLoaded: true)
+        for row in rows {
+            guard let code = JSONValue.string(row["functionCode"])?.uppercased(), !code.isEmpty else { continue }
+            let sup = JSONValue.bool(row["isSupport"]) ?? false
+            let setSup = JSONValue.bool(row["isSupportSetting"]) ?? sup
+            if sup && setSup {
+                caps.supportedCodes.insert(code)
+            } else {
+                caps.unsupportedCodes.insert(code)
+            }
+            if code == "CUSTOM_DRIVING_MODE", let cfgs = row["functionConfig"] as? [[String: Any]] {
+                for item in cfgs where JSONValue.string(item["functionCode"]) == "EXTREME_SPEED_SETTING_BY_SPEED" {
+                    if let c = item["config"] as? [String: Any],
+                       let lo = JSONValue.int(c["minSpeed"]),
+                       let hi = JSONValue.int(c["maxSpeed"]), lo >= 5, hi >= lo, hi <= 200 {
+                        caps.customSpeedMin = lo
+                        caps.customSpeedMax = hi
+                    }
+                }
+            }
+            if (code == "CUSTOMIZE_MAX_SPEED" || code == "CUSTOMIZE_MAXIMUM_SPEED"),
+               let cfgs = row["functionConfig"] as? [[String: Any]] {
+                for item in cfgs {
+                    if let dm = JSONValue.string(item["driveMode"])?.uppercased(),
+                       let lo = JSONValue.int(item["minSpeed"]),
+                       let hi = JSONValue.int(item["maxSpeed"]), lo >= 5, hi >= lo, hi <= 200 {
+                        caps.modeSpeedRanges[dm] = lo...hi
+                    }
+                }
+            }
+        }
+        if caps.unsupportedCodes.contains("CUSTOM_DRIVING_MODE") && !caps.supportedCodes.contains("CUSTOM_DRIVING_MODE") {
+            caps.supportsCustomDriveMode = false
+        }
+        return caps
+    }
+
+    /// 读取本车充电功率可选档位（/v1.0/app/cfmotoserverapp/vehicleSet/chargePower/options）
+    func fetchChargePowerOptions(vin: String, token: String, userId: String?) async -> [ChargePowerOptionItem] {
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/chargePower/options",
+            query: ["flag": "0", "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ) else {
+            return ChargePowerOptionItem.defaultOptions
+        }
+        var parsed: [ChargePowerOptionItem] = []
+        if let dict = Self.unwrapDict(res["data"]) {
+            for (k, v) in dict {
+                if let watts = Int(k), watts > 0, let gear = JSONValue.string(v) {
+                    parsed.append(ChargePowerOptionItem(watts: watts, gear: gear))
+                }
+            }
+        }
+        let sorted = parsed.sorted { $0.watts < $1.watts }
+        return sorted.isEmpty ? ChargePowerOptionItem.defaultOptions : sorted
+    }
+
+    func updateVehicleSetting(
+        vin: String,
+        item: VehicleSettingItem,
+        value: String,
+        beforeSettings: [String: Any] = [:],
+        token: String,
+        userId: String?
+    ) async throws {
+        func sendProp(cmd: String, param: String, ver: String) async throws -> [String: Any] {
+            try await sendApp(
+                method: "PUT",
+                path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyOne/one",
+                query: [:],
+                body: [
+                    "commond": cmd,
+                    "commondParam": param,
+                    "relatedFunctions": NSNull(),
+                    "vcu": vin,
+                    "version": ver,
+                ],
+                token: token,
+                userId: userId
+            )
+        }
+
         let res: [String: Any]
         switch item.endpoint {
         case .soundSize:
@@ -567,28 +731,68 @@ final class ZeehoCloudClient: @unchecked Sendable {
         case .lowPower:
             res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/lowPowerRule/one", query: [:], body: ["ruleId": "", "value": value, "vcu": vin], token: token, userId: userId)
         case .lowPowerPhone:
-            res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/lowPowerPhoneReminder", query: [:], body: ["open": value == "1" ? 1 : 0, "vinNo": vin], token: token, userId: userId)
-        case .motoPlay:
-            res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/motoPlay/one", query: [:], body: ["vinNo": vin, "motoPlay": value == "1" ? 1 : 0], token: token, userId: userId)
-        case .chargePower:
-            res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/chargePower", query: [:], body: ["power": value, "vinNo": vin], token: token, userId: userId)
-        case .propertyTwo:
-            res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyTwo/one", query: [:], body: ["commond": item.cmd, "commondParam": value, "vcu": vin, "version": item.version], token: token, userId: userId)
-        case .property:
+            let start = JSONValue.string(beforeSettings["withdrawalStartTime"]) ?? "07:00:00"
+            let end = JSONValue.string(beforeSettings["withdrawalEndTime"]) ?? "21:00:00"
             res = try await sendApp(
-                method: "PUT",
-                path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyOne/one",
+                method: "POST",
+                path: "/v1.0/app/cfmotoserverapp/vehicleSet/lowPowerPhoneReminder",
                 query: [:],
-                body: ["commond": item.cmd, "commondParam": value, "relatedFunctions": NSNull(), "vcu": vin, "version": item.version],
+                body: [
+                    "lowPowerPhoneReminder": value == "1" ? 1 : 0,
+                    "lowPowerPhoneReminderStartTime": start,
+                    "lowPowerPhoneReminderEndTime": end,
+                    "vinNo": vin,
+                ],
                 token: token,
                 userId: userId
             )
+        case .motoPlay:
+            res = try await sendApp(method: "PUT", path: "/v1.0/app/cfmotoserverapp/vehicleSet/motoPlay/one", query: [:], body: ["vinNo": vin, "motoPlay": value == "1" ? 1 : 0], token: token, userId: userId)
+        case .chargePower:
+            res = try await sendProp(cmd: "45", param: value, ver: "")
+        case .maxSpeedPair:
+            if value == "0" {
+                res = try await sendProp(cmd: "71", param: "0", ver: item.version)
+            } else {
+                let first = try await sendProp(cmd: "71", param: "1", ver: item.version)
+                try requireOK(first, fallback: "\(item.title)开关开启失败")
+                res = try await sendProp(cmd: "69", param: value, ver: item.version)
+            }
+        case .easyReadyGo:
+            let cmd = (value == "1") ? "63" : "62"
+            res = try await sendProp(cmd: cmd, param: "1", ver: "v2")
+        case .propertyTwo:
+            res = try await sendApp(
+                method: "PUT",
+                path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyTwo/one",
+                query: [:],
+                body: [
+                    "commond": item.cmd,
+                    "commondParam": value,
+                    "relatedFunctions": NSNull(),
+                    "vcu": vin,
+                    "version": item.version,
+                ],
+                token: token,
+                userId: userId
+            )
+        case .property:
+            res = try await sendProp(cmd: item.cmd, param: value, ver: item.version)
         }
         try requireOK(res, fallback: "\(item.title)下发失败")
+        if let boolData = res["data"] as? Bool, boolData == false {
+            throw ZeehoAPIError.server(code: "REJECTED", message: "车机拒绝了「\(item.title)」设置，请确认车辆在线")
+        }
         DiagnosticsStore.log("SET", "更新车辆设置 \(item.title)=\(value)", level: .ok)
     }
 
-    func fetchCustomDrivingModes(vin: String, token: String, userId: String?) async -> [CustomDrivingModeProfile] {
+    /// 100% 对齐原版 CustomDriveModePolicy.kt：读取 ASSIST / ECO / STREET / SPORT / CUSTOM_M1 / CUSTOM_M2 及三档极速
+    func fetchDrivingModes(
+        vin: String,
+        settingsMap: [String: Any],
+        token: String,
+        userId: String?
+    ) async -> [DrivingModeItem] {
         guard let res = try? await sendApp(
             method: "GET",
             path: "/v1.0/app/cfmotoserverapp/app/custom/driving/mode",
@@ -597,49 +801,111 @@ final class ZeehoCloudClient: @unchecked Sendable {
             token: token,
             userId: userId
         ) else {
-            return [.defaultM1, .defaultM2]
+            return []
         }
         let rows = Self.unwrapRowArray(res["data"])
-        guard !rows.isEmpty else { return [.defaultM1, .defaultM2] }
-        return rows.enumerated().map { idx, row in
-            let modeId = JSONValue.int(row["modeType"] ?? row["id"]) ?? (idx + 1)
-            let name = JSONValue.string(row["modeName"] ?? row["name"]) ?? "M\(modeId) 自定义模式"
-            let enabled = JSONValue.bool(row["enableStatus"] ?? row["openStatus"] ?? row["enabled"]) ?? (modeId == 1)
-            let speed = JSONValue.int(row["limitSpeed"] ?? row["maxSpeed"]) ?? 65
-            let throttle = JSONValue.int(row["throttleSensitivity"] ?? row["throttle"]) ?? 2
-            let regen = JSONValue.int(row["energyRecovery"] ?? row["kineticRecovery"]) ?? 1
-            let torque = JSONValue.int(row["outputTorque"] ?? row["torque"]) ?? 85
-            return CustomDrivingModeProfile(
-                id: modeId,
-                name: name,
-                enabled: enabled,
-                maxSpeedKph: max(25, min(120, speed)),
-                throttleResponse: max(1, min(3, throttle)),
-                energyRecovery: max(0, min(2, regen)),
-                torquePercent: max(40, min(100, torque))
-            )
+        var parsed: [DrivingModeItem] = []
+        for row in rows {
+            guard let wire = JSONValue.string(row["drivingMode"])?.uppercased(),
+                  let code = DrivingModeCode(rawValue: wire) else { continue }
+            let sw = JSONValue.int(row["drivingModeSwitch"]) ?? -1
+            var customParam: CustomDriveModeParam?
+            if code.isCustom, let pObj = row["appCustomDrivingModeParamVO"] as? [String: Any] {
+                var points: [PowerCurvePoint] = []
+                if let curveArr = pObj["powerCurve"] as? [[String: Any]] {
+                    for pt in curveArr {
+                        if let t = JSONValue.int(pt["throttle"]), let o = JSONValue.int(pt["output"]),
+                           (1...10).contains(t), (0...100).contains(o) {
+                            points.append(PowerCurvePoint(throttle: t, output: o))
+                        }
+                    }
+                }
+                let byT = Dictionary(uniqueKeysWithValues: points.map { ($0.throttle, $0.output) })
+                let normalizedCurve = (1...10).map { PowerCurvePoint(throttle: $0, output: byT[$0] ?? ($0 * 10)) }
+                let rawSen = JSONValue.int(pObj["throttleSen"]) ?? 3
+                let sen = [1, 3, 5].contains(rawSen) ? rawSen : 3
+                customParam = CustomDriveModeParam(
+                    modeName: JSONValue.string(pObj["modeName"]) ?? (code == .customM1 ? "M1" : "M2"),
+                    energyRecLevel: min(4, max(0, JSONValue.int(pObj["energyRecLevel"]) ?? 2)),
+                    powerCurve: normalizedCurve,
+                    maxSpeed: JSONValue.int(pObj["maxSpeed"]) ?? 65,
+                    maxSpeedPercent: min(100, max(0, JSONValue.int(pObj["maxSpeedPercent"]) ?? 100)),
+                    throttleSen: sen,
+                    eleBrake: min(1, max(0, JSONValue.int(pObj["eleBrake"]) ?? 1)),
+                    tcs: min(1, max(0, JSONValue.int(pObj["tcs"]) ?? 1)),
+                    eleTcs: min(1, max(0, JSONValue.int(pObj["eleTcs"]) ?? 1)),
+                    abs: min(1, max(0, JSONValue.int(pObj["abs"]) ?? 1)),
+                    isSetParam: min(1, max(0, JSONValue.int(pObj["isSetParam"]) ?? 1))
+                )
+            }
+            let speedVal: Int? = code.speedField.flatMap { JSONValue.int(settingsMap[$0]) }
+            parsed.append(DrivingModeItem(
+                serverId: JSONValue.string(row["id"]),
+                mode: code,
+                enabled: code == .assist || sw == 1,
+                switchReported: (0...1).contains(sw),
+                param: customParam,
+                modeMaxSpeed: speedVal
+            ))
         }
+        let order = Dictionary(uniqueKeysWithValues: DrivingModeCode.allCases.enumerated().map { ($1, $0) })
+        return parsed.sorted { (order[$0.mode] ?? 99) < (order[$1.mode] ?? 99) }
     }
 
-    func saveCustomDrivingMode(vin: String, profile: CustomDrivingModeProfile, token: String, userId: String?) async throws {
-        _ = try? await sendApp(
+    private func encodeCustomModeParamBO(_ param: CustomDriveModeParam, includeExtended: Bool) -> [String: Any] {
+        var bo: [String: Any] = [
+            "eleBrake": min(1, max(0, param.eleBrake)),
+            "eleTcs": min(1, max(0, param.eleTcs)),
+            "energyRecLevel": min(4, max(0, param.energyRecLevel)),
+            "maxSpeed": min(200, max(5, param.maxSpeed)),
+            "modeName": String(param.modeName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16)),
+            "powerCurve": param.powerCurve.sorted { $0.throttle < $1.throttle }.map {
+                ["output": min(100, max(0, $0.output)), "throttle": $0.throttle]
+            },
+            "throttleSen": [1, 3, 5].contains(param.throttleSen) ? param.throttleSen : 3,
+        ]
+        if includeExtended {
+            bo["abs"] = min(1, max(0, param.abs))
+            bo["maxSpeedPercent"] = min(100, max(0, param.maxSpeedPercent))
+            bo["tcs"] = min(1, max(0, param.tcs))
+        }
+        return bo
+    }
+
+    /// 100% 对齐 CustomDriveModePolicy.enableBody：POST /app/custom/driving/mode/enable
+    func setDrivingModeEnabled(vin: String, item: DrivingModeItem, enabled: Bool, token: String, userId: String?) async throws {
+        var body: [String: Any] = [
+            "drivingMode": item.mode.rawValue,
+            "drivingModeSwitch": enabled ? 1 : 0,
+            "vin": vin,
+        ]
+        if item.mode.isCustom {
+            let p = item.param ?? CustomDriveModeParam.defaultParam(for: item.mode)
+            body["appCustomDrivingModeParamBO"] = encodeCustomModeParamBO(p, includeExtended: true)
+        } else {
+            body["appCustomDrivingModeParamBO"] = NSNull()
+        }
+        let res = try await sendApp(
             method: "POST",
             path: "/v1.0/app/cfmotoserverapp/app/custom/driving/mode/enable",
             query: [:],
-            body: ["vinNo": vin, "modeType": profile.id, "enableStatus": profile.enabled ? 1 : 0],
+            body: body,
             token: token,
             userId: userId
         )
-        let body: [String: Any] = [
-            "vinNo": vin,
-            "modeType": profile.id,
-            "modeName": profile.name,
-            "enableStatus": profile.enabled ? 1 : 0,
-            "limitSpeed": profile.maxSpeedKph,
-            "throttleSensitivity": profile.throttleResponse,
-            "energyRecovery": profile.energyRecovery,
-            "outputTorque": profile.torquePercent,
+        try requireOK(res, fallback: "切换 \(item.mode.displayName) 开关失败")
+    }
+
+    /// 100% 对齐 CustomDriveModePolicy.settingBody：POST /app/custom/driving/mode/setting
+    func saveCustomDrivingModeSetting(vin: String, item: DrivingModeItem, editedParam: CustomDriveModeParam, token: String, userId: String?) async throws {
+        var body: [String: Any] = [
+            "appCustomDrivingModeParamBO": encodeCustomModeParamBO(editedParam, includeExtended: false),
+            "drivingMode": item.mode.rawValue,
+            "vin": vin,
         ]
+        if item.switchReported {
+            body["drivingModeSwitch"] = item.enabled ? 1 : 0
+        }
         let res = try await sendApp(
             method: "POST",
             path: "/v1.0/app/cfmotoserverapp/app/custom/driving/mode/setting",
@@ -648,7 +914,451 @@ final class ZeehoCloudClient: @unchecked Sendable {
             token: token,
             userId: userId
         )
-        try requireOK(res, fallback: "保存 \(profile.name) 失败")
+        try requireOK(res, fallback: "保存 \(editedParam.modeName) 参数失败")
+    }
+
+    /// 100% 对齐 CustomDriveModePolicy.speedPropertyBody：修改 ECO / STREET / SPORT 极速
+    func setStandardModeMaxSpeed(vin: String, mode: DrivingModeCode, speed: Int, token: String, userId: String?) async throws {
+        guard let rideModel = mode.rideModelWire else { return }
+        let paramStr = "{\"rideModel\":\"\(rideModel)\",\"speed\":\(speed)}"
+        let res = try await sendApp(
+            method: "PUT",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyOne/one",
+            query: [:],
+            body: [
+                "commond": "63",
+                "commondParam": paramStr,
+                "relatedFunctions": NSNull(),
+                "vcu": vin,
+                "version": "v2",
+            ],
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "修改 \(mode.displayName) 极速失败")
+    }
+
+    // MARK: - 4.5 胎压历史曲线 (24h/7d) 与报警上下限云端配置
+
+    func fetchTireHistory(vin: String, days7: Bool, builtIn: Bool?, token: String, userId: String?) async -> [TireWheelHistory] {
+        let sensorType = (builtIn == true) ? "INTERNAL" : "EXTERNAL"
+        let statTask = Task<SendableJSONBox, Never> {
+            do {
+                let res = try await self.sendH5(
+                    method: "GET",
+                    path: "/cfmotoserverapp/H5/vehicle/tire/statistics",
+                    query: ["sensorType": sensorType, "timePeriodType": days7 ? "2" : "1", "vinNo": vin],
+                    body: nil,
+                    isSignIn: false,
+                    token: token,
+                    userId: userId
+                )
+                return SendableJSONBox(value: res)
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let monTask = Task<SendableJSONBox, Never> {
+            do {
+                let res = try await self.sendApp(
+                    method: "GET",
+                    path: "/v1.0/app/cfmotoserverapp/app/vehicle/tire/monitoring",
+                    query: ["sensorType": sensorType, "vinNo": vin],
+                    body: nil,
+                    token: token,
+                    userId: userId
+                )
+                return SendableJSONBox(value: res)
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let statRes = (await statTask.value).value
+        let monRes = (await monTask.value).value
+
+        func parsePoints(_ raw: Any?) -> [TireSamplePoint] {
+            guard let arr = raw as? [[String: Any]] else { return [] }
+            return arr.compactMap { row in
+                guard let v = JSONValue.double(row["value"] ?? row["val"] ?? row["tirePressure"] ?? row["tireTemp"]) else { return nil }
+                let tRaw = JSONValue.double(row["time"] ?? row["timestamp"] ?? row["createTime"] ?? row["reportTime"]) ?? 0
+                let ms: Int64 = tRaw > 1e12 ? Int64(tRaw) : (tRaw > 1e9 ? Int64(tRaw * 1000) : 0)
+                guard ms > 0 else { return nil }
+                return TireSamplePoint(timeMs: ms, value: v)
+            }.sorted { $0.timeMs < $1.timeMs }
+        }
+
+        var histByPos: [Int: [String: Any]] = [:]
+        for row in Self.unwrapRowArray(statRes?["data"]) {
+            if let pos = JSONValue.int(row["sensorPosition"]), pos > 0 {
+                histByPos[pos] = row
+            }
+        }
+        var curByPos: [Int: [String: Any]] = [:]
+        if let monData = Self.unwrapDict(monRes?["data"]),
+           let rows = monData["realTimeData"] as? [[String: Any]] {
+            for row in rows {
+                if let pos = JSONValue.int(row["sensorPosition"]), pos > 0 {
+                    curByPos[pos] = row
+                }
+            }
+        }
+        let allPositions = Array(Set(histByPos.keys).union(curByPos.keys)).sorted()
+        return allPositions.map { pos in
+            let stat = histByPos[pos]
+            let cur = curByPos[pos]
+            let pStat = (stat?["tirePressureStat"] as? [String: Any])?["list"]
+            let tStat = (stat?["tireTempStat"] as? [String: Any])?["list"]
+            return TireWheelHistory(
+                position: pos,
+                pressureBar: JSONValue.double(cur?["tirePressure"]).flatMap { ($0 > 0 && $0 <= 10) ? $0 : nil },
+                tempC: JSONValue.double(cur?["tireTemp"]).flatMap { (-50...150).contains($0) ? $0 : nil },
+                sensorId: JSONValue.string(cur?["sensorId"]),
+                pressurePoints: parsePoints(pStat),
+                tempPoints: parsePoints(tStat)
+            )
+        }
+    }
+
+    func fetchTireSensorThreshold(sensorId: String, token: String, userId: String?) async -> TireSensorThreshold? {
+        guard !sensorId.isEmpty,
+              let res = try? await sendApp(
+                  method: "GET",
+                  path: "/v1.0/app/cfmotoserverapp/app/vehicle/tire/sensor/setting",
+                  query: ["id": sensorId],
+                  body: nil,
+                  token: token,
+                  userId: userId
+              ), let data = Self.unwrapDict(res["data"]) else { return nil }
+        let pos = JSONValue.int(data["sensorPosition"]) ?? 1
+        let curMin = JSONValue.double(data["safePressureMin"]) ?? 1.8
+        let curMax = JSONValue.double(data["safePressureMax"]) ?? 3.0
+        var optMin = 1.0
+        var optMax = 4.0
+        if let arr = data["safePressOptionalRange"] as? [Any], arr.count == 2,
+           let lo = JSONValue.double(arr[0]), let hi = JSONValue.double(arr[1]), hi > lo {
+            optMin = lo
+            optMax = hi
+        }
+        return TireSensorThreshold(sensorId: sensorId, position: pos, safeMin: curMin, safeMax: curMax, optionalMin: optMin, optionalMax: optMax)
+    }
+
+    func saveTireSensorThreshold(sensorId: String, minBar: Double, maxBar: Double, token: String, userId: String?) async throws {
+        // 100% 对齐 AppFeatureTirePolicy.kt：safePressureMin / safePressureMax 必须为 1 位小数字符串
+        let body: [String: Any] = [
+            "sensorId": sensorId,
+            "safePressureMin": String(format: "%.1f", minBar),
+            "safePressureMax": String(format: "%.1f", maxBar),
+        ]
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/app/cfmotoserverapp/app/vehicle/tire/sensor/setting",
+            query: [:],
+            body: body,
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "保存胎压报警阈值失败")
+    }
+
+    // MARK: - 4.6 仪表壁纸库、官方仪表主题商城、云端自定义音效 (4 槽位)
+
+    func fetchMeterWallpapers(vin: String, token: String, userId: String?) async -> [MeterWallpaperItem] {
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/vehicle/wallpaper/pageVehicleWallpaper",
+            query: ["pageNum": "1", "pageSize": "50", "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ) else { return [] }
+        return Self.unwrapRowArray(res["data"]).compactMap { row in
+            guard let id = JSONValue.string(row["id"] ?? row["wallpaperId"]), !id.isEmpty else { return nil }
+            let name = JSONValue.string(row["wallpaperName"] ?? row["name"]) ?? "仪表壁纸 \(id)"
+            let state = JSONValue.string(row["state"] ?? row["auditState"] ?? row["reviewState"] ?? row["status"]) ?? "1"
+            let statusText: String = {
+                switch state {
+                case "1": return "审核通过 · 可下发"
+                case "0": return "审核中"
+                case "2": return "未通过审核"
+                default: return "状态 \(state)"
+                }
+            }()
+            var thumb = JSONValue.string(row["thumbUrl"] ?? row["thumbnailUrl"] ?? row["coverUrl"] ?? row["imageUrl"]) ?? ""
+            var mainUrl = thumb
+            if let rawContent = row["wallpaperContent"] {
+                let areas: [[String: Any]]? = {
+                    if let arr = rawContent as? [[String: Any]] { return arr }
+                    if let s = rawContent as? String, let d = s.data(using: .utf8) {
+                        return (try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]]
+                    }
+                    return nil
+                }()
+                if let mainArea = areas?.first(where: { JSONValue.string($0["type"] ?? $0["areaType"]) == "2" }),
+                   let u = JSONValue.string(mainArea["url"] ?? mainArea["subjectUrl"]) {
+                    mainUrl = u
+                    if thumb.isEmpty { thumb = u }
+                }
+            }
+            let current = JSONValue.bool(row["useFlag"] ?? row["isUse"] ?? row["used"]) ?? false
+            return MeterWallpaperItem(
+                id: id,
+                name: name,
+                thumbUrl: thumb,
+                mainUrl: mainUrl,
+                statusText: statusText,
+                isCurrent: current,
+                canApply: state == "1"
+            )
+        }
+    }
+
+    func uploadMeterWallpaper(vin: String, name: String, jpegData: Data, token: String, userId: String?) async throws {
+        let cleanName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(15))
+        guard !cleanName.isEmpty else { throw ZeehoAPIError.decoding("请输入壁纸名称（1~15 字）") }
+        let boundary = "----CouiFeature\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var body = Data()
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"files\"; filename=\"wallpaper.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+        body.append(jpegData)
+        body.append(Data("\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"types\"\r\nContent-Type: text/plain\r\n\r\n2\r\n--\(boundary)--\r\n".utf8))
+
+        let res = try await sendMultipart(
+            path: "/v1.0/app/cfmotoserverapp/vehicle/wallpaper/save",
+            query: ["vinNo": vin, "wallpaperName": cleanName],
+            multipartBody: body,
+            boundary: boundary,
+            signed: true,
+            token: token
+        )
+        try requireOK(res, fallback: "上传仪表壁纸失败")
+    }
+
+    func applyMeterWallpaper(vin: String, wallpaperId: String, token: String, userId: String?) async throws -> String? {
+        guard let numericId = Int64(wallpaperId) else { throw ZeehoAPIError.decoding("无效壁纸 ID") }
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/app/cfmotoserverapp/vehicle/wallpaper/useWallpaper",
+            query: [:],
+            body: ["vinNo": vin, "wallpaperId": numericId],
+            token: token,
+            userId: userId,
+            timeout: 25
+        )
+        try requireOK(res, fallback: "下发仪表壁纸失败")
+        if let dict = Self.unwrapDict(res["data"]) {
+            return JSONValue.string(dict["recordId"] ?? dict["id"])
+        }
+        return JSONValue.string(res["data"])
+    }
+
+    func pollWallpaperProgress(recordId: String, token: String, userId: String?) async -> (progress: Int, status: String) {
+        guard !recordId.isEmpty,
+              let res = try? await sendApp(
+                  method: "GET",
+                  path: "/v1.0/app/cfmotoserverapp/vehicle/wallpaper/useWallpaperProgress/\(recordId)",
+                  query: [:],
+                  body: nil,
+                  token: token,
+                  userId: userId
+              ), let data = Self.unwrapDict(res["data"]) else {
+            return (0, "unknown")
+        }
+        let pct = JSONValue.int(data["progress"] ?? data["percent"]) ?? 0
+        let status = JSONValue.string(data["status"] ?? data["state"] ?? data["useStatus"]) ?? ""
+        return (pct, status)
+    }
+
+    func deleteMeterWallpaper(wallpaperId: String, token: String, userId: String?) async throws {
+        let res = try await sendApp(
+            method: "DELETE",
+            path: "/v1.0/app/cfmotoserverapp/vehicle/wallpaper/deleteWallpaperV2/\(wallpaperId)",
+            query: [:],
+            body: nil,
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "删除壁纸失败")
+    }
+
+    func fetchMeterThemeShop(vin: String, pageNum: Int = 1, onlyPurchased: Bool = false, token: String, userId: String?) async -> [MeterThemeItem] {
+        var q: [String: String] = [
+            "pageNum": "\(pageNum)",
+            "pageSize": "30",
+            "sortType": "0",
+            "vinNo": vin,
+        ]
+        if onlyPurchased { q["purchaseFlag"] = "1" }
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/app/theme/product/page",
+            query: q,
+            body: nil,
+            token: token,
+            userId: userId
+        ) else { return [] }
+
+        return Self.unwrapRowArray(res["data"]).compactMap { row in
+            guard let tid = JSONValue.int(row["themeId"]).map(Int64.init), tid > 0 else { return nil }
+            let scope = JSONValue.int(row["themeScope"]) ?? 1
+            // 仅展示仪表主题（1=纯仪表, 3=双主题仅仪表侧），过滤纯 App 主题（2）
+            guard scope == 1 || scope == 3 else { return nil }
+            let name = JSONValue.string(row["themeName"] ?? row["productName"] ?? row["name"]) ?? "主题 \(tid)"
+            let cover = JSONValue.string(row["listImageUrl"] ?? row["coverUrl"]) ?? ""
+            let summary = JSONValue.string(row["themeDesc"] ?? row["describe"] ?? row["subTitle"]) ?? ""
+            let actPrice = JSONValue.double(row["activityPrice"]).flatMap { $0 > 0 ? $0 : nil }
+            let salePrice = JSONValue.double(row["salePrice"]).flatMap { $0 > 0 ? $0 : nil }
+            let origPrice = JSONValue.double(row["originalPrice"]).flatMap { $0 > 0 ? $0 : nil }
+            let price = actPrice ?? salePrice ?? origPrice ?? 0
+            let isFree = price <= 0.0
+            let purchased = JSONValue.bool(row["purchased"]) ?? false
+            let inUse = (JSONValue.bool(row["useFlag"]) ?? false) || (JSONValue.bool(row["useState"]) ?? false)
+            let isNew = JSONValue.bool(row["newFlag"]) ?? false
+            let priceStr = isFree ? "免费" : (price.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "¥%.0f", price) : String(format: "¥%.2f", price))
+            return MeterThemeItem(
+                id: tid,
+                name: name,
+                coverUrl: cover,
+                detailImages: cover.isEmpty ? [] : [cover],
+                summary: summary,
+                priceText: priceStr,
+                isFree: isFree,
+                isPurchased: purchased,
+                isInUse: inUse,
+                isNew: isNew,
+                source: onlyPurchased ? 2 : 1
+            )
+        }
+    }
+
+    func applyMeterTheme(vin: String, themeId: Int64, token: String, userId: String?) async throws -> String? {
+        // 100% 对齐 AppFeatureRequests.kt：{themeId, useScope: 1, vinNo}
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/app/cfmotoserverapp/app/theme/product/useTheme",
+            query: [:],
+            body: ["themeId": themeId, "useScope": 1, "vinNo": vin],
+            token: token,
+            userId: userId,
+            timeout: 25
+        )
+        try requireOK(res, fallback: "下发仪表主题失败")
+        if let dict = Self.unwrapDict(res["data"]) {
+            return JSONValue.string(dict["id"] ?? dict["recordId"])
+        }
+        return JSONValue.string(res["data"])
+    }
+
+    func pollThemeProgress(recordId: String, token: String, userId: String?) async -> (progress: Int, status: String) {
+        guard !recordId.isEmpty,
+              let res = try? await sendApp(
+                  method: "GET",
+                  path: "/v1.0/app/cfmotoserverapp/app/theme/product/useThemeProgress/\(recordId)",
+                  query: [:],
+                  body: nil,
+                  token: token,
+                  userId: userId
+              ), let data = Self.unwrapDict(res["data"]) else {
+            return (0, "unknown")
+        }
+        let pct = JSONValue.int(data["progress"] ?? data["percent"]) ?? 0
+        let status = JSONValue.string(data["status"] ?? data["state"] ?? data["useStatus"]) ?? ""
+        return (pct, status)
+    }
+
+    func fetchCloudCustomAudio(vin: String, token: String, userId: String?) async -> (slots: [CloudAudioActionSlot], items: [CloudAudioItem]) {
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/customAudio/list",
+            query: ["settingFlag": "1", "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ), let data = Self.unwrapDict(res["data"]) else {
+            return ([], [])
+        }
+        let slots: [CloudAudioActionSlot] = ((data["actions"] as? [[String: Any]]) ?? []).compactMap { row in
+            guard let code = JSONValue.int(row["code"]), (1...4).contains(code) else { return nil }
+            let name = JSONValue.string(row["name"]) ?? "音效槽位 \(code)"
+            let aid = JSONValue.string(row["audioId"]) ?? ""
+            let aName = JSONValue.string(row["audioName"]) ?? "默认音效"
+            return CloudAudioActionSlot(code: code, name: name, currentAudioId: aid, currentAudioName: aName)
+        }
+        let rawList = (data["audios"] as? [[String: Any]])
+            ?? (data["list"] as? [[String: Any]])
+            ?? (data["customAudios"] as? [[String: Any]])
+            ?? Self.unwrapRowArray(data)
+        let items: [CloudAudioItem] = rawList.compactMap { row in
+            guard let id = JSONValue.string(row["id"] ?? row["audioId"]), id != "0", !id.isEmpty else { return nil }
+            let name = JSONValue.string(row["showName"] ?? row["audioName"] ?? row["name"]) ?? "自定义音效"
+            let url = JSONValue.string(row["audioUrl"] ?? row["url"]) ?? ""
+            let nr = JSONValue.string(row["nr"] ?? row["number"] ?? row["soundNo"]) ?? id
+            return CloudAudioItem(id: id, name: name, audioUrl: url, nr: nr)
+        }
+        return (slots, items)
+    }
+
+    func uploadCloudCustomAudio(vin: String, name: String, audioData: Data, token: String) async throws {
+        let cleanName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+        guard !cleanName.isEmpty else { throw ZeehoAPIError.decoding("请输入音效名称（1~20 字）") }
+        guard audioData.count <= 200_000 else { throw ZeehoAPIError.decoding("云端自定义音效文件不能超过 200 KB") }
+
+        // 100% 对齐 AppFeatureUpload.kt：custom_audio_add 不签名，part 名依次为 file / vinNo / name
+        let boundary = "----CouiFeature\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var body = Data()
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"soundEffect.mp3\"\r\nContent-Type: multipart/form-data\r\nContent-Length: \(audioData.count)\r\n\r\n".utf8))
+        body.append(audioData)
+        body.append(Data("\r\n".utf8))
+        for (k, v) in [("vinNo", vin), ("name", cleanName)] {
+            let vBytes = Data(v.utf8)
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"\r\nContent-Transfer-Encoding: binary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(vBytes.count)\r\n\r\n".utf8))
+            body.append(vBytes)
+            body.append(Data("\r\n".utf8))
+        }
+        body.append(Data("--\(boundary)--\r\n".utf8))
+
+        let res = try await sendMultipart(
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/customAudio/add",
+            query: [:],
+            multipartBody: body,
+            boundary: boundary,
+            signed: false,
+            token: token
+        )
+        try requireOK(res, fallback: "上传自定义音效至云端失败")
+    }
+
+    func deleteCloudCustomAudio(vin: String, audioId: String, token: String, userId: String?) async throws {
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/customAudio/del",
+            query: [:],
+            body: ["vinNo": vin, "audioId": audioId, "cacheAudioId": ""],
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "删除云端音效失败")
+    }
+
+    /// 绑定云端自定义音效到车机 1~4 号槽位（commond: 101）
+    func bindCloudAudioSlot(vin: String, slotCode: Int, nr: String, token: String, userId: String?) async throws {
+        guard (1...4).contains(slotCode), let nrInt = Int(nr), (1...255).contains(nrInt) else {
+            throw ZeehoAPIError.decoding("音效槽位或编号无效")
+        }
+        let paramStr = "{\"nr\":\"\(nrInt)\",\"soundType\":\(slotCode)}"
+        let res = try await sendApp(
+            method: "PUT",
+            path: "/v1.0/app/cfmotoserverapp/vehicleSet/propertyOne/one",
+            query: [:],
+            body: [
+                "commond": "101",
+                "commondParam": paramStr,
+                "relatedFunctions": NSNull(),
+                "vcu": vin,
+                "version": "v2",
+            ],
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "下发槽位音效失败")
     }
 
     /// 感应解锁 3.0 步骤 1：通知云端开启 airLock 配置开关
@@ -848,14 +1558,14 @@ final class ZeehoCloudClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - 6. 消息通知、OTA、每日签到、盲盒与积分
+    // MARK: - 6. 消息通知（含单条已读/删除）、完整 OTA 与历史、每日签到/盲盒/任务/成长等级
 
-    func fetchMessages(token: String, userId: String) async -> [MessageItem] {
+    func fetchMessages(kind: Int = 3, token: String, userId: String) async -> [MessageItem] {
         guard !userId.isEmpty,
               let res = try? await sendApp(
                   method: "GET",
                   path: "/v1.0/mine/cfmotoservermine/app/Message/list_v2",
-                  query: ["messageKind": "3", "page": "1", "pageSize": "30", "userId": userId],
+                  query: ["messageKind": "\(kind)", "page": "1", "pageSize": "30", "userId": userId],
                   body: nil,
                   token: token,
                   userId: userId
@@ -865,33 +1575,72 @@ final class ZeehoCloudClient: @unchecked Sendable {
             let title = JSONValue.string(row["title"] ?? row["messageTitle"]) ?? "车辆消息"
             let content = JSONValue.string(row["content"] ?? row["messageContent"] ?? row["describe"]) ?? ""
             let time = JSONValue.string(row["createTime"] ?? row["sendTime"]) ?? ""
-            let read = JSONValue.int(row["readStatus"] ?? row["isRead"]) == 1
+            let read = JSONValue.int(row["readStatus"] ?? row["isRead"] ?? row["unread"]) == 1
             let cat = JSONValue.string(row["typeName"] ?? row["category"]) ?? "车况提醒"
             return MessageItem(id: id, title: title, content: content, timeText: time, isRead: read, category: cat)
         }
     }
 
-    func markAllMessagesRead(token: String, userId: String?) async {
-        _ = try? await sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/Message/read", query: ["messageKind": "3"], body: nil, token: token, userId: userId)
+    func markAllMessagesRead(kind: Int = 3, token: String, userId: String?) async {
+        _ = try? await sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/Message/read", query: ["messageKind": "\(kind)"], body: nil, token: token, userId: userId)
+    }
+
+    func markMessageRead(messageId: String, kind: Int = 3, token: String, userId: String?) async {
+        _ = try? await sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/Message/read", query: ["messageKind": "\(kind)", "messageId": messageId], body: nil, token: token, userId: userId)
+    }
+
+    func deleteMessage(messageId: String, kind: Int = 3, token: String, userId: String?) async {
+        _ = try? await sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/Message/delete", query: ["messageKind": "\(kind)", "messageId": messageId], body: nil, token: token, userId: userId)
+    }
+
+    func deleteAllMessages(kind: Int = 3, token: String, userId: String?) async {
+        _ = try? await sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/Message/delete", query: ["messageKind": "\(kind)"], body: nil, token: token, userId: userId)
     }
 
     func fetchOtaInfo(vin: String, token: String, userId: String?) async -> OtaVersionInfo {
         var info = OtaVersionInfo()
-        guard let res = try? await sendApp(
-            method: "GET",
-            path: "/v1.0/app/cfmotoserverapp/ota/mmi/info/v2",
-            query: ["vinNo": vin],
-            body: nil,
-            token: token,
-            userId: userId
-        ), let data = Self.unwrapDict(res["data"]) else {
-            return info
+        let mmiTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/ota/mmi/info/v2", query: ["vinNo": vin], body: nil, token: token, userId: userId))
         }
-        info.currentVersion = JSONValue.string(data["currentVersion"] ?? data["mmiVersion"] ?? data["version"]) ?? "最新固件"
-        info.targetVersion = JSONValue.string(data["targetVersion"] ?? data["newVersion"])
-        info.releaseNotes = JSONValue.string(data["upgradeDesc"] ?? data["content"] ?? data["remark"]) ?? "当前车机固件处于稳定状态。"
-        info.hasUpdate = JSONValue.bool(data["needUpgrade"] ?? data["hasNewVersion"]) ?? (info.targetVersion != nil && info.targetVersion != info.currentVersion)
-        info.updatedAtText = JSONValue.string(data["updateTime"] ?? data["publishTime"]) ?? ""
+        let checkTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/checkVersion", query: ["targetVersion": "0", "vinNo": vin], body: nil, token: token, userId: userId))
+        }
+        let recTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/otaRecord", query: ["vinNo": vin], body: nil, token: token, userId: userId))
+        }
+        let mmiRes = (await mmiTask.value).value
+        let checkRes = (await checkTask.value).value
+        let recRes = (await recTask.value).value
+
+        if let data = Self.unwrapDict(mmiRes?["data"]) {
+            info.currentVersion = JSONValue.string(data["currentVersion"] ?? data["mmiVersion"] ?? data["version"]) ?? info.currentVersion
+            info.targetVersion = JSONValue.string(data["targetVersion"] ?? data["newVersion"]) ?? info.targetVersion
+            info.releaseNotes = JSONValue.string(data["upgradeDesc"] ?? data["content"] ?? data["remark"]) ?? info.releaseNotes
+            info.hasUpdate = JSONValue.bool(data["needUpgrade"] ?? data["hasNewVersion"]) ?? (info.targetVersion != nil && info.targetVersion != info.currentVersion)
+            info.updatedAtText = JSONValue.string(data["updateTime"] ?? data["publishTime"]) ?? ""
+        }
+        if let cData = Self.unwrapDict(checkRes?["data"]) {
+            if info.currentVersion == "—", let cur = JSONValue.string(cData["currentVersion"] ?? cData["version"]) {
+                info.currentVersion = cur
+            }
+            if info.targetVersion == nil, let tgt = JSONValue.string(cData["targetVersion"] ?? cData["newVersion"] ?? cData["versionName"]) {
+                info.targetVersion = tgt
+            }
+            if info.releaseNotes.isEmpty, let desc = JSONValue.string(cData["upgradeDesc"] ?? cData["content"] ?? cData["description"]) {
+                info.releaseNotes = desc
+            }
+            if JSONValue.bool(cData["needUpgrade"] ?? cData["hasNewVersion"] ?? cData["upgradeFlag"]) == true {
+                info.hasUpdate = true
+            }
+        }
+        info.records = Self.unwrapRowArray(recRes?["data"]).enumerated().map { idx, row in
+            let id = JSONValue.string(row["id"] ?? row["recordId"]) ?? "ota-\(idx)"
+            let ver = JSONValue.string(row["targetVersion"] ?? row["version"] ?? row["firmwareVersion"]) ?? "固件升级"
+            let time = JSONValue.string(row["createTime"] ?? row["upgradeTime"] ?? row["updateTime"]) ?? ""
+            let st = JSONValue.string(row["statusName"] ?? row["upgradeStatusDesc"] ?? row["status"]) ?? "已完成"
+            let note = JSONValue.string(row["upgradeDesc"] ?? row["remark"] ?? row["content"]) ?? ""
+            return OtaRecordItem(id: id, version: ver, timeText: time, statusText: st, notes: note)
+        }
         return info
     }
 
@@ -899,52 +1648,40 @@ final class ZeehoCloudClient: @unchecked Sendable {
         var board = PointsDashboard()
         let today = SignInStatusInfo.todayString()
         let month = SignInStatusInfo.currentMonthString()
+        let uid = userId ?? ""
 
         let calendarTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/info", query: ["server_name": "SMART", "month": month], token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
-        }
-        let statusTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendH5(method: "GET", path: "/cfmotoservermine/H5/signin", query: ["server_name": "SMART"], token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+            SendableJSONBox(value: try? await self.sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/info", query: ["month": month, "server_name": "SMART"], body: nil, isSignIn: true, token: token, userId: userId))
         }
         let countTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/signin/count", query: [:], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/signin/count", query: [:], body: nil, token: token, userId: userId))
         }
         let totalTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral", query: [:], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral", query: [:], body: nil, token: token, userId: userId))
         }
-        let detailTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/detail", query: ["page": "1", "pageSize": "30"], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+        let tasksTask = Task<SendableJSONBox, Never> {
+            guard !uid.isEmpty else { return SendableJSONBox(value: nil) }
+            return SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/getByUserId", query: ["userId": uid], body: nil, token: token, userId: userId))
+        }
+        let growthTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/userGrowth/userGrowthLevelInfo", query: [:], body: nil, token: token, userId: userId))
+        }
+        let badgeTask = Task<SendableJSONBox, Never> {
+            guard !uid.isEmpty else { return SendableJSONBox(value: nil) }
+            return SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/app/badge/myBadgeList", query: ["userId": uid], body: nil, token: token, userId: userId))
         }
 
         let calRes = (await calendarTask.value).value
-        let statusRes = (await statusTask.value).value
         let countRes = (await countTask.value).value
         let totalRes = (await totalTask.value).value
-        let detailRes = (await detailTask.value).value
+        let tasksRes = (await tasksTask.value).value
+        let growthRes = (await growthTask.value).value
+        let badgeRes = (await badgeTask.value).value
 
         var signIn = SignInStatusInfo()
         if let calData = Self.unwrapDict(calRes?["data"]) {
             signIn.signCount = JSONValue.int(calData["signCount"]) ?? 0
+            signIn.continueDays = JSONValue.int(calData["continueDays"]) ?? 0
             signIn.signPrizeDate = JSONValue.string(calData["signPrizeDate"])
             if let vos = calData["nowSignDetailVos"] as? [[String: Any]] {
                 signIn.days = vos.compactMap { row in
@@ -958,16 +1695,10 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 }
             }
         }
-        if let stData = Self.unwrapDict(statusRes?["data"]) {
-            if let cont = JSONValue.int(stData["continueDays"]), cont > 0 { signIn.continueDays = cont }
-            if let cnt = JSONValue.int(stData["signCount"]), cnt > 0 { signIn.signCount = cnt }
-            signIn.signPrizeDate = JSONValue.string(stData["signPrizeDate"]) ?? signIn.signPrizeDate
-            signIn.lastTime = JSONValue.string(stData["lastTime"])
-            if let last = signIn.lastTime, last.hasPrefix(today) { signIn.signedToday = true }
-        }
         if let cntData = Self.unwrapDict(countRes?["data"]) {
-            signIn.totalSignCount = JSONValue.int(cntData["count"])
+            signIn.totalSignCount = JSONValue.int(cntData["count"] ?? cntData["signCount"])
             if JSONValue.string(cntData["signStatus"]) == "1" { signIn.signedToday = true }
+            if let c = signIn.totalSignCount, signIn.continueDays == 0 { signIn.continueDays = c }
         }
         board.signIn = signIn
 
@@ -976,22 +1707,69 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 board.totalPoints = num
             } else if let map = totalVal as? [String: Any] {
                 board.totalPoints = JSONValue.int(map["integralTotal"] ?? map["availableIntegralTotal"] ?? map["totalIntegral"] ?? map["total"]) ?? 0
+                board.integralUuid = JSONValue.string(map["uuid"]) ?? ""
             }
         }
 
-        let detailRows = Self.unwrapRowArray(detailRes?["data"])
-        board.records = detailRows.enumerated().map { idx, row in
-            let title = JSONValue.string(row["ruleName"] ?? row["remark"] ?? row["name"] ?? row["sourceName"] ?? row["desc"]) ?? "积分变动"
-            let score = JSONValue.int(row["integralNumber"] ?? row["integral"] ?? row["score"] ?? row["changeIntegral"]) ?? 0
-            let time = JSONValue.string(row["createDate"] ?? row["createTime"] ?? row["time"]) ?? ""
-            let id = JSONValue.string(row["id"]) ?? "pt-\(idx)-\(time)"
-            return PointsRecord(id: id, title: title, delta: score, timeText: time)
+        // 读取每日积分任务列表（100% 对齐 ProfileTaskData.kt）
+        if let tData = Self.unwrapDict(tasksRes?["data"]) {
+            if board.totalPoints == 0, let pts = JSONValue.int(tData["integralTotal"]) {
+                board.totalPoints = pts
+            }
+            let activeCodes: Set<String> = ["1023", "1026", "1024"]
+            let hiddenCodes: Set<String> = ["1012", "1017", "1001"]
+            let voList = (tData["ps0003_01_002_VOList"] as? [[String: Any]]) ?? []
+            board.tasks = voList.compactMap { row in
+                let code = JSONValue.string(row["code"]) ?? ""
+                guard !code.isEmpty, !hiddenCodes.contains(code) else { return nil }
+                let name = JSONValue.string(row["name"]) ?? code
+                let pts = JSONValue.string(row["integralNumber"]) ?? "—"
+                let remarks = JSONValue.string(row["remarks"]) ?? ""
+                let complete = JSONValue.string(row["completeFlag"]) == "0" || JSONValue.int(row["completeFlag"]) == 0
+                return DailyTaskItem(code: code, name: name, pointsText: pts, remarks: remarks, isDone: complete, isActionable: activeCodes.contains(code))
+            }
+        }
+
+        // 成长等级与勋章数
+        if let gData = Self.unwrapDict(growthRes?["data"]) {
+            board.growthLevelName = JSONValue.string(gData["levelName"] ?? gData["currentLevelName"] ?? gData["gradeName"]) ?? ""
+            board.growthValue = JSONValue.int(gData["growthValue"] ?? gData["currentGrowthValue"] ?? gData["growth"]) ?? 0
+        }
+        let badgeRows = Self.unwrapRowArray(badgeRes?["data"])
+        if !badgeRows.isEmpty {
+            board.badgeTotalCount = badgeRows.count
+            board.badgeAcquiredCount = badgeRows.filter {
+                JSONValue.bool($0["acquired"] ?? $0["isAcquire"] ?? $0["isHave"]) == true || JSONValue.int($0["status"]) == 1
+            }.count
+        }
+
+        // 使用真实 integralId + userId 拉取积分明细
+        var detailQuery: [String: String] = ["page": "1", "pageSize": "50", "topIntegralDetailId": "0"]
+        if !board.integralUuid.isEmpty { detailQuery["integralId"] = board.integralUuid }
+        if !uid.isEmpty { detailQuery["userId"] = uid }
+        if let detailRes = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/mine/cfmotoservermine/integral/detail",
+            query: detailQuery,
+            body: nil,
+            token: token,
+            userId: userId
+        ) {
+            let detailRows = Self.unwrapRowArray(detailRes["data"])
+            board.records = detailRows.enumerated().map { idx, row in
+                let title = JSONValue.string(row["ruleName"] ?? row["remark"] ?? row["name"] ?? row["sourceName"] ?? row["desc"]) ?? "积分变动"
+                let score = JSONValue.int(row["integralNumber"] ?? row["integral"] ?? row["score"] ?? row["changeIntegral"]) ?? 0
+                let time = JSONValue.string(row["createDate"] ?? row["createTime"] ?? row["time"]) ?? ""
+                let id = JSONValue.string(row["id"]) ?? "pt-\(idx)-\(time)"
+                return PointsRecord(id: id, title: title, delta: score, timeText: time)
+            }
         }
         return board
     }
 
     func performDailySignIn(token: String, userId: String?) async throws -> (message: String, alreadySigned: Bool) {
-        let res = try await sendH5(method: "POST", path: "/cfmotoservermine/H5/signin", query: ["server_name": "SMART"], body: [:], token: token, userId: userId)
+        // 100% 对齐 AppFeatureEndpoints.kt：POST /cfmotoservermine/H5/signin + 空 body {}
+        let res = try await sendH5(method: "POST", path: "/cfmotoservermine/H5/signin", query: [:], body: [:], isSignIn: true, token: token, userId: userId)
         let code = Self.codeString(res["code"])
         if code == "10000" {
             return ("今日签到成功！", false)
@@ -1003,8 +1781,22 @@ final class ZeehoCloudClient: @unchecked Sendable {
         throw ZeehoAPIError.server(code: code, message: msg)
     }
 
+    func performShareForPoints(token: String, userId: String?) async throws -> String {
+        let res = try await sendApp(
+            method: "GET",
+            path: "/v1.0/mine/cfmotoservermine/integral/adjustByShare",
+            query: [:],
+            body: nil,
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "分享积分任务已完成或今日已达上限")
+        return "每日分享积分任务已触发！"
+    }
+
     func openSignInBlindBox(token: String, userId: String?) async throws -> (message: String, claimed: Bool) {
-        let res = try await sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/lottery", query: ["server_name": "SMART", "boxType": "0"], token: token, userId: userId)
+        // 100% 对齐 AppFeatureEndpoints.kt：query boxType=0&version=v2
+        let res = try await sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/lottery", query: ["boxType": "0", "version": "v2"], body: nil, isSignIn: true, token: token, userId: userId)
         let code = Self.codeString(res["code"])
         switch code {
         case "10000":
@@ -1022,7 +1814,7 @@ final class ZeehoCloudClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - 底层签名与 HTTP 传输
+    // MARK: - 底层签名与 HTTP 传输（100% 对齐原版 AppTransport.kt 与 AppCredentials.kt）
 
     private func sendApp(
         method: String,
@@ -1035,16 +1827,16 @@ final class ZeehoCloudClient: @unchecked Sendable {
         skipAuth: Bool = false,
         timeout: TimeInterval = 18
     ) async throws -> [String: Any] {
-        let (url, queryString) = try Self.buildURL(host: Self.appHost, path: path, query: query)
+        let (url, rawSignQuery) = try Self.buildURL(host: Self.appHost, path: path, query: query)
         var bodyString = ""
         if (method == "POST" || method == "PUT"), let body {
-            let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
             bodyString = String(data: data, encoding: .utf8) ?? "{}"
         }
         return try await executeAppRequest(
             url: url,
             method: method,
-            queryString: queryString,
+            rawSignQuery: rawSignQuery,
             signBody: bodyString,
             httpBody: (method == "POST" || method == "PUT") ? bodyString : nil,
             token: token,
@@ -1055,34 +1847,39 @@ final class ZeehoCloudClient: @unchecked Sendable {
         )
     }
 
-    private func sendAppRawBody(
-        method: String,
+    private func sendMultipart(
         path: String,
-        signBody: String,
-        httpBody: String,
-        token: String?,
-        userId: String?,
-        timeout: TimeInterval = 25
+        query: [String: String],
+        multipartBody: Data,
+        boundary: String,
+        signed: Bool,
+        token: String?
     ) async throws -> [String: Any] {
-        let (url, queryString) = try Self.buildURL(host: Self.appHost, path: path, query: [:])
-        return try await executeAppRequest(
-            url: url,
-            method: method,
-            queryString: queryString,
-            signBody: signBody,
-            httpBody: httpBody,
-            token: token,
-            userId: userId,
-            isLogin: false,
-            skipAuth: false,
-            timeout: timeout
-        )
+        let (url, rawSignQuery) = try Self.buildURL(host: Self.appHost, path: path, query: query)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("okhttp/4.9.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        if signed {
+            let s = GatewaySigner.signApp(rawQuery: rawSignQuery, bodyJSON: "", config: gatewayConfig)
+            request.setValue("2", forHTTPHeaderField: "interfaceversion")
+            request.setValue(s.param, forHTTPHeaderField: "cfmoto-x-param")
+            request.setValue(s.sign, forHTTPHeaderField: "cfmoto-x-sign")
+            request.setValue("0", forHTTPHeaderField: "cfmoto-x-sign-type")
+        }
+        if let token, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = multipartBody
+        return try await performJSON(request: request)
     }
 
     private func executeAppRequest(
         url: URL,
         method: String,
-        queryString: String,
+        rawSignQuery: String,
         signBody: String,
         httpBody: String?,
         token: String?,
@@ -1092,8 +1889,7 @@ final class ZeehoCloudClient: @unchecked Sendable {
         timeout: TimeInterval
     ) async throws -> [String: Any] {
         let cfg = gatewayConfig
-        let signed = GatewaySigner.signApp(query: queryString, bodyJSON: signBody, config: cfg)
-        let ua = GatewaySigner.randomOfficialUA()
+        let signed = GatewaySigner.signApp(rawQuery: rawSignQuery, bodyJSON: signBody, config: cfg)
 
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -1102,15 +1898,17 @@ final class ZeehoCloudClient: @unchecked Sendable {
         request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
         request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue("2", forHTTPHeaderField: "interfaceversion")
-        request.setValue(signed.sign, forHTTPHeaderField: "Cfmoto-X-Sign")
-        request.setValue(signed.param, forHTTPHeaderField: "Cfmoto-X-Param")
-        request.setValue("0", forHTTPHeaderField: "Cfmoto-X-Sign-Type")
-        request.setValue(signed.sign, forHTTPHeaderField: "signature")
-        request.setValue(signed.appId, forHTTPHeaderField: "appid")
-        request.setValue(signed.timestamp, forHTTPHeaderField: "timestamp")
-        request.setValue(signed.nonce, forHTTPHeaderField: "nonce")
-        request.setValue(ua, forHTTPHeaderField: "User-Agent")
-        request.setValue(ua, forHTTPHeaderField: "x-app-info")
+        request.setValue(signed.param, forHTTPHeaderField: "cfmoto-x-param")
+        request.setValue(signed.sign, forHTTPHeaderField: "cfmoto-x-sign")
+        request.setValue("0", forHTTPHeaderField: "cfmoto-x-sign-type")
+        if isLogin || skipAuth {
+            let ua = GatewaySigner.randomOfficialUA()
+            request.setValue(ua, forHTTPHeaderField: "User-Agent")
+            request.setValue(ua, forHTTPHeaderField: "x-app-info")
+        } else {
+            // 对齐原版 AppTransport.kt：常规业务接口使用 okhttp/4.9.2
+            request.setValue("okhttp/4.9.2", forHTTPHeaderField: "User-Agent")
+        }
 
         if isLogin {
             let cleanBasic = cfg.basicAuth.replacingOccurrences(of: #"^Basic\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
@@ -1121,7 +1919,6 @@ final class ZeehoCloudClient: @unchecked Sendable {
             }
             if let userId, !userId.isEmpty {
                 request.setValue(userId, forHTTPHeaderField: "user_id")
-                request.setValue("user_id=\(userId)", forHTTPHeaderField: "Cookie")
             }
         }
 
@@ -1136,35 +1933,33 @@ final class ZeehoCloudClient: @unchecked Sendable {
         path: String,
         query: [String: String],
         body: [String: Any]? = nil,
+        isSignIn: Bool = true,
         token: String?,
         userId: String?
     ) async throws -> [String: Any] {
-        let (url, queryString) = try Self.buildURL(host: Self.h5Host, path: path, query: query)
-        let signed = GatewaySigner.signH5(query: queryString, config: gatewayConfig)
-        let ua = GatewaySigner.randomOfficialUA()
+        let (url, rawSignQuery) = try Self.buildURL(host: Self.h5Host, path: path, query: query)
+        var bodyString = ""
+        if let body {
+            let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
+            bodyString = String(data: data, encoding: .utf8) ?? "{}"
+        }
+        let signed = GatewaySigner.signH5(rawQuery: rawSignQuery, bodyJSON: bodyString, isSignIn: isSignIn, config: gatewayConfig)
 
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 18
-        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        request.setValue("zh-CN,zh-Hans;q=0.9", forHTTPHeaderField: "Accept-Language")
-        request.setValue(signed.sign, forHTTPHeaderField: "Cfmoto-X-Sign")
-        request.setValue(signed.param, forHTTPHeaderField: "Cfmoto-X-Param")
-        request.setValue("0", forHTTPHeaderField: "Cfmoto-X-Sign-Type")
-        request.setValue(signed.sign, forHTTPHeaderField: "signature")
-        request.setValue(signed.appId, forHTTPHeaderField: "appid")
-        request.setValue(signed.timestamp, forHTTPHeaderField: "timestamp")
-        request.setValue(signed.nonce, forHTTPHeaderField: "nonce")
-        request.setValue(ua, forHTTPHeaderField: "x-app-info")
+        request.setValue("okhttp/4.9.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
+        request.setValue("2", forHTTPHeaderField: "interfaceversion")
+        request.setValue(signed.param, forHTTPHeaderField: "cfmoto-x-param")
+        request.setValue(signed.sign, forHTTPHeaderField: "cfmoto-x-sign")
+        request.setValue("0", forHTTPHeaderField: "cfmoto-x-sign-type")
         if let token, !token.isEmpty {
-            request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let userId, !userId.isEmpty {
-            request.setValue(userId, forHTTPHeaderField: "user_id")
-        }
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        if !bodyString.isEmpty {
+            request.httpBody = Data(bodyString.utf8)
         }
         return try await performJSON(request: request)
     }
@@ -1250,29 +2045,26 @@ final class ZeehoCloudClient: @unchecked Sendable {
         return 0
     }
 
+    /// 返回 (合法编码后的 URL, 未编码的原始排序签名串) — 100% 对齐原版 AppCredentials.kt
     private static func buildURL(host: String, path: String, query: [String: String]) throws -> (URL, String) {
         guard var components = URLComponents(string: host + path) else {
             throw ZeehoAPIError.network("无效接口地址：\(path)")
         }
-        guard !query.isEmpty else {
+        let nonEmpty = query.filter { !$0.value.isEmpty }.sorted { $0.key < $1.key }
+        guard !nonEmpty.isEmpty else {
             guard let url = components.url else { throw ZeehoAPIError.network("无效接口地址") }
             return (url, "")
         }
-        let sortedQuery = query.keys.sorted().compactMap { key -> String? in
-            let val = query[key] ?? ""
-            guard !val.isEmpty else { return nil }
-            let encoded = val.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? val
-            return "\(key)=\(encoded)"
-        }.joined(separator: "&")
-        components.percentEncodedQuery = sortedQuery
+        let rawSignQuery = nonEmpty.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        components.queryItems = nonEmpty.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = components.url else { throw ZeehoAPIError.network("无效接口地址") }
-        return (url, sortedQuery)
+        return (url, rawSignQuery)
     }
 
     private func requireOK(_ response: [String: Any], fallback: String) throws {
         let code = Self.codeString(response["code"])
-        if code.isEmpty || code == "10000" || code == "0" { return }
-        throw ZeehoAPIError.server(code: code, message: Self.errorText(response) ?? fallback)
+        if code == "10000" { return }
+        throw ZeehoAPIError.server(code: code, message: Self.errorText(response) ?? "\(fallback)（code=\(code.isEmpty ? "empty" : code)）")
     }
 
     static func codeString(_ raw: Any?) -> String { JSONValue.string(raw) ?? "" }

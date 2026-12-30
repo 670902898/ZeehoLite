@@ -11,31 +11,63 @@ enum Vehicle3DAssetManager {
     static let customScheme = "zeeho-model"
     static let messageHandlerName = "zeehoModelStatus"
 
-    /// lswlc33/zeeho-3d-models 极核官方全系 3D 车模预设库（支持 jsDelivr 与 GitHub Raw 双通道容错下载）
-    struct Preset3DModel: Identifiable, Equatable {
+    /// lswlc33/zeeho-3d-models 极核官方全系 3D/2D 车模库动态目录条目（100% 对齐原版 AndroidMediaCloud.kt：models/pic3d.json & pic.json）
+    struct RepoModelEntry: Identifiable, Equatable, Sendable {
         let id: String
         let name: String
-        let series: String
-        let relativePath: String
+        let file: String
+        let origin: String
+        let is3D: Bool
 
-        var primaryURL: String {
-            "https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/\(relativePath)"
-        }
-        var fallbackURL: String {
-            "https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/\(relativePath)"
+        var candidateURLs: [String] {
+            let dir = is3D ? "pic3d" : "pic"
+            let encodedFile = file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file
+            var list: [String] = []
+            if origin.lowercased().hasPrefix("https://") { list.append(origin) }
+            list.append("https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/models/\(dir)/\(encodedFile)")
+            list.append("https://lswlc33.github.io/zeeho-3d-models/models/\(dir)/\(encodedFile)")
+            list.append("https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/models/\(dir)/\(encodedFile)")
+            return list
         }
     }
 
-    static let presets: [Preset3DModel] = [
-        Preset3DModel(id: "ae3-pro", name: "AE3 / AE3 Pro 官方车模", series: "AE3 系列", relativePath: "models/AE3.glb"),
-        Preset3DModel(id: "ae2", name: "AE2 官方车模", series: "AE2 系列", relativePath: "models/AE2.glb"),
-        Preset3DModel(id: "ae4", name: "AE4 / AE4i 官方车模", series: "AE4 系列", relativePath: "models/AE4.glb"),
-        Preset3DModel(id: "ae5", name: "AE5 / AE5i Pro 官方车模", series: "AE5 系列", relativePath: "models/AE5.glb"),
-        Preset3DModel(id: "ae6", name: "AE6+ 官方车模", series: "AE6 系列", relativePath: "models/AE6.glb"),
-        Preset3DModel(id: "ae8", name: "AE8 / AE8 S+ 官方车模", series: "AE8 系列", relativePath: "models/AE8.glb"),
-        Preset3DModel(id: "city", name: "C!TY PLAY / FUN 官方车模", series: "C!TY 系列", relativePath: "models/CITY.glb"),
-        Preset3DModel(id: "ez3", name: "EZ3i 官方车模", series: "EZ 系列", relativePath: "models/EZ3.glb"),
+    private static let catalogBases = [
+        "https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/",
+        "https://lswlc33.github.io/zeeho-3d-models/",
+        "https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/",
     ]
+
+    /// 从 zeeho-3d-models 三路镜像拉取真实 3D (pic3d.json) 或 2D (pic.json) 车模目录
+    static func fetchRepoCatalog(is3D: Bool) async -> [RepoModelEntry] {
+        let file = is3D ? "pic3d" : "pic"
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        let session = URLSession(configuration: cfg)
+
+        for base in catalogBases {
+            guard let url = URL(string: "\(base)models/\(file).json") else { continue }
+            do {
+                let (data, resp) = try await session.data(from: url)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rows = root["items"] as? [[String: Any]] else { continue }
+                let parsed: [RepoModelEntry] = rows.compactMap { row in
+                    guard let fname = JSONValue.string(row["file"]), !fname.isEmpty, !fname.contains("..") else { return nil }
+                    let label = JSONValue.string(row["name"] ?? row["title"] ?? row["model"])
+                        ?? fname.replacingOccurrences(of: ".glb", with: "").replacingOccurrences(of: ".png", with: "")
+                    let origin = JSONValue.string(row["origin"]) ?? ""
+                    return RepoModelEntry(id: "\(file):\(fname)", name: label, file: fname, origin: origin, is3D: is3D)
+                }
+                if !parsed.isEmpty {
+                    return parsed
+                }
+            } catch {
+                continue
+            }
+        }
+        return []
+    }
 
     static func viewerRootDirectory() throws -> URL {
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -79,7 +111,8 @@ enum Vehicle3DAssetManager {
     /// 解析或下载 GLB 到同源目录 `models/<hash>.glb`，返回相对路径 `models/<hash>.glb`
     static func stageModelToViewerRoot(
         preference: VehicleArtworkPreference,
-        official3dURL: String?
+        official3dURL: String?,
+        vehicleModelHint: String = "AE3"
     ) async throws -> String {
         let root = try ensureOfflineEngineStaged()
         let modelsDir = root.appendingPathComponent("models", isDirectory: true)
@@ -101,21 +134,29 @@ enum Vehicle3DAssetManager {
             }
         }
 
-        // 2. 确定远程 GLB URL 列表（预设 / 用户自定义 URL / 云端官方 vehiclePic3dUrl / AE3 Pro 默认预设）
+        // 2. 组装候选远程 GLB URL（用户选定的 zeeho-3d-models 文件 / 官方 vehiclePic3dUrl / 动态匹配 pic3d.json）
         var urlsToTry: [String] = []
         let custom = preference.custom3dUrlOrPreset.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let preset = presets.first(where: { $0.id == custom }) {
-            urlsToTry.append(preset.primaryURL)
-            urlsToTry.append(preset.fallbackURL)
+        if custom.hasPrefix("pic3d:") {
+            let fname = String(custom.dropFirst("pic3d:".count))
+            let entry = RepoModelEntry(id: custom, name: fname, file: fname, origin: "", is3D: true)
+            urlsToTry.append(contentsOf: entry.candidateURLs)
         } else if custom.lowercased().hasPrefix("https://") || custom.lowercased().hasPrefix("http://") {
             urlsToTry.append(custom)
         } else if let official = official3dURL?.trimmingCharacters(in: .whitespacesAndNewlines), !official.isEmpty {
             urlsToTry.append(official)
         }
-        // AE3 Pro 兜底官方预设
-        if let ae3 = presets.first {
-            urlsToTry.append(ae3.primaryURL)
-            urlsToTry.append(ae3.fallbackURL)
+
+        // 若还没有候选或官方地址不可用，从 zeeho-3d-models/models/pic3d.json 真实目录匹配当前车型
+        let catalog = await fetchRepoCatalog(is3D: true)
+        if !catalog.isEmpty {
+            let normHint = vehicleModelHint.uppercased().replacingOccurrences(of: " ", with: "")
+            let matched = catalog.first(where: { $0.name.uppercased().replacingOccurrences(of: " ", with: "").contains(normHint) })
+                ?? catalog.first(where: { $0.name.uppercased().contains("AE3") || $0.file.uppercased().contains("AE3") })
+                ?? catalog.first
+            if let matched {
+                urlsToTry.append(contentsOf: matched.candidateURLs)
+            }
         }
 
         let cfg = URLSessionConfiguration.default
@@ -450,7 +491,8 @@ struct VehicleHeroStageView: View {
             do {
                 let rel = try await Vehicle3DAssetManager.stageModelToViewerRoot(
                     preference: preference,
-                    official3dURL: vehicle.vehiclePic3dUrl
+                    official3dURL: vehicle.vehiclePic3dUrl,
+                    vehicleModelHint: vehicle.modelName
                 )
                 let root = try Vehicle3DAssetManager.writeHostHTML(
                     modelRelPath: rel,
@@ -500,12 +542,21 @@ struct VehicleHeroStageView: View {
     }
 }
 
-/// 3D 车模与车漆涂装个性化设置页
+/// 3D 车模与车漆涂装个性化设置页（动态读取 zeeho-3d-models 真实官方全系 3D 库 pic3d.json）
 struct VehicleArtworkSettingsView: View {
     @EnvironmentObject private var appState: NativeAppState
     @State private var draft = VehicleArtworkPreference()
+    @State private var repoCatalog: [Vehicle3DAssetManager.RepoModelEntry] = []
+    @State private var isLoadingCatalog = false
+    @State private var searchQuery = ""
     @State private var showGlbImporter = false
     @State private var pickedPhotoItem: PhotosPickerItem?
+
+    private var filteredCatalog: [Vehicle3DAssetManager.RepoModelEntry] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return repoCatalog }
+        return repoCatalog.filter { $0.name.lowercased().contains(q) || $0.file.lowercased().contains(q) }
+    }
 
     private let paintSwatches: [(name: String, hex: String)] = [
         ("原厂默认", ""),
@@ -538,7 +589,7 @@ struct VehicleArtworkSettingsView: View {
                 }
 
                 if draft.mode == .model3D {
-                    Section("极核 3D 车模库（zeeho-3d-models & 官方云端）") {
+                    Section("极核 3D 车模库（zeeho-3d-models 实时同步）") {
                         Button {
                             draft.custom3dUrlOrPreset = ""
                             draft.localGlbFilename = ""
@@ -553,25 +604,6 @@ struct VehicleArtworkSettingsView: View {
                             }
                         }
 
-                        ForEach(Vehicle3DAssetManager.presets) { preset in
-                            Button {
-                                draft.custom3dUrlOrPreset = preset.id
-                                draft.localGlbFilename = ""
-                                commit(for: vehicle.vinNo)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(preset.name).foregroundStyle(Color.primary)
-                                        Text(preset.series).font(.caption).foregroundStyle(Color.secondary)
-                                    }
-                                    Spacer()
-                                    if draft.custom3dUrlOrPreset == preset.id && draft.localGlbFilename.isEmpty {
-                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                            }
-                        }
-
                         Button {
                             showGlbImporter = true
                         } label: {
@@ -579,6 +611,40 @@ struct VehicleArtworkSettingsView: View {
                                 draft.localGlbFilename.isEmpty ? "从「文件」导入本地 .glb 车模" : "已导入本地模型：\(draft.localGlbFilename)",
                                 systemImage: "cube.transparent.fill"
                             )
+                        }
+
+                        TextField("筛选车型（如 AE3 / AE4 / AE5 / AE8）…", text: $searchQuery)
+
+                        if isLoadingCatalog && repoCatalog.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在从 zeeho-3d-models 加载官方车模目录…")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        } else if filteredCatalog.isEmpty {
+                            Text("暂未拉取到在线目录（可先自动使用云端官方车模或导入本地 .glb）")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        } else {
+                            ForEach(filteredCatalog.prefix(40)) { entry in
+                                Button {
+                                    draft.custom3dUrlOrPreset = entry.id
+                                    draft.localGlbFilename = ""
+                                    commit(for: vehicle.vinNo)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name).foregroundStyle(Color.primary)
+                                            Text(entry.file).font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
+                                        }
+                                        Spacer()
+                                        if draft.custom3dUrlOrPreset == entry.id && draft.localGlbFilename.isEmpty {
+                                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -644,6 +710,11 @@ struct VehicleArtworkSettingsView: View {
             if let v = appState.selectedVehicle {
                 draft = appState.artworkPreference(for: v.vinNo)
             }
+        }
+        .task {
+            isLoadingCatalog = true
+            repoCatalog = await Vehicle3DAssetManager.fetchRepoCatalog(is3D: true)
+            isLoadingCatalog = false
         }
         .onChange(of: draft.mode) { _, _ in
             if let v = appState.selectedVehicle { commit(for: v.vinNo) }

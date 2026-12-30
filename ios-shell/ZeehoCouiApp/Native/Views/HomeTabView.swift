@@ -53,6 +53,8 @@ struct HomeTabView: View {
 
                     remoteControlGrid(vehicle)
 
+                    homeDuoSummaryRow(vehicle)
+
                     quickInterconnectRow
 
                     parkingMapCard(vehicle)
@@ -439,9 +441,89 @@ struct HomeTabView: View {
     }
 
     private func tirePressureStrip(_ tire: TireStatus) -> some View {
-        HStack(spacing: 12) {
-            tireTile(title: "前轮胎压", bar: tire.frontBar, temp: tire.frontTempC)
-            tireTile(title: "后轮胎压", bar: tire.rearBar, temp: tire.rearTempC)
+        Button {
+            path.append(.tireDetail)
+        } label: {
+            HStack(spacing: 12) {
+                tireTile(title: "前轮胎压", bar: tire.frontBar, temp: tire.frontTempC)
+                tireTile(title: "后轮胎压", bar: tire.rearBar, temp: tire.rearTempC)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func homeDuoSummaryRow(_ vehicle: Vehicle) -> some View {
+        let factor = appState.rearTireSpec.factor
+        let todayKm = appState.rideSummary.todayMileageKm * factor
+        let todayMin = appState.rideSummary.todayMinutes
+        let recCount = batteryStore.records(for: vehicle.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: vehicle.ownerAccountId).count
+
+        return HStack(spacing: 10) {
+            Button {
+                appState.activeTabIndex = 1
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                            .foregroundStyle(.blue)
+                        Text("今日骑行")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.secondary)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(String(format: "%.1f", todayKm))
+                            .font(.title2.bold().monospacedDigit())
+                            .foregroundStyle(Color.primary)
+                        Text("km").font(.caption).foregroundStyle(Color.secondary)
+                    }
+                    Text(todayMin > 0 ? "骑行 \(todayMin) 分钟 · 极速 \(String(format: "%.0f", appState.rideSummary.todayMaxSpeedKph * factor)) km/h" : "点击查看本月完整骑行轨迹")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                path.append(.batteryHistory)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: "chart.xyaxis.line")
+                            .foregroundStyle(.green)
+                        Text("充放电台账")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.secondary)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text("\(recCount)")
+                            .font(.title2.bold().monospacedDigit())
+                            .foregroundStyle(Color.primary)
+                        Text("条采样").font(.caption).foregroundStyle(Color.secondary)
+                    }
+                    let svcText: String = {
+                        if let days = appState.vehicleServiceStatus.daysLeft {
+                            return "4G 服务剩余 \(days) 天"
+                        }
+                        return "查看电压/温度与充电历史"
+                    }()
+                    Text(svcText)
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 

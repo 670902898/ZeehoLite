@@ -653,7 +653,21 @@ struct BatteryParametersAndLedgerView: View {
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-                // 5. 清空参数按钮
+                // 5. 充放电台账与历史趋势入口 + 清空参数按钮
+                NavigationLink(value: NativeRoute.batteryHistory) {
+                    HStack {
+                        Label("查看充放电历史与电压/温度曲线", systemImage: "chart.xyaxis.line")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
                 Button(role: .destructive) {
                     showClearConfirm = true
                 } label: {

@@ -4,7 +4,11 @@ import SwiftUI
 enum NativeRoute: Hashable {
     case bmsDetail
     case batteryParameters
+    case batteryHistory
+    case tireDetail
     case artworkSettings
+    case meterWallpapers
+    case meterThemes
     case offscreenNavCast
     case screenMirrorCast
     case carPlayHost
@@ -327,8 +331,16 @@ struct NativeRootView: View {
             BmsHubAndDetailView()
         case .batteryParameters:
             BatteryParametersAndLedgerView()
+        case .batteryHistory:
+            BatteryHistoryAndTelemetryView()
+        case .tireDetail:
+            TireDetailAndSettingsView()
         case .artworkSettings:
             VehicleArtworkSettingsView()
+        case .meterWallpapers:
+            MeterWallpaperGalleryView()
+        case .meterThemes:
+            MeterThemeShopView()
         case .offscreenNavCast:
             OffscreenNavCastView()
         case .screenMirrorCast:

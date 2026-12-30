@@ -1,0 +1,886 @@
+import PhotosUI
+import SwiftUI
+import UIKit
+
+// MARK: - 1. 胎压监控详情、24h/7d 胎压温度曲线与云端报警上下限设置页
+
+struct TireDetailAndSettingsView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @State private var days7 = false
+    @State private var wheels: [TireWheelHistory] = []
+    @State private var thresholds: [Int: TireSensorThreshold] = [:]
+    @State private var isLoading = true
+    @State private var isSavingThreshold = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Picker("统计区间", selection: $days7) {
+                    Text("最近 24 小时").tag(false)
+                    Text("最近 7 天").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if isLoading && wheels.isEmpty {
+                    ProgressView("正在加载胎压实时数据与历史曲线…")
+                        .padding(.vertical, 40)
+                } else if wheels.isEmpty {
+                    ContentUnavailableView(
+                        "暂未读取到胎压传感器数据",
+                        systemImage: "tirepressure",
+                        description: Text("请确认车辆已选配并绑定内置/外置胎压传感器，下拉可重新刷新。")
+                    )
+                    .padding(.vertical, 40)
+                } else {
+                    ForEach(wheels) { wheel in
+                        wheelCard(wheel)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("胎压监控与曲线")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: days7) { await reload() }
+        .refreshable { await reload() }
+    }
+
+    private func wheelCard(_ wheel: TireWheelHistory) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "tirepressure")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                    Text(wheel.title)
+                        .font(.headline)
+                }
+                Spacer()
+                HStack(spacing: 12) {
+                    Text(wheel.pressureBar.map { String(format: "%.2f bar", $0) } ?? "-- bar")
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                    Text(wheel.tempC.map { String(format: "%.1f °C", $0) } ?? "-- °C")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            if !wheel.pressurePoints.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("胎压变化趋势 (bar)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        if let lo = wheel.pressurePoints.map(\.value).min(),
+                           let hi = wheel.pressurePoints.map(\.value).max() {
+                            Text(String(format: "%.2f – %.2f bar", lo, hi))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    SimpleLineChartCanvas(
+                        values: wheel.pressurePoints.map(\.value),
+                        color: .blue,
+                        fixedMin: 0.0,
+                        fixedMax: 3.5
+                    )
+                    .frame(height: 110)
+                }
+            }
+
+            if !wheel.tempPoints.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("胎温变化趋势 (°C)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        if let lo = wheel.tempPoints.map(\.value).min(),
+                           let hi = wheel.tempPoints.map(\.value).max() {
+                            Text(String(format: "%.1f – %.1f °C", lo, hi))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    SimpleLineChartCanvas(
+                        values: wheel.tempPoints.map(\.value),
+                        color: .orange,
+                        fixedMin: nil,
+                        fixedMax: nil
+                    )
+                    .frame(height: 96)
+                }
+            }
+
+            if let th = thresholds[wheel.position] {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("安全胎压报警区间")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%.1f – %.1f bar", th.safeMin, th.safeMax))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    HStack(spacing: 12) {
+                        Stepper(
+                            String(format: "下限 %.1f", th.safeMin),
+                            value: Binding(
+                                get: { thresholds[wheel.position]?.safeMin ?? th.safeMin },
+                                set: { newVal in
+                                    let clamped = min((thresholds[wheel.position]?.safeMax ?? th.safeMax) - 0.1, max(th.optionalMin, (newVal * 10).rounded() / 10))
+                                    thresholds[wheel.position]?.safeMin = clamped
+                                }
+                            ),
+                            in: th.optionalMin...max(th.optionalMin, th.safeMax - 0.1),
+                            step: 0.1
+                        )
+                        .font(.caption)
+                    }
+
+                    HStack(spacing: 12) {
+                        Stepper(
+                            String(format: "上限 %.1f", th.safeMax),
+                            value: Binding(
+                                get: { thresholds[wheel.position]?.safeMax ?? th.safeMax },
+                                set: { newVal in
+                                    let clamped = max((thresholds[wheel.position]?.safeMin ?? th.safeMin) + 0.1, min(th.optionalMax, (newVal * 10).rounded() / 10))
+                                    thresholds[wheel.position]?.safeMax = clamped
+                                }
+                            ),
+                            in: min(th.optionalMax, th.safeMin + 0.1)...th.optionalMax,
+                            step: 0.1
+                        )
+                        .font(.caption)
+                    }
+
+                    Button {
+                        saveThreshold(for: wheel.position)
+                    } label: {
+                        Text("保存\(wheel.title)报警阈值至云端")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isSavingThreshold)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func reload() async {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        let list = await ZeehoCloudClient.shared.fetchTireHistory(
+            vin: v.vinNo,
+            days7: days7,
+            builtIn: v.builtInTirePressure,
+            token: acc.token,
+            userId: acc.userId
+        )
+        wheels = list
+        for w in list {
+            if let sid = w.sensorId, !sid.isEmpty,
+               let th = await ZeehoCloudClient.shared.fetchTireSensorThreshold(sensorId: sid, token: acc.token, userId: acc.userId) {
+                thresholds[w.position] = th
+            }
+        }
+        isLoading = false
+    }
+
+    private func saveThreshold(for position: Int) {
+        guard let th = thresholds[position],
+              let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isSavingThreshold = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.saveTireSensorThreshold(
+                    sensorId: th.sensorId,
+                    minBar: th.safeMin,
+                    maxBar: th.safeMax,
+                    token: acc.token,
+                    userId: acc.userId
+                )
+                appState.showToast("胎压报警阈值已保存")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isSavingThreshold = false
+        }
+    }
+}
+
+// MARK: - 2. 电池充放电台账历史与电压/温度/SOC 趋势曲线页
+
+struct BatteryHistoryAndTelemetryView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @State private var rangeDays = 7
+
+    private var filteredRecords: [NativeBatteryRecord] {
+        guard let v = appState.selectedVehicle else { return [] }
+        let all = batteryStore.records(for: v.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
+        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(rangeDays) * 86_400_000
+        return all.filter { $0.t >= cutoff }.sorted { $0.t < $1.t }
+    }
+
+    private struct ChargeSessionRow: Identifiable {
+        let id: Int64
+        let startMs: Int64
+        let endMs: Int64
+        let startSoc: Double
+        let endSoc: Double
+        let peakPowerW: Double
+        var durationMinutes: Int { max(1, Int((endMs - startMs) / 60_000)) }
+        var deltaSoc: Double { max(0, endSoc - startSoc) }
+    }
+
+    private var chargeSessions: [ChargeSessionRow] {
+        let recs = filteredRecords
+        var sessions: [ChargeSessionRow] = []
+        var curStart: NativeBatteryRecord?
+        var curLast: NativeBatteryRecord?
+        var peakW: Double = 0
+
+        func flush() {
+            guard let s = curStart, let e = curLast, e.t > s.t, e.soc - s.soc >= 1.0 else {
+                curStart = nil; curLast = nil; peakW = 0; return
+            }
+            sessions.append(ChargeSessionRow(id: s.t, startMs: s.t, endMs: e.t, startSoc: s.soc, endSoc: e.soc, peakPowerW: peakW))
+            curStart = nil; curLast = nil; peakW = 0
+        }
+
+        for r in recs {
+            let isChg = r.chg == 1 || (r.a ?? 0) < -0.5 || (r.w ?? 0) < -25
+            if isChg {
+                if let last = curLast, r.t - last.t > 2 * 3_600_000 {
+                    flush()
+                }
+                if curStart == nil { curStart = r }
+                curLast = r
+                if let w = r.w { peakW = max(peakW, abs(w)) }
+            } else if curStart != nil {
+                flush()
+            }
+        }
+        flush()
+        return sessions.reversed()
+    }
+
+    var body: some View {
+        let recs = filteredRecords
+        let socValues = recs.map(\.soc)
+        let voltValues = recs.compactMap(\.v).filter { $0 > 10 && $0 < 200 }
+        let tempValues = recs.compactMap(\.temp).filter { $0 != 0 && (-40...120).contains($0) }
+
+        ScrollView {
+            VStack(spacing: 16) {
+                Picker("时间范围", selection: $rangeDays) {
+                    Text("24 小时").tag(1)
+                    Text("7 天").tag(7)
+                    Text("30 天").tag(30)
+                }
+                .pickerStyle(.segmented)
+
+                if recs.isEmpty {
+                    ContentUnavailableView(
+                        "暂无电池采样记录",
+                        systemImage: "chart.xyaxis.line",
+                        description: Text("App 前台刷新、连接蓝牙 BMS 或开启小组件后台采样后，会自动积累充放电与电压曲线。")
+                    )
+                    .padding(.vertical, 40)
+                } else {
+                    chartCard(
+                        title: "电量 (SOC %) 趋势",
+                        subtitle: String(format: "共 %d 个点 · %.0f%% – %.0f%%", recs.count, socValues.min() ?? 0, socValues.max() ?? 0),
+                        values: socValues,
+                        color: .green,
+                        fixedMin: 0,
+                        fixedMax: 100
+                    )
+
+                    if voltValues.count >= 2 {
+                        chartCard(
+                            title: "电池总压 (V) 趋势",
+                            subtitle: String(format: "%.2f V – %.2f V", voltValues.min() ?? 0, voltValues.max() ?? 0),
+                            values: voltValues,
+                            color: .blue,
+                            fixedMin: nil,
+                            fixedMax: nil
+                        )
+                    }
+
+                    if tempValues.count >= 2 {
+                        chartCard(
+                            title: "电池温度 (°C) 趋势",
+                            subtitle: String(format: "%.1f °C – %.1f °C", tempValues.min() ?? 0, tempValues.max() ?? 0),
+                            values: tempValues,
+                            color: .orange,
+                            fixedMin: nil,
+                            fixedMax: nil
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("近期充电会话记录（\(chargeSessions.count) 次）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                            .padding(.horizontal, 4)
+
+                        if chargeSessions.isEmpty {
+                            Text("当前区间内未检测到完整充电会话（需有 ≥1% 电量爬升采样）。")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(chargeSessions.prefix(20).enumerated()), id: \.element.id) { idx, row in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(Self.formatSpan(startMs: row.startMs, endMs: row.endMs))
+                                                .font(.subheadline.weight(.semibold))
+                                            Text(String(format: "充入 +%.0f%%（%.0f%% → %.0f%%）· 时长 %d min", row.deltaSoc, row.startSoc, row.endSoc, row.durationMinutes))
+                                                .font(.caption)
+                                                .foregroundStyle(Color.secondary)
+                                        }
+                                        Spacer()
+                                        if row.peakPowerW >= 20 {
+                                            Text(String(format: "%.0f W", row.peakPowerW))
+                                                .font(.caption.monospacedDigit().weight(.semibold))
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    .padding(14)
+                                    if idx < min(20, chargeSessions.count) - 1 {
+                                        Divider().padding(.leading, 14)
+                                    }
+                                }
+                            }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("最新遥测原始采样（近 20 条）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                            .padding(.horizontal, 4)
+
+                        VStack(spacing: 0) {
+                            let recent = Array(recs.suffix(20).reversed())
+                            ForEach(Array(recent.enumerated()), id: \.element.t) { idx, rec in
+                                HStack {
+                                    Text(Self.formatClock(rec.t))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(Color.secondary)
+                                    Spacer()
+                                    Text(String(format: "%.0f%%", rec.soc))
+                                        .font(.caption.bold())
+                                        .foregroundStyle(rec.chg == 1 ? .green : .primary)
+                                    if let v = rec.v {
+                                        Text(String(format: "%.2fV", v))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    if rec.odo > 0 {
+                                        Text(String(format: "%.1fkm", rec.odo))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                if idx < recent.count - 1 {
+                                    Divider().padding(.leading, 14)
+                                }
+                            }
+                        }
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("电池历史与曲线")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func chartCard(title: String, subtitle: String, values: [Double], color: Color, fixedMin: Double?, fixedMax: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(subtitle).font(.caption2).foregroundStyle(Color.secondary)
+            }
+            SimpleLineChartCanvas(values: values, color: color, fixedMin: fixedMin, fixedMax: fixedMax)
+                .frame(height: 120)
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private static func formatClock(_ ms: Int64) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MM-dd HH:mm"
+        return df.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+    }
+
+    private static func formatSpan(startMs: Int64, endMs: Int64) -> String {
+        let df1 = DateFormatter()
+        df1.locale = Locale(identifier: "en_US_POSIX")
+        df1.dateFormat = "MM-dd HH:mm"
+        let df2 = DateFormatter()
+        df2.locale = Locale(identifier: "en_US_POSIX")
+        df2.dateFormat = "HH:mm"
+        return "\(df1.string(from: Date(timeIntervalSince1970: Double(startMs) / 1000.0))) – \(df2.string(from: Date(timeIntervalSince1970: Double(endMs) / 1000.0)))"
+    }
+}
+
+/// 轻量折线趋势图 Canvas（零第三方图表依赖）
+struct SimpleLineChartCanvas: View {
+    let values: [Double]
+    let color: Color
+    let fixedMin: Double?
+    let fixedMax: Double?
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard values.count >= 2 else { return }
+            let rawLo = fixedMin ?? (values.min() ?? 0)
+            let rawHi = fixedMax ?? (values.max() ?? 1)
+            let span = max(0.01, rawHi - rawLo)
+            let padX: CGFloat = 6
+            let padY: CGFloat = 10
+            let w = max(1, size.width - padX * 2)
+            let h = max(1, size.height - padY * 2)
+
+            for g in [0.0, 0.5, 1.0] {
+                let y = padY + h * CGFloat(g)
+                var line = Path()
+                line.move(to: CGPoint(x: padX, y: y))
+                line.addLine(to: CGPoint(x: padX + w, y: y))
+                ctx.stroke(line, with: .color(Color.secondary.opacity(0.18)), lineWidth: 0.6)
+            }
+
+            var strokePath = Path()
+            var fillPath = Path()
+            for (i, v) in values.enumerated() {
+                let x = padX + w * CGFloat(i) / CGFloat(values.count - 1)
+                let norm = min(1.0, max(0.0, (v - rawLo) / span))
+                let y = padY + h * CGFloat(1.0 - norm)
+                if i == 0 {
+                    strokePath.move(to: CGPoint(x: x, y: y))
+                    fillPath.move(to: CGPoint(x: x, y: padY + h))
+                    fillPath.addLine(to: CGPoint(x: x, y: y))
+                } else {
+                    strokePath.addLine(to: CGPoint(x: x, y: y))
+                    fillPath.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+            fillPath.addLine(to: CGPoint(x: padX + w, y: padY + h))
+            fillPath.closeSubpath()
+
+            ctx.fill(fillPath, with: .color(color.opacity(0.14)))
+            ctx.stroke(strokePath, with: .color(color), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+// MARK: - 3. 仪表壁纸库（查看云端壁纸、相册选图压缩上传、一键下发仪表并轮询进度、删除）
+
+struct MeterWallpaperGalleryView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @State private var wallpapers: [MeterWallpaperItem] = []
+    @State private var isLoading = true
+    @State private var isBusy = false
+    @State private var applyProgressText = ""
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var pendingUploadData: Data?
+    @State private var uploadName = ""
+    @State private var showUploadNameAlert = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("上传新壁纸至极核云端")
+                            .font(.headline)
+                        Spacer()
+                        PhotosPicker(selection: $pickedItem, matching: .images) {
+                            Label("选择相册图片", systemImage: "photo.badge.plus")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                    }
+                    Text("自动按 16:9 仪表分辨率压缩为 JPG 上传（主页面 2 号槽），审核通过后即可通过 4G 网络下发至车机仪表。")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+
+                    if !applyProgressText.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(applyProgressText)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                if isLoading && wallpapers.isEmpty {
+                    ProgressView("正在读取车辆云端壁纸库…")
+                        .padding(.vertical, 36)
+                } else if wallpapers.isEmpty {
+                    ContentUnavailableView("暂无云端仪表壁纸", systemImage: "photo.on.rectangle", description: Text("点击上方「选择相册图片」上传您的第一张自定义仪表壁纸。"))
+                        .padding(.vertical, 36)
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                        ForEach(wallpapers) { wp in
+                            VStack(alignment: .leading, spacing: 8) {
+                                AsyncImage(url: URL(string: wp.thumbUrl)) { phase in
+                                    switch phase {
+                                    case .success(let img):
+                                        img.resizable().scaledToFill()
+                                    default:
+                                        Rectangle().fill(Color(.tertiarySystemFill))
+                                            .overlay(Image(systemName: "photo").foregroundStyle(Color.secondary))
+                                    }
+                                }
+                                .frame(height: 100)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                HStack {
+                                    Text(wp.name).font(.caption.weight(.semibold)).lineLimit(1)
+                                    Spacer()
+                                    if wp.isCurrent {
+                                        Text("使用中")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+
+                                Text(wp.statusText)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+
+                                HStack(spacing: 6) {
+                                    Button("应用到仪表") {
+                                        applyWallpaper(wp)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                    .disabled(!wp.canApply || isBusy)
+
+                                    Spacer()
+
+                                    Button(role: .destructive) {
+                                        deleteWallpaper(wp)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                    }
+                                    .disabled(isBusy)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("仪表壁纸库")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await reload() }
+        .refreshable { await reload() }
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            Task {
+                if let raw = try? await item.loadTransferable(type: Data.self),
+                   let img = UIImage(data: raw),
+                   let resized = Self.prepareMeterJPEG(img) {
+                    pendingUploadData = resized
+                    uploadName = "自定义壁纸"
+                    showUploadNameAlert = true
+                }
+                pickedItem = nil
+            }
+        }
+        .alert("上传壁纸命名", isPresented: $showUploadNameAlert) {
+            TextField("壁纸名称（1~15 字）", text: $uploadName)
+            Button("取消", role: .cancel) { pendingUploadData = nil }
+            Button("立即上传") {
+                if let data = pendingUploadData {
+                    pendingUploadData = nil
+                    uploadWallpaper(data: data, name: uploadName)
+                }
+            }
+        }
+    }
+
+    private func reload() async {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        wallpapers = await ZeehoCloudClient.shared.fetchMeterWallpapers(vin: v.vinNo, token: acc.token, userId: acc.userId)
+        isLoading = false
+    }
+
+    private func uploadWallpaper(data: Data, name: String) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isBusy = true
+        applyProgressText = "正在上传壁纸至云端…"
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.uploadMeterWallpaper(vin: v.vinNo, name: name, jpegData: data, token: acc.token, userId: acc.userId)
+                appState.showToast("壁纸已上传至云端，审核通过后可下发")
+                await reload()
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            applyProgressText = ""
+            isBusy = false
+        }
+    }
+
+    private func applyWallpaper(_ wp: MeterWallpaperItem) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isBusy = true
+        applyProgressText = "正在下发「\(wp.name)」至车机仪表…"
+        Task {
+            do {
+                let recId = try await ZeehoCloudClient.shared.applyMeterWallpaper(vin: v.vinNo, wallpaperId: wp.id, token: acc.token, userId: acc.userId)
+                if let recId, !recId.isEmpty {
+                    for _ in 0..<20 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        let (pct, st) = await ZeehoCloudClient.shared.pollWallpaperProgress(recordId: recId, token: acc.token, userId: acc.userId)
+                        applyProgressText = "下发进度 \(pct)%（状态 \(st.isEmpty ? "同步中" : st)）"
+                        if pct >= 100 || st == "2" || st.lowercased().contains("success") { break }
+                    }
+                }
+                appState.showToast("仪表壁纸下发指令已送达")
+                await reload()
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            applyProgressText = ""
+            isBusy = false
+        }
+    }
+
+    private func deleteWallpaper(_ wp: MeterWallpaperItem) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isBusy = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.deleteMeterWallpaper(wallpaperId: wp.id, token: acc.token, userId: acc.userId)
+                appState.showToast("已删除壁纸「\(wp.name)」")
+                await reload()
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
+    private static func prepareMeterJPEG(_ image: UIImage) -> Data? {
+        let targetSize = CGSize(width: 1280, height: 720)
+        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let rendered = renderer.image { _ in
+            let scale = max(targetSize.width / max(1, image.size.width), targetSize.height / max(1, image.size.height))
+            let drawW = image.size.width * scale
+            let drawH = image.size.height * scale
+            let origin = CGPoint(x: (targetSize.width - drawW) / 2, y: (targetSize.height - drawH) / 2)
+            image.draw(in: CGRect(origin: origin, size: CGSize(width: drawW, height: drawH)))
+        }
+        return rendered.jpegData(compressionQuality: 0.82)
+    }
+}
+
+// MARK: - 4. 官方仪表主题商城页（分页预览、我的已购主题、一键下发仪表 useScope=1 与恢复默认主题）
+
+struct MeterThemeShopView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @State private var onlyPurchased = false
+    @State private var themes: [MeterThemeItem] = []
+    @State private var isLoading = true
+    @State private var isApplying = false
+    @State private var progressText = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Picker("分类", selection: $onlyPurchased) {
+                    Text("官方仪表主题商城").tag(false)
+                    Text("我的已购主题").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if !progressText.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(progressText).font(.caption).foregroundStyle(Color.accentColor)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                }
+
+                if isLoading && themes.isEmpty {
+                    ProgressView("正在加载官方仪表主题…")
+                        .padding(.vertical, 40)
+                } else if themes.isEmpty {
+                    ContentUnavailableView(
+                        onlyPurchased ? "暂无已购仪表主题" : "当前车型暂未返回仪表主题列表",
+                        systemImage: "paintbrush.pointed",
+                        description: Text("仅 3.0 新仪表（C-link OS）支持在线下发仪表主题。")
+                    )
+                    .padding(.vertical, 40)
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                        ForEach(themes) { theme in
+                            VStack(alignment: .leading, spacing: 8) {
+                                AsyncImage(url: URL(string: theme.coverUrl)) { phase in
+                                    switch phase {
+                                    case .success(let img):
+                                        img.resizable().scaledToFill()
+                                    default:
+                                        Rectangle().fill(Color(.tertiarySystemFill))
+                                            .overlay(Image(systemName: "paintbrush").foregroundStyle(Color.secondary))
+                                    }
+                                }
+                                .frame(height: 105)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                Text(theme.name)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+
+                                HStack {
+                                    Text(theme.isInUse ? "使用中" : (theme.isPurchased ? "已拥有" : theme.priceText))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(theme.isInUse ? .green : (theme.canApply ? Color.accentColor : .orange))
+                                    Spacer()
+                                    if theme.canApply {
+                                        Button("应用") {
+                                            applyTheme(id: theme.id, name: theme.name)
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                        .disabled(isApplying || theme.isInUse)
+                                    } else {
+                                        Text("仅预览")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("仪表主题商城")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("恢复默认") {
+                    applyTheme(id: 0, name: "默认仪表主题")
+                }
+                .font(.caption)
+                .disabled(isApplying)
+            }
+        }
+        .task(id: onlyPurchased) { await reload() }
+        .refreshable { await reload() }
+    }
+
+    private func reload() async {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        themes = await ZeehoCloudClient.shared.fetchMeterThemeShop(
+            vin: v.vinNo,
+            pageNum: 1,
+            onlyPurchased: onlyPurchased,
+            token: acc.token,
+            userId: acc.userId
+        )
+        isLoading = false
+    }
+
+    private func applyTheme(id: Int64, name: String) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isApplying = true
+        progressText = "正在下发「\(name)」至仪表…"
+        Task {
+            do {
+                let recId = try await ZeehoCloudClient.shared.applyMeterTheme(vin: v.vinNo, themeId: id, token: acc.token, userId: acc.userId)
+                if let recId, !recId.isEmpty {
+                    for _ in 0..<25 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        let (pct, st) = await ZeehoCloudClient.shared.pollThemeProgress(recordId: recId, token: acc.token, userId: acc.userId)
+                        progressText = "仪表同步进度 \(pct)%（\(st.isEmpty ? "下发中" : st)）"
+                        if pct >= 100 || st == "2" || st.lowercased().contains("success") { break }
+                    }
+                }
+                appState.showToast("已下发「\(name)」至仪表")
+                await reload()
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            progressText = ""
+            isApplying = false
+        }
+    }
+}

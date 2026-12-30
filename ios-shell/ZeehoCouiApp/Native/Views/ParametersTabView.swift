@@ -1,26 +1,58 @@
 import SwiftUI
 
-/// Tab 2：AE3 Pro 车辆参数页（涵盖动能回收、eTCS、坡道辅助、座垫/边撑感应、感应距离、M1/M2 自定义驾驶模式、NFC 卡片、车辆共享与后轮胎径修正）
+/// Tab 2：车辆参数全量页（100% 对齐原版 0.26.8 协议目录、能力表过滤、滑块/双写/动态功率档位、自定义模式 M1/M2 10 段曲线、胎压/壁纸/主题/音效/NFC/共享入口）
 struct ParametersTabView: View {
     @EnvironmentObject private var appState: NativeAppState
     @Binding var path: [NativeRoute]
 
     @State private var searchText = ""
+    @State private var showUnsupported = false
     @State private var pendingValues: [String: String] = [:]
+    @State private var sliderDrafts: [String: Double] = [:]
+
+    private var catalogGroups: [VehicleSettingGroup] {
+        VehicleSettingGroup.catalog(
+            inductiveGen: appState.selectedVehicle?.inductiveGeneration ?? 3,
+            chargePowerOptions: appState.chargePowerOptions
+        )
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                // 搜索框
+                // 搜索框 + 能力表过滤开关
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Color.secondary)
-                    TextField("搜索 AE3 Pro 参数项…", text: $searchText)
+                    TextField("搜索全部车辆参数项…", text: $searchText)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Color.secondary)
+                        }
+                    }
                 }
                 .padding(12)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 if searchText.isEmpty {
                     advancedFeatureGrid
+                }
+
+                if appState.vehicleCapabilities.hasLoaded {
+                    HStack {
+                        Text("已根据当前车辆能力表自动匹配可写项")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Button(showUnsupported ? "仅看本车支持" : "显示全部协议项") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showUnsupported.toggle()
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 4)
                 }
 
                 ForEach(filteredGroups) { group in
@@ -32,7 +64,8 @@ struct ParametersTabView: View {
 
                         VStack(spacing: 0) {
                             ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
-                                settingRow(item)
+                                let supported = appState.vehicleCapabilities.isSupported(item.capabilityCodes)
+                                settingRow(item, isSupported: supported != false)
                                 if idx < group.items.count - 1 {
                                     Divider().padding(.leading, 48)
                                 }
@@ -53,7 +86,7 @@ struct ParametersTabView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("车辆参数")
         .onAppear {
-            if appState.vehicleSettingsMap.isEmpty {
+            if appState.vehicleSettingsMap.isEmpty || !appState.vehicleCapabilities.hasLoaded {
                 Task { await appState.reloadVehicleSettings() }
             }
         }
@@ -64,10 +97,13 @@ struct ParametersTabView: View {
 
     private var filteredGroups: [VehicleSettingGroup] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return VehicleSettingGroup.catalog }
-        return VehicleSettingGroup.catalog.compactMap { grp in
-            let matches = grp.items.filter {
-                $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q)
+        let caps = appState.vehicleCapabilities
+        return catalogGroups.compactMap { grp in
+            let matches = grp.items.filter { item in
+                let textMatch = q.isEmpty || item.title.lowercased().contains(q) || item.subtitle.lowercased().contains(q)
+                guard textMatch else { return false }
+                if !q.isEmpty || showUnsupported || !caps.hasLoaded { return true }
+                return caps.isSupported(item.capabilityCodes) != false
             }
             return matches.isEmpty ? nil : VehicleSettingGroup(title: grp.title, items: matches)
         }
@@ -75,17 +111,29 @@ struct ParametersTabView: View {
 
     private var advancedFeatureGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            navCard(title: "自定义模式 M1/M2", subtitle: "极速·油门·回充·扭矩", icon: "dial.high.fill", tint: .orange) {
+            navCard(title: "驾驶模式 M1/M2", subtitle: "三档极速·十段功率曲线", icon: "dial.high.fill", tint: .orange) {
                 path.append(.customModes)
             }
-            navCard(title: "NFC 钥匙卡", subtitle: "查看与重命名卡片", icon: "wave.3.right.circle.fill", tint: .blue) {
+            navCard(title: "胎压曲线与阈值", subtitle: "24h/7d 统计·报警上下限", icon: "tirepressure", tint: .cyan) {
+                path.append(.tireDetail)
+            }
+            navCard(title: "仪表壁纸库", subtitle: "相册裁切上传·下发仪表", icon: "photo.on.rectangle.angled", tint: .pink) {
+                path.append(.meterWallpapers)
+            }
+            navCard(title: "仪表主题商城", subtitle: "官方表盘主题·一键应用", icon: "paintbrush.pointed.fill", tint: .indigo) {
+                path.append(.meterThemes)
+            }
+            navCard(title: "云端自定义音效", subtitle: "4 槽位配置·市场与 BLE2", icon: "music.quarternote.3", tint: .red) {
+                path.append(.audioMarket)
+            }
+            navCard(title: "电池参数与台账", subtitle: "续航自学习·充放电历史", icon: "bolt.batteryblock.fill", tint: .purple) {
+                path.append(.batteryParameters)
+            }
+            navCard(title: "NFC 钥匙卡", subtitle: "查看已录卡片与改名", icon: "wave.3.right.circle.fill", tint: .blue) {
                 path.append(.nfcCards)
             }
             navCard(title: "车辆共享成员", subtitle: "授权家人朋友用车", icon: "person.2.circle.fill", tint: .green) {
                 path.append(.vehicleShare)
-            }
-            navCard(title: "电池参数校准", subtitle: "Z-Link 续航与充电", icon: "bolt.batteryblock.fill", tint: .purple) {
-                path.append(.batteryParameters)
             }
         }
     }
@@ -107,60 +155,108 @@ struct ParametersTabView: View {
     }
 
     @ViewBuilder
-    private func settingRow(_ item: VehicleSettingItem) -> some View {
+    private func settingRow(_ item: VehicleSettingItem, isSupported: Bool) -> some View {
         let curVal = readValue(for: item)
-        HStack(spacing: 12) {
-            Image(systemName: item.icon)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 30)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isSupported ? Color.accentColor : Color.secondary)
+                    .frame(width: 30)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).font(.body)
-                Text(item.subtitle).font(.caption2).foregroundStyle(Color.secondary)
-            }
-
-            Spacer()
-
-            switch item.kind {
-            case .toggle:
-                Toggle("", isOn: Binding(
-                    get: { curVal == "1" || curVal.lowercased() == "true" },
-                    set: { newBool in
-                        writeSetting(item: item, newValue: newBool ? "1" : "0")
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.title).font(.body)
+                        if !isSupported {
+                            Text("能力表未开放")
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                                .foregroundStyle(Color.secondary)
+                        }
                     }
-                ))
-                .labelsHidden()
+                    Text(item.subtitle).font(.caption2).foregroundStyle(Color.secondary)
+                }
 
-            case .select(let options):
-                Menu {
-                    ForEach(options) { opt in
-                        Button {
-                            writeSetting(item: item, newValue: opt.value)
-                        } label: {
-                            HStack {
-                                Text(opt.label)
-                                if curVal == opt.value {
-                                    Image(systemName: "checkmark")
+                Spacer()
+
+                switch item.kind {
+                case .toggle:
+                    Toggle("", isOn: Binding(
+                        get: { curVal == "1" || curVal.lowercased() == "true" },
+                        set: { newBool in
+                            writeSetting(item: item, newValue: newBool ? "1" : "0")
+                        }
+                    ))
+                    .labelsHidden()
+                    .disabled(!isSupported)
+
+                case .select(let options):
+                    Menu {
+                        ForEach(options) { opt in
+                            Button {
+                                writeSetting(item: item, newValue: opt.value)
+                            } label: {
+                                HStack {
+                                    Text(opt.label)
+                                    if curVal == opt.value {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(options.first(where: { $0.value == curVal })?.label ?? (curVal.isEmpty ? "未读" : curVal))
+                                .font(.subheadline)
+                                .foregroundStyle(isSupported ? Color.accentColor : Color.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background((isSupported ? Color.accentColor : Color.secondary).opacity(0.10), in: Capsule())
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(options.first(where: { $0.value == curVal })?.label ?? (curVal.isEmpty ? "默认" : curVal))
-                            .font(.subheadline)
-                            .foregroundStyle(Color.accentColor)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.10), in: Capsule())
+                    .disabled(!isSupported)
+
+                case .slider(let minV, let maxV, _, let unit):
+                    let shown = Int((sliderDrafts[item.key] ?? Double(curVal) ?? Double(minV)).rounded())
+                    Text("\(min(maxV, max(minV, shown)))\(unit)")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+
+                case .readOnly(let unit):
+                    Text(curVal.isEmpty ? "--" : "\(curVal) \(unit)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
                 }
             }
+
+            if case .slider(let minV, let maxV, let stepV, _) = item.kind {
+                let currentDouble = sliderDrafts[item.key] ?? Double(curVal) ?? Double(minV)
+                Slider(
+                    value: Binding(
+                        get: { min(Double(maxV), max(Double(minV), currentDouble)) },
+                        set: { sliderDrafts[item.key] = $0 }
+                    ),
+                    in: Double(minV)...Double(maxV),
+                    step: Double(stepV),
+                    onEditingChanged: { editing in
+                        if !editing, let val = sliderDrafts[item.key] {
+                            let snapped = Int((val / Double(stepV)).rounded()) * stepV
+                            let clamped = min(maxV, max(minV, snapped))
+                            sliderDrafts.removeValue(forKey: item.key)
+                            writeSetting(item: item, newValue: "\(clamped)")
+                        }
+                    }
+                )
+                .disabled(!isSupported)
+                .padding(.leading, 42)
+            }
         }
+        .opacity(isSupported ? 1.0 : 0.55)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
     }
@@ -189,21 +285,33 @@ struct ParametersTabView: View {
 
     private func readValue(for item: VehicleSettingItem) -> String {
         if let pending = pendingValues[item.key] { return pending }
+        if let gate = item.gateKey {
+            let gVal = lookupMap(gate).lowercased()
+            if gVal == "0" || gVal == "false" { return "0" }
+            if gVal != "1" && gVal != "true" { return "" }
+        }
         for k in item.readKeys {
-            if k.contains(".") {
-                let parts = k.split(separator: ".").map(String.init)
-                if parts.count == 2,
-                   let sub = appState.vehicleSettingsMap[parts[0]] as? [String: Any],
-                   let v = JSONValue.string(sub[parts[1]]) {
-                    return v
-                }
-            } else if let v = JSONValue.string(appState.vehicleSettingsMap[k]) {
+            let v = lookupMap(k)
+            if !v.isEmpty {
                 if v == "true" { return "1" }
                 if v == "false" { return "0" }
                 return v
             }
         }
         return ""
+    }
+
+    private func lookupMap(_ keyPath: String) -> String {
+        if keyPath.contains(".") {
+            let parts = keyPath.split(separator: ".").map(String.init)
+            if parts.count == 2,
+               let sub = appState.vehicleSettingsMap[parts[0]] as? [String: Any],
+               let v = JSONValue.string(sub[parts[1]]) {
+                return v
+            }
+            return ""
+        }
+        return JSONValue.string(appState.vehicleSettingsMap[keyPath]) ?? ""
     }
 
     private func writeSetting(item: VehicleSettingItem, newValue: String) {
@@ -214,11 +322,16 @@ struct ParametersTabView: View {
         Task {
             do {
                 try await ZeehoCloudClient.shared.updateVehicleSetting(
-                    vin: vehicle.vinNo, item: item, value: newValue, token: acc.token, userId: acc.userId
+                    vin: vehicle.vinNo,
+                    item: item,
+                    value: newValue,
+                    beforeSettings: appState.vehicleSettingsMap,
+                    token: acc.token,
+                    userId: acc.userId
                 )
                 await appState.reloadVehicleSettings()
                 pendingValues.removeValue(forKey: item.key)
-                appState.showToast("\(item.title) 已更新")
+                appState.showToast("\(item.title) 已下发并回读确认")
             } catch {
                 if let prev { pendingValues[item.key] = prev } else { pendingValues.removeValue(forKey: item.key) }
                 appState.showToast(error.localizedDescription)
@@ -227,92 +340,362 @@ struct ParametersTabView: View {
     }
 }
 
-/// 自定义驾驶模式（M1 / M2）编辑页
+// MARK: - 100% 还原原版 0.26.8 自定义驾驶模式页（六模式启停、三档极速、M1/M2 十段油门功率曲线编辑器）
+
 struct CustomDrivingModesView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @State private var modes: [CustomDrivingModeProfile] = [.defaultM1, .defaultM2]
+    @State private var modes: [DrivingModeItem] = []
+    @State private var isLoading = true
     @State private var isSaving = false
+    @State private var editingCustomMode: DrivingModeCode?
 
     var body: some View {
         List {
-            ForEach($modes) { $mode in
-                Section(mode.name) {
-                    Toggle("启用该自定义模式", isOn: $mode.enabled)
+            if isLoading && modes.isEmpty {
+                ProgressView("正在读取车辆驾驶模式与极速配置…")
+            } else {
+                Section {
+                    ForEach(modes) { item in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.mode.isCustom ? (item.param?.modeName ?? item.mode.displayName) : item.mode.displayName)
+                                        .font(.headline)
+                                    if item.mode.isCustom, let p = item.param {
+                                        Text("极速 \(p.maxSpeed) km/h · 回充 \(p.energyRecLevel) 档 · 灵敏度 \(throttleLabel(p.throttleSen))")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.secondary)
+                                    } else if let spd = item.modeMaxSpeed {
+                                        Text("当前档位极速：\(spd == 999 ? "无限制" : "\(spd) km/h")")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if item.mode.isToggleable {
+                                    Toggle("", isOn: Binding(
+                                        get: { item.enabled },
+                                        set: { toggleMode(item, target: $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .disabled(isSaving)
+                                } else {
+                                    Text("常驻")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                }
+                            }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("最高限速")
-                            Spacer()
-                            Text("\(mode.maxSpeedKph) km/h").fontWeight(.semibold).foregroundStyle(Color.accentColor)
+                            // ECO / STREET / SPORT 三档独立极速调节（commond 63 + rideModel）
+                            if let curSpd = item.modeMaxSpeed, item.mode.rideModelWire != nil {
+                                let range = speedRange(for: item.mode, current: curSpd)
+                                HStack(spacing: 10) {
+                                    Text("极速")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                    Menu {
+                                        ForEach(Array(range), id: \.self) { v in
+                                            Button("\(v) km/h") {
+                                                saveStandardSpeed(mode: item.mode, speed: v)
+                                            }
+                                        }
+                                        if item.mode == .sport {
+                                            Button("无限制 (999)") {
+                                                saveStandardSpeed(mode: item.mode, speed: 999)
+                                            }
+                                        }
+                                    } label: {
+                                        Text(curSpd == 999 ? "无限制" : "\(curSpd) km/h")
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    }
+                                    Spacer()
+                                }
+                            }
+
+                            if item.mode.isCustom {
+                                Button {
+                                    editingCustomMode = item.mode
+                                } label: {
+                                    Label("编辑 10 段油门功率曲线与电控参数", systemImage: "waveform.path.ecg")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
-                        Slider(
-                            value: Binding(
-                                get: { Double(mode.maxSpeedKph) },
-                                set: { mode.maxSpeedKph = Int($0.rounded()) }
-                            ),
-                            in: 25...110,
-                            step: 1
-                        )
+                        .padding(.vertical, 4)
                     }
-
-                    Picker("油门响应灵敏度", selection: $mode.throttleResponse) {
-                        Text("柔和").tag(1)
-                        Text("标准").tag(2)
-                        Text("狂暴运动").tag(3)
-                    }
-
-                    Picker("松把动能回收", selection: $mode.energyRecovery) {
-                        Text("关闭").tag(0)
-                        Text("标准").tag(1)
-                        Text("增强").tag(2)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("峰值扭矩输出比例")
-                            Spacer()
-                            Text("\(mode.torquePercent)%").fontWeight(.semibold).foregroundStyle(Color.accentColor)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { Double(mode.torquePercent) },
-                                set: { mode.torquePercent = Int($0.rounded()) }
-                            ),
-                            in: 40...100,
-                            step: 5
-                        )
-                    }
-
-                    Button {
-                        saveMode(mode)
-                    } label: {
-                        Text("保存并下发 \(mode.name)")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .disabled(isSaving)
+                } header: {
+                    Text("车辆驾驶模式（至少启用 1 个，最多启用 5 个）")
                 }
             }
         }
         .navigationTitle("自定义驾驶模式")
-        .onAppear {
-            modes = appState.customModes.isEmpty ? [.defaultM1, .defaultM2] : appState.customModes
+        .task { await reload() }
+        .refreshable { await reload() }
+        .sheet(item: $editingCustomMode) { modeCode in
+            if let item = modes.first(where: { $0.mode == modeCode }) {
+                CustomModeCurveEditorSheet(
+                    item: item,
+                    speedMin: appState.vehicleCapabilities.customSpeedMin,
+                    speedMax: appState.vehicleCapabilities.customSpeedMax
+                ) { editedParam in
+                    saveCustomParam(item: item, param: editedParam)
+                }
+            }
         }
     }
 
-    private func saveMode(_ profile: CustomDrivingModeProfile) {
+    private func reload() async {
+        isLoading = true
+        await appState.reloadVehicleSettings()
+        if !appState.drivingModes.isEmpty {
+            modes = appState.drivingModes
+        } else {
+            // 仅在接口未返回数组时给出默认占位展示
+            modes = [
+                DrivingModeItem(serverId: nil, mode: .assist, enabled: true, switchReported: false, param: nil, modeMaxSpeed: nil),
+                DrivingModeItem(serverId: nil, mode: .eco, enabled: true, switchReported: true, param: nil, modeMaxSpeed: JSONValue.int(appState.vehicleSettingsMap["ecoMaxSpeed"])),
+                DrivingModeItem(serverId: nil, mode: .street, enabled: true, switchReported: true, param: nil, modeMaxSpeed: JSONValue.int(appState.vehicleSettingsMap["streetMaxSpeed"])),
+                DrivingModeItem(serverId: nil, mode: .sport, enabled: true, switchReported: true, param: nil, modeMaxSpeed: JSONValue.int(appState.vehicleSettingsMap["sportMaxSpeed"])),
+                DrivingModeItem(serverId: nil, mode: .customM1, enabled: true, switchReported: true, param: .defaultParam(for: .customM1), modeMaxSpeed: nil),
+                DrivingModeItem(serverId: nil, mode: .customM2, enabled: false, switchReported: true, param: .defaultParam(for: .customM2), modeMaxSpeed: nil),
+            ]
+        }
+        isLoading = false
+    }
+
+    private func toggleMode(_ item: DrivingModeItem, target: Bool) {
+        let enabledCount = modes.filter { $0.mode.isToggleable && $0.enabled }.count
+        if !target && enabledCount <= 1 {
+            appState.showToast("至少需要保留 1 个开启的驾驶模式")
+            return
+        }
+        if target && enabledCount >= 5 {
+            appState.showToast("最多同时开启 5 个驾驶模式")
+            return
+        }
         guard let v = appState.selectedVehicle,
               let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
         isSaving = true
         Task {
             do {
-                try await ZeehoCloudClient.shared.saveCustomDrivingMode(vin: v.vinNo, profile: profile, token: acc.token, userId: acc.userId)
-                await appState.reloadVehicleSettings()
-                appState.showToast("\(profile.name) 已下发至车机")
+                try await ZeehoCloudClient.shared.setDrivingModeEnabled(vin: v.vinNo, item: item, enabled: target, token: acc.token, userId: acc.userId)
+                await reload()
+                appState.showToast("\(item.mode.displayName) 已\(target ? "开启" : "关闭")")
             } catch {
                 appState.showToast(error.localizedDescription)
             }
             isSaving = false
+        }
+    }
+
+    private func saveStandardSpeed(mode: DrivingModeCode, speed: Int) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isSaving = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.setStandardModeMaxSpeed(vin: v.vinNo, mode: mode, speed: speed, token: acc.token, userId: acc.userId)
+                await reload()
+                appState.showToast("\(mode.displayName) 极速已更新为 \(speed == 999 ? "无限制" : "\(speed) km/h")")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isSaving = false
+        }
+    }
+
+    private func saveCustomParam(item: DrivingModeItem, param: CustomDriveModeParam) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isSaving = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.saveCustomDrivingModeSetting(vin: v.vinNo, item: item, editedParam: param, token: acc.token, userId: acc.userId)
+                await reload()
+                appState.showToast("\(param.modeName) 曲线与参数已下发至车机")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isSaving = false
+        }
+    }
+
+    private func speedRange(for mode: DrivingModeCode, current: Int) -> ClosedRange<Int> {
+        if let cap = appState.vehicleCapabilities.modeSpeedRanges[mode.rawValue] {
+            return cap
+        }
+        switch mode {
+        case .eco: return min(15, current)...max(49, current)
+        case .street: return min(35, current)...max(65, current)
+        case .sport: return min(40, current)...max(86, current)
+        default: return 15...90
+        }
+    }
+
+    private func throttleLabel(_ val: Int) -> String {
+        switch val {
+        case 1: return "柔和"
+        case 5: return "运动"
+        default: return "标准"
+        }
+    }
+}
+
+/// M1 / M2 十段油门功率曲线编辑器 Sheet
+private struct CustomModeCurveEditorSheet: View {
+    let item: DrivingModeItem
+    let speedMin: Int
+    let speedMax: Int
+    let onSave: (CustomDriveModeParam) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var param: CustomDriveModeParam
+
+    init(item: DrivingModeItem, speedMin: Int, speedMax: Int, onSave: @escaping (CustomDriveModeParam) -> Void) {
+        self.item = item
+        self.speedMin = speedMin
+        self.speedMax = max(speedMin + 5, speedMax)
+        self.onSave = onSave
+        _param = State(initialValue: item.param ?? CustomDriveModeParam.defaultParam(for: item.mode))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本参数") {
+                    TextField("模式名称（最多 16 字）", text: $param.modeName)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("最高限速")
+                            Spacer()
+                            Text("\(param.maxSpeed) km/h").fontWeight(.semibold).foregroundStyle(Color.accentColor)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(min(speedMax, max(speedMin, param.maxSpeed))) },
+                                set: { param.maxSpeed = Int($0.rounded()) }
+                            ),
+                            in: Double(speedMin)...Double(speedMax),
+                            step: 1
+                        )
+                    }
+
+                    Picker("油门响应灵敏度", selection: $param.throttleSen) {
+                        Text("柔和 (1)").tag(1)
+                        Text("标准 (3)").tag(3)
+                        Text("运动 (5)").tag(5)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("动能回收强度", selection: $param.energyRecLevel) {
+                        Text("关 (0)").tag(0)
+                        Text("1 档").tag(1)
+                        Text("2 档").tag(2)
+                        Text("3 档").tag(3)
+                        Text("强 (4)").tag(4)
+                    }
+
+                    Toggle("电子刹车辅助", isOn: Binding(get: { param.eleBrake == 1 }, set: { param.eleBrake = $0 ? 1 : 0 }))
+                    Toggle("eTCS 牵引力控制", isOn: Binding(get: { param.eleTcs == 1 }, set: { param.eleTcs = $0 ? 1 : 0 }))
+                }
+
+                Section {
+                    // 实时 10 段功率曲线 Canvas（单调递增约束，同原版 CustomDriveModePolicy）
+                    Canvas { ctx, size in
+                        let pad: CGFloat = 16
+                        let w = max(1, size.width - pad * 2)
+                        let h = max(1, size.height - pad * 2)
+
+                        // 网格线
+                        for step in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            let y = pad + h * (1 - step)
+                            var g = Path()
+                            g.move(to: CGPoint(x: pad, y: y))
+                            g.addLine(to: CGPoint(x: pad + w, y: y))
+                            ctx.stroke(g, with: .color(Color.secondary.opacity(0.18)), lineWidth: 0.7)
+                        }
+
+                        var path = Path()
+                        for (idx, pt) in param.powerCurve.enumerated() {
+                            let x = pad + w * CGFloat(idx) / 9.0
+                            let y = pad + h * (1.0 - CGFloat(pt.output) / 100.0)
+                            if idx == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+                        }
+                        ctx.stroke(path, with: .color(.orange), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+
+                        for (idx, pt) in param.powerCurve.enumerated() {
+                            let x = pad + w * CGFloat(idx) / 9.0
+                            let y = pad + h * (1.0 - CGFloat(pt.output) / 100.0)
+                            ctx.fill(Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8)), with: .color(.orange))
+                        }
+                    }
+                    .frame(height: 150)
+
+                    HStack(spacing: 8) {
+                        Button("线性标准") {
+                            param.powerCurve = CustomDriveModeParam.defaultLinearCurve()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("前段激进") {
+                            let vals = [20, 40, 60, 80, 90, 100, 100, 100, 100, 100]
+                            param.powerCurve = vals.enumerated().map { PowerCurvePoint(throttle: $0 + 1, output: $1) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("柔顺节能") {
+                            let vals = [10, 10, 20, 30, 40, 50, 60, 70, 80, 100]
+                            param.powerCurve = vals.enumerated().map { PowerCurvePoint(throttle: $0 + 1, output: $1) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ForEach(0..<min(10, param.powerCurve.count), id: \.self) { idx in
+                        HStack {
+                            Text("开度 \((idx + 1) * 10)%")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 68, alignment: .leading)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(param.powerCurve[idx].output) },
+                                    set: { param.updateCurvePoint(index: idx, rawOutput: Int($0.rounded())) }
+                                ),
+                                in: 0...100,
+                                step: 10
+                            )
+                            Text("\(param.powerCurve[idx].output)%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                } header: {
+                    Text("十段油门功率曲线（单调递增，10% 步进）")
+                }
+            }
+            .navigationTitle("编辑 \(param.modeName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("下发保存") {
+                        onSave(param)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
         }
     }
 }
@@ -354,7 +737,7 @@ struct NfcCardsManagementView: View {
         .navigationTitle("NFC 钥匙卡")
         .task { await reload() }
         .alert("重命名 NFC 卡片", isPresented: Binding(get: { renamingCard != nil }, set: { if !$0 { renamingCard = nil } })) {
-            TextField("卡片名称", text: $newCardName)
+            TextField("卡片名称（1~20 字）", text: $newCardName)
             Button("取消", role: .cancel) { renamingCard = nil }
             Button("保存") {
                 guard let card = renamingCard,
@@ -362,9 +745,13 @@ struct NfcCardsManagementView: View {
                       let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
                 renamingCard = nil
                 Task {
-                    try? await ZeehoCloudClient.shared.renameNfcCard(vin: v.vinNo, cardId: card.id, newName: newCardName, token: acc.token, userId: acc.userId)
-                    await reload()
-                    appState.showToast("NFC 卡片名称已更新")
+                    do {
+                        try await ZeehoCloudClient.shared.renameNfcCard(vin: v.vinNo, cardId: card.id, newName: newCardName, token: acc.token, userId: acc.userId)
+                        await reload()
+                        appState.showToast("NFC 卡片名称已更新")
+                    } catch {
+                        appState.showToast(error.localizedDescription)
+                    }
                 }
             }
         }
@@ -437,7 +824,7 @@ struct VehicleShareManagementView: View {
         .alert("添加车辆共享成员", isPresented: $showAddAlert) {
             TextField("对方 11 位手机号", text: $newPhone)
                 .keyboardType(.numberPad)
-            TextField("备注昵称（如：家人）", text: $newRemark)
+            TextField("备注（可选）", text: $newRemark)
             Button("取消", role: .cancel) {}
             Button("确认授权") {
                 guard let v = appState.selectedVehicle,

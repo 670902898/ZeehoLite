@@ -3,7 +3,7 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Tab 3：设置与车机互联总控页（聚合车机互联、电池 BMS、个性化涂装/音效、OTA、单实例灵动岛/小组件、每日签到盲盒、多账号与诊断日志导出）
+/// Tab 3：设置与车机互联总控页（聚合车机互联、电池 BMS/台账、仪表壁纸/主题/音效、胎压曲线、OTA、小组件灵动岛、每日签到任务、多账号与诊断日志）
 struct SettingsTabView: View {
     @EnvironmentObject private var appState: NativeAppState
     @EnvironmentObject private var bmsManager: ExternalBmsManager
@@ -34,26 +34,34 @@ struct SettingsTabView: View {
                     settingsNavRow("Apple CarPlay 桥接", subtitle: "MFi 虚拟配件会话与预览", icon: "car.circle.fill", tint: .indigo, route: .carPlayHost)
                 }
 
-                settingsGroup("电池校准、外观与音效") {
+                settingsGroup("电池、胎压与仪表个性化") {
                     settingsNavRow("电池参数与续航自学习", subtitle: "Z-Link 额定能量 kWh 与充电时间校准", icon: "slider.horizontal.below.square.and.square.filled", tint: .orange, route: .batteryParameters)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("3D 车模与车身烤漆涂装", subtitle: "离线 GLB 渲染 · 全系车模库 · 自由改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
+                    settingsNavRow("电池充放电历史与趋势曲线", subtitle: "31 天台账 · 充电记录 · 电压/温度/SOC 曲线", icon: "chart.xyaxis.line", tint: .green, route: .batteryHistory)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("自定义锁车/开机音效市场", subtitle: "内置粤语/热门铃声试听与 BLE2 下发", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
+                    settingsNavRow("胎压曲线与云端报警阈值", subtitle: "24h / 7d 胎压胎温走势与安全区间设置", icon: "tirepressure", tint: .cyan, route: .tireDetail)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("车机 OTA 固件版本", subtitle: "查询仪表与 T-Box 固件更新", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
+                    settingsNavRow("3D 车模与车身烤漆涂装", subtitle: "zeeho-3d-models 官方全系 3D/2D 库与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
+                    Divider().padding(.leading, 48)
+                    settingsNavRow("仪表壁纸库与上传", subtitle: "相册裁切上传云端 · 一键下发车机仪表", icon: "photo.on.rectangle.angled", tint: .purple, route: .meterWallpapers)
+                    Divider().padding(.leading, 48)
+                    settingsNavRow("官方仪表主题商城", subtitle: "浏览官方仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
+                    Divider().padding(.leading, 48)
+                    settingsNavRow("自定义音效（4 槽位 / 市场 / BLE2）", subtitle: "云端槽位绑定、上传删除、试听与 BLE2 传输", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
+                    Divider().padding(.leading, 48)
+                    settingsNavRow("车机 OTA 固件与升级记录", subtitle: "版本检查、更新说明与历史 OTA 记录", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
                 }
 
                 settingsGroup("系统能力、积分与诊断") {
                     settingsNavRow("桌面小组件、灵动岛与后台保活", subtitle: "单实例防重实时活动 · 充电定位保活", icon: "platter.filled.top.iphone", tint: .blue, route: .systemSurfaces)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("每日签到、连签盲盒与积分", subtitle: "支持 Siri 快捷指令一键签到", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
+                    settingsNavRow("每日签到、积分任务与成长等级", subtitle: "一键签到 · 每日分享领分 · 盲盒与成长勋章", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("车辆消息通知中心", subtitle: "震动告警与系统通知记录", icon: "bell.badge.fill", tint: .yellow, route: .messages)
+                    settingsNavRow("车辆消息通知中心", subtitle: "多分类消息 · 单条已读与滑动删除", icon: "bell.badge.fill", tint: .yellow, route: .messages)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、绑定与解绑", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
+                    settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、4G 服务到期与绑车", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
                     Divider().padding(.leading, 48)
-                    settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
+                    settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行、控车与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
                 }
             }
             .padding(.horizontal, 16)
@@ -79,6 +87,12 @@ struct SettingsTabView: View {
                     Text("已聚合 \(appState.accountSnapshot.accounts.count) 个账号 · \(appState.vehicles.count) 台车辆 · 当前 \(appState.selectedVehicle?.name ?? "—")")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
+                    if !appState.vehicleServiceStatus.endDateText.isEmpty {
+                        let daysText = appState.vehicleServiceStatus.daysLeft.map { "（剩余 \($0) 天）" } ?? ""
+                        Text("4G 车联网服务至 \(appState.vehicleServiceStatus.endDateText)\(daysText)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                    }
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -193,30 +207,58 @@ struct SystemSurfacesSettingsView: View {
     }
 }
 
-// MARK: - 2. 自定义音效市场与 BLE2 下发页（加载内置 coui_audio_market.json）
+// MARK: - 2. 云端自定义音效（4 槽位 / 云端库上传删除）+ 音效市场 + BLE2 下发页
 
 struct AudioMarketAndPushView: View {
     @EnvironmentObject private var appState: NativeAppState
     @EnvironmentObject private var bleManager: ZeehoBleVehicleManager
 
-    @State private var items: [AudioMarketItem] = []
-    @State private var selectedCategory = "全部"
-    @State private var playingId: String?
-    @State private var player: AVPlayer?
-    @State private var showFileImporter = false
-    @State private var isPushing = false
-
-    private var categories: [String] {
-        let cats = Array(Set(items.map(\.category))).sorted()
-        return ["全部"] + cats
+    enum AudioTab: String, CaseIterable, Identifiable {
+        case cloud = "车机云端槽位"
+        case market = "音效市场"
+        var id: String { rawValue }
     }
 
-    private var filteredItems: [AudioMarketItem] {
-        selectedCategory == "全部" ? items : items.filter { $0.category == selectedCategory }
+    @State private var activeTab: AudioTab = .cloud
+    @State private var cloudSlots: [CloudAudioActionSlot] = []
+    @State private var cloudItems: [CloudAudioItem] = []
+    @State private var isLoadingCloud = true
+
+    @State private var marketItems: [AudioMarketItem] = []
+    @State private var selectedCategory = "全部"
+    @State private var searchText = ""
+    @State private var playingId: String?
+    @State private var player: AVPlayer?
+    @State private var showCloudImporter = false
+    @State private var showBleImporter = false
+    @State private var isBusy = false
+
+    private var categories: [String] {
+        ["全部"] + Array(Set(marketItems.map(\.category))).sorted()
+    }
+
+    private var filteredMarket: [AudioMarketItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return marketItems.filter { item in
+            let catOk = selectedCategory == "全部" || item.category == selectedCategory
+            let qOk = q.isEmpty || item.title.lowercased().contains(q) || item.author.lowercased().contains(q)
+            return catOk && qOk
+        }
     }
 
     var body: some View {
         List {
+            Section {
+                Picker("模式", selection: $activeTab) {
+                    ForEach(AudioTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
             if let prog = bleManager.audioTransferProgress {
                 Section("正在通过 BLE2 向仪表传输音效") {
                     ProgressView(value: prog)
@@ -226,88 +268,259 @@ struct AudioMarketAndPushView: View {
                 }
             }
 
-            Section {
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label("从「文件」选择本地 MP3 音效下发至车机", systemImage: "folder.badge.plus")
-                }
-                .disabled(isPushing)
-            }
-
-            Section {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(categories, id: \.self) { cat in
-                            Button {
-                                selectedCategory = cat
-                            } label: {
-                                Text(cat)
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(selectedCategory == cat ? Color.accentColor : Color(.tertiarySystemFill), in: Capsule())
-                                    .foregroundStyle(selectedCategory == cat ? Color.white : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-
-                ForEach(filteredItems) { item in
-                    HStack(spacing: 12) {
-                        Button {
-                            togglePreview(item)
-                        } label: {
-                            Image(systemName: playingId == item.id ? "stop.circle.fill" : "play.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title).font(.subheadline.weight(.semibold))
-                            Text("\(item.category) · \(item.author) · \(item.durationText)")
-                                .font(.caption2)
-                                .foregroundStyle(Color.secondary)
-                        }
-                        Spacer()
-                        Button("下发") {
-                            downloadAndPush(item)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isPushing)
-                    }
-                }
-            } header: {
-                Text("精选车机音效市场（共 \(filteredItems.count) 首）")
+            if activeTab == .cloud {
+                cloudSectionViews
+            } else {
+                marketSectionViews
             }
         }
         .navigationTitle("自定义音效")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { loadBundledMarket() }
+        .task { await reloadCloudAudio() }
+        .refreshable { await reloadCloudAudio() }
         .onDisappear {
             player?.pause()
             playingId = nil
         }
-        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.mp3, .audio], allowsMultipleSelection: false) { res in
-            guard case .success(let urls) = res, let url = urls.first, let v = appState.selectedVehicle else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                isPushing = true
-                Task {
-                    do {
-                        try await bleManager.pushCustomAudioMp3Data(data, to: v)
-                        appState.showToast("音效已下发至车机仪表")
-                    } catch {
-                        appState.showToast(error.localizedDescription)
+        .fileImporter(isPresented: $showCloudImporter, allowedContentTypes: [.mp3, .audio], allowsMultipleSelection: false) { res in
+            handleLocalFileUploadToCloud(res)
+        }
+        .fileImporter(isPresented: $showBleImporter, allowedContentTypes: [.mp3, .audio], allowsMultipleSelection: false) { res in
+            handleLocalFileBlePush(res)
+        }
+    }
+
+    @ViewBuilder
+    private var cloudSectionViews: some View {
+        Section {
+            Button {
+                showCloudImporter = true
+            } label: {
+                Label("从「文件」上传 MP3 至车机云端库（≤200 KB）", systemImage: "icloud.and.arrow.up")
+            }
+            .disabled(isBusy)
+
+            Button {
+                showBleImporter = true
+            } label: {
+                Label("通过蓝牙 BLE2 直接发送本地 MP3 至仪表", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            .disabled(isBusy)
+        }
+
+        Section("车机 4 槽位音效绑定（commond 101）") {
+            if isLoadingCloud && cloudSlots.isEmpty {
+                ProgressView("正在读取车机音效槽位…")
+            } else if cloudSlots.isEmpty {
+                Text("当前车辆未返回云端槽位列表，下拉可刷新。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            } else {
+                ForEach(cloudSlots) { slot in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(slot.name).font(.subheadline.weight(.semibold))
+                            Text("当前：\(slot.currentAudioName)")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        if !cloudItems.isEmpty {
+                            Menu("更换") {
+                                ForEach(cloudItems) { audio in
+                                    Button(audio.name) {
+                                        bindAudio(audio, toSlot: slot.code)
+                                    }
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(isBusy)
+                        }
                     }
-                    isPushing = false
                 }
             }
+        }
+
+        Section("我的云端自定义音效（\(cloudItems.count) 首）") {
+            if cloudItems.isEmpty {
+                Text("暂无云端自定义音效，可上传本地 MP3 或在「音效市场」一键上传到车机库。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            } else {
+                ForEach(cloudItems) { audio in
+                    HStack(spacing: 10) {
+                        if !audio.audioUrl.isEmpty {
+                            Button {
+                                togglePreviewUrl(id: "cloud-\(audio.id)", rawUrl: audio.audioUrl)
+                            } label: {
+                                Image(systemName: playingId == "cloud-\(audio.id)" ? "stop.circle.fill" : "play.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(audio.name).font(.subheadline.weight(.medium))
+                            Text("编号 #\(audio.nr)")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            deleteCloudAudio(audio)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var marketSectionViews: some View {
+        Section {
+            TextField("搜索粤语 / 机甲 / 热门音效…", text: $searchText)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(categories, id: \.self) { cat in
+                        Button {
+                            selectedCategory = cat
+                        } label: {
+                            Text(cat)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selectedCategory == cat ? Color.accentColor : Color(.tertiarySystemFill), in: Capsule())
+                                .foregroundStyle(selectedCategory == cat ? Color.white : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+        }
+
+        Section("精选音效市场（共 \(filteredMarket.count) 首）") {
+            ForEach(filteredMarket) { item in
+                HStack(spacing: 10) {
+                    Button {
+                        togglePreviewUrl(id: item.id, rawUrl: item.url)
+                    } label: {
+                        Image(systemName: playingId == item.id ? "stop.circle.fill" : "play.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.subheadline.weight(.semibold))
+                        Text("\(item.category) · \(item.author) · \(item.durationText)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+
+                    Menu("使用") {
+                        Button("上传到车机云端库") {
+                            downloadAndUploadCloud(item)
+                        }
+                        Button("通过 BLE2 直接发往仪表") {
+                            downloadAndPushBle(item)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+            }
+        }
+    }
+
+    private func reloadCloudAudio() async {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
+            isLoadingCloud = false
+            return
+        }
+        isLoadingCloud = true
+        let (slots, items) = await ZeehoCloudClient.shared.fetchCloudCustomAudio(vin: v.vinNo, token: acc.token, userId: acc.userId)
+        cloudSlots = slots
+        cloudItems = items
+        isLoadingCloud = false
+    }
+
+    private func bindAudio(_ audio: CloudAudioItem, toSlot code: Int) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isBusy = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.bindCloudAudioSlot(vin: v.vinNo, slotCode: code, nr: audio.nr, token: acc.token, userId: acc.userId)
+                await reloadCloudAudio()
+                appState.showToast("已将「\(audio.name)」绑定到槽位 \(code)")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
+    private func deleteCloudAudio(_ audio: CloudAudioItem) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        isBusy = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.deleteCloudCustomAudio(vin: v.vinNo, audioId: audio.id, token: acc.token, userId: acc.userId)
+                await reloadCloudAudio()
+                appState.showToast("已删除云端音效「\(audio.name)」")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
+    private func handleLocalFileUploadToCloud(_ res: Result<[URL], Error>) {
+        guard case .success(let urls) = res, let url = urls.first,
+              let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return }
+        let baseName = url.deletingPathExtension().lastPathComponent
+        isBusy = true
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.uploadCloudCustomAudio(vin: v.vinNo, name: baseName, audioData: data, token: acc.token)
+                await reloadCloudAudio()
+                appState.showToast("「\(baseName)」已上传到车机云端音效库")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
+    private func handleLocalFileBlePush(_ res: Result<[URL], Error>) {
+        guard case .success(let urls) = res, let url = urls.first, let v = appState.selectedVehicle else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return }
+        isBusy = true
+        Task {
+            do {
+                try await bleManager.pushCustomAudioMp3Data(data, to: v)
+                appState.showToast("音效已通过 BLE2 发送至车机仪表")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
         }
     }
 
@@ -320,47 +533,65 @@ struct AudioMarketAndPushView: View {
               let data = try? Data(contentsOf: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = root["items"] as? [[String: Any]] else { return }
-        items = arr.compactMap { row in
+        marketItems = arr.compactMap { row in
             guard let id = JSONValue.string(row["id"]),
                   let name = JSONValue.string(row["name"]),
                   let link = JSONValue.string(row["url"]) else { return nil }
             let cat = JSONValue.string(row["category"]) ?? "精选"
             let author = JSONValue.string(row["author"]) ?? "极核社区"
             let ms = JSONValue.int(row["duration_ms"]) ?? 0
-            let sec = max(1, ms / 1000)
-            return AudioMarketItem(id: id, title: name, category: cat, author: author, url: link, durationText: "\(sec)s")
+            return AudioMarketItem(id: id, title: name, category: cat, author: author, url: link, durationText: "\(max(1, ms / 1000))s")
         }
     }
 
-    private func togglePreview(_ item: AudioMarketItem) {
-        if playingId == item.id {
+    private func togglePreviewUrl(id: String, rawUrl: String) {
+        if playingId == id {
             player?.pause()
             playingId = nil
             return
         }
-        guard let url = URL(string: item.url) else { return }
+        guard let url = URL(string: rawUrl) else { return }
         player = AVPlayer(url: url)
         player?.play()
-        playingId = item.id
+        playingId = id
     }
 
-    private func downloadAndPush(_ item: AudioMarketItem) {
+    private func downloadAndUploadCloud(_ item: AudioMarketItem) {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount,
+              let url = URL(string: item.url) else { return }
+        isBusy = true
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                try await ZeehoCloudClient.shared.uploadCloudCustomAudio(vin: v.vinNo, name: item.title, audioData: data, token: acc.token)
+                await reloadCloudAudio()
+                activeTab = .cloud
+                appState.showToast("「\(item.title)」已上传到云端音效库")
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
+    private func downloadAndPushBle(_ item: AudioMarketItem) {
         guard let v = appState.selectedVehicle, let url = URL(string: item.url) else { return }
-        isPushing = true
+        isBusy = true
         Task {
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
                 try await bleManager.pushCustomAudioMp3Data(data, to: v)
-                appState.showToast("「\(item.title)」已传输至仪表")
+                appState.showToast("「\(item.title)」已通过 BLE2 传输至仪表")
             } catch {
                 appState.showToast(error.localizedDescription)
             }
-            isPushing = false
+            isBusy = false
         }
     }
 }
 
-// MARK: - 3. OTA 固件版本信息页
+// MARK: - 3. 完整 OTA 固件版本检查与历史升级记录页
 
 struct OtaFirmwareInfoView: View {
     @EnvironmentObject private var appState: NativeAppState
@@ -370,36 +601,67 @@ struct OtaFirmwareInfoView: View {
     var body: some View {
         List {
             if isLoading {
-                ProgressView("正在检查车机固件版本…")
+                ProgressView("正在检查车机固件版本与历史记录…")
             } else {
                 Section("当前车机固件") {
                     LabeledContent("当前版本", value: info.currentVersion)
-                    if let target = info.targetVersion {
+                    if let target = info.targetVersion, !target.isEmpty {
                         LabeledContent("最新可用版本", value: target)
                     }
-                    LabeledContent("状态", value: info.hasUpdate ? "发现新固件（请在车机仪表确认升级）" : "已是最新稳定版本")
+                    LabeledContent("检测结果", value: info.hasUpdate ? "发现新固件（请在仪表端确认更新）" : "已是最新稳定版本")
+                    if !info.updatedAtText.isEmpty {
+                        LabeledContent("发布时间", value: info.updatedAtText)
+                    }
                 }
                 if !info.releaseNotes.isEmpty {
-                    Section("版本说明") {
+                    Section("更新日志说明") {
                         Text(info.releaseNotes).font(.footnote).foregroundStyle(Color.secondary)
+                    }
+                }
+                Section("历史 OTA 升级记录（\(info.records.count) 条）") {
+                    if info.records.isEmpty {
+                        Text("暂无历史 OTA 升级记录").font(.footnote).foregroundStyle(Color.secondary)
+                    } else {
+                        ForEach(info.records) { rec in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(rec.version).font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text(rec.statusText)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                if !rec.timeText.isEmpty {
+                                    Text(rec.timeText).font(.caption2).foregroundStyle(Color.secondary)
+                                }
+                                if !rec.notes.isEmpty {
+                                    Text(rec.notes).font(.caption).foregroundStyle(Color.secondary).lineLimit(3)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
             }
         }
         .navigationTitle("OTA 固件版本")
-        .task {
-            guard let v = appState.selectedVehicle,
-                  let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
-                isLoading = false
-                return
-            }
-            info = await ZeehoCloudClient.shared.fetchOtaInfo(vin: v.vinNo, token: acc.token, userId: acc.userId)
+        .task { await reload() }
+        .refreshable { await reload() }
+    }
+
+    private func reload() async {
+        guard let v = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else {
             isLoading = false
+            return
         }
+        isLoading = true
+        info = await ZeehoCloudClient.shared.fetchOtaInfo(vin: v.vinNo, token: acc.token, userId: acc.userId)
+        isLoading = false
     }
 }
 
-// MARK: - 4. 每日签到、30 天连签盲盒与积分明细页
+// MARK: - 4. 每日签到、签到日历、每日积分任务、一键分享领分、连签盲盒与成长等级页
 
 struct PointsAndSignInView: View {
     @EnvironmentObject private var appState: NativeAppState
@@ -422,10 +684,15 @@ struct PointsAndSignInView: View {
                         VStack(alignment: .trailing, spacing: 4) {
                             Text("本月已签 \(board.signIn.signCount) 天")
                                 .font(.subheadline.weight(.semibold))
-                            if board.signIn.continueDays > 0 {
-                                Text("连续签到 \(board.signIn.continueDays) 天")
+                            if let totalCnt = board.signIn.totalSignCount ?? (board.signIn.continueDays > 0 ? board.signIn.continueDays : nil) {
+                                Text("连签进度 \(totalCnt) 天（满 30 天开盲盒）")
                                     .font(.caption)
                                     .foregroundStyle(Color.secondary)
+                            }
+                            if !board.growthLevelName.isEmpty || board.badgeTotalCount > 0 {
+                                Text("\(board.growthLevelName.isEmpty ? "成长" : board.growthLevelName) · 勋章 \(board.badgeAcquiredCount)/\(board.badgeTotalCount)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
                             }
                         }
                     }
@@ -434,7 +701,7 @@ struct PointsAndSignInView: View {
                         Button {
                             performSignIn()
                         } label: {
-                            Label(board.signIn.signedToday ? "今日已签到" : "立即每日签到", systemImage: "checkmark.seal.fill")
+                            Label(board.signIn.signedToday ? "今日已签到" : "立即签到", systemImage: "checkmark.seal.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
@@ -442,9 +709,18 @@ struct PointsAndSignInView: View {
                         .disabled(isBusy || board.signIn.signedToday)
 
                         Button {
+                            performShareTask()
+                        } label: {
+                            Label("分享领分", systemImage: "square.and.arrow.up")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+
+                        Button {
                             openBlindBox()
                         } label: {
-                            Label("开连签盲盒", systemImage: "gift.fill")
+                            Label("盲盒", systemImage: "gift.fill")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
@@ -452,6 +728,51 @@ struct PointsAndSignInView: View {
                     }
                 }
                 .padding(.vertical, 6)
+            }
+
+            if !board.signIn.days.isEmpty {
+                Section("本月签到日历") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
+                        ForEach(board.signIn.days) { day in
+                            let dayNum = String(day.date.suffix(2))
+                            VStack(spacing: 2) {
+                                Text(dayNum)
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(day.isSigned ? Color.white : Color.primary)
+                                if day.score > 0 {
+                                    Text("+\(day.score)")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(day.isSigned ? Color.white.opacity(0.9) : Color.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(day.isSigned ? Color.green : Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            if !board.tasks.isEmpty {
+                Section("每日积分任务（\(board.tasks.filter(\.isDone).count)/\(board.tasks.count)）") {
+                    ForEach(board.tasks) { task in
+                        HStack(spacing: 10) {
+                            Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(task.isDone ? .green : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(task.name).font(.subheadline.weight(.medium))
+                                if !task.remarks.isEmpty {
+                                    Text(task.remarks).font(.caption2).foregroundStyle(Color.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text("+\(task.pointsText)")
+                                .font(.caption.bold())
+                                .foregroundStyle(task.isDone ? Color.secondary : Color.orange)
+                        }
+                    }
+                }
             }
 
             Section("近期积分流水") {
@@ -498,6 +819,21 @@ struct PointsAndSignInView: View {
         }
     }
 
+    private func performShareTask() {
+        guard let acc = appState.activeAccount else { return }
+        isBusy = true
+        Task {
+            do {
+                let msg = try await ZeehoCloudClient.shared.performShareForPoints(token: acc.token, userId: acc.userId)
+                appState.showToast(msg)
+                await reload()
+            } catch {
+                appState.showToast(error.localizedDescription)
+            }
+            isBusy = false
+        }
+    }
+
     private func openBlindBox() {
         guard let acc = appState.activeAccount else { return }
         isBusy = true
@@ -514,48 +850,83 @@ struct PointsAndSignInView: View {
     }
 }
 
-// MARK: - 5. 消息通知中心页
+// MARK: - 5. 消息通知中心页（支持 4 分类切换、点击单条已读、滑动删除、全部已读与清空）
 
 struct MessageCenterView: View {
     @EnvironmentObject private var appState: NativeAppState
+    @State private var selectedKind = 3 // 1=互动 2=系统 3=车辆提醒 4=活动
     @State private var isLoading = true
 
     var body: some View {
         List {
+            Section {
+                Picker("消息类型", selection: $selectedKind) {
+                    Text("车辆提醒").tag(3)
+                    Text("系统通知").tag(2)
+                    Text("社区互动").tag(1)
+                    Text("活动推送").tag(4)
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
             if isLoading && appState.messages.isEmpty {
-                ProgressView("正在同步车辆消息…")
+                ProgressView("正在同步消息…")
             } else if appState.messages.isEmpty {
-                ContentUnavailableView("暂无车辆消息", systemImage: "bell.slash")
+                ContentUnavailableView("该分类暂无消息", systemImage: "bell.slash")
             } else {
                 ForEach(appState.messages) { msg in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            if !msg.isRead {
-                                Circle().fill(Color.red).frame(width: 7, height: 7)
+                    Button {
+                        markOneRead(msg)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                if !msg.isRead {
+                                    Circle().fill(Color.red).frame(width: 7, height: 7)
+                                }
+                                Text(msg.title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
+                                Spacer()
+                                Text(msg.timeText).font(.caption2).foregroundStyle(Color.secondary)
                             }
-                            Text(msg.title).font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(msg.timeText).font(.caption2).foregroundStyle(Color.secondary)
+                            Text(msg.content).font(.footnote).foregroundStyle(Color.secondary)
                         }
-                        Text(msg.content).font(.footnote).foregroundStyle(Color.secondary)
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
+                    .buttonStyle(.plain)
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            deleteOne(msg)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
                 }
             }
         }
         .navigationTitle("消息中心")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("全部已读") {
-                    guard let acc = appState.activeAccount else { return }
-                    Task {
-                        await ZeehoCloudClient.shared.markAllMessagesRead(token: acc.token, userId: acc.userId)
-                        await reload()
+                Menu("操作") {
+                    Button("全部标为已读") {
+                        guard let acc = appState.activeAccount else { return }
+                        Task {
+                            await ZeehoCloudClient.shared.markAllMessagesRead(kind: selectedKind, token: acc.token, userId: acc.userId)
+                            await reload()
+                        }
+                    }
+                    Button("清空当前分类消息", role: .destructive) {
+                        guard let acc = appState.activeAccount else { return }
+                        Task {
+                            await ZeehoCloudClient.shared.deleteAllMessages(kind: selectedKind, token: acc.token, userId: acc.userId)
+                            await reload()
+                        }
                     }
                 }
             }
         }
-        .task { await reload() }
+        .task(id: selectedKind) { await reload() }
+        .refreshable { await reload() }
     }
 
     private func reload() async {
@@ -564,8 +935,24 @@ struct MessageCenterView: View {
             return
         }
         isLoading = true
-        appState.messages = await ZeehoCloudClient.shared.fetchMessages(token: acc.token, userId: acc.userId)
+        appState.messages = await ZeehoCloudClient.shared.fetchMessages(kind: selectedKind, token: acc.token, userId: acc.userId)
         isLoading = false
+    }
+
+    private func markOneRead(_ msg: MessageItem) {
+        guard !msg.isRead, let acc = appState.activeAccount else { return }
+        Task {
+            await ZeehoCloudClient.shared.markMessageRead(messageId: msg.id, kind: selectedKind, token: acc.token, userId: acc.userId)
+            await reload()
+        }
+    }
+
+    private func deleteOne(_ msg: MessageItem) {
+        guard let acc = appState.activeAccount else { return }
+        Task {
+            await ZeehoCloudClient.shared.deleteMessage(messageId: msg.id, kind: selectedKind, token: acc.token, userId: acc.userId)
+            await reload()
+        }
     }
 }
 
