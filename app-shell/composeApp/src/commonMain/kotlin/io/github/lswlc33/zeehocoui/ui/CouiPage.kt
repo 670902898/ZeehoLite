@@ -22,15 +22,21 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
@@ -135,8 +141,40 @@ fun CouiPageScaffold(
     content: @Composable (CouiPageContentScope) -> Unit,
 ) {
     val underlay = if (transparentBackground) LocalMediaWallpaperBackdrop.current else null
-    val backdrops = rememberPageBackdropPair(underlay)
+    // iOS 二级菜单页面跳过全屏 LayerBackdrop 离屏录制与逐帧渐进模糊着色器，显著降低单线程 Skia/Metal 渲染开销、消除滑动与转场掉帧
+    val iosLightweightSubpage = onBack != null && !transparentBackground &&
+        io.github.lswlc33.zeehocoui.platform.LocalAppHostCapabilities.current.platform ==
+            io.github.lswlc33.zeehocoui.platform.AppHostPlatform.Ios
+    val backdrops = if (iosLightweightSubpage) null else rememberPageBackdropPair(underlay)
     val backdrop = backdrops?.sample
+    val nativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current
+    // 主页面（onBack == null）监听列表滚动方向：手指上滑一定距离收起原生底部栏为左下角圆形液态玻璃按钮，下滑时恢复展开
+    val homeScrollCollapseConnection = remember(nativeTabBar, onBack) {
+        if (nativeTabBar == null || onBack != null) null
+        else object : NestedScrollConnection {
+            private var downAccum = 0f
+            private var upAccum = 0f
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val dy = consumed.y
+                if (dy < -0.5f) {
+                    downAccum += -dy
+                    upAccum = 0f
+                    if (downAccum >= 48f) {
+                        nativeTabBar.setHomeScrollCollapsed(true)
+                        downAccum = 0f
+                    }
+                } else if (dy > 0.5f) {
+                    upAccum += dy
+                    downAccum = 0f
+                    if (upAccum >= 36f) {
+                        nativeTabBar.setHomeScrollCollapsed(false)
+                        upAccum = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val scrollBehavior = COUIScrollBehavior()
     val materialBackdrop = rememberMaterialBackdropProvider(backdrop)
     val popupBlur = rememberPopupMaterialBlur(backdrop)
@@ -204,6 +242,7 @@ fun CouiPageScaffold(
             CouiPageContentScope(padding, scrollBehavior, backdrop)
         }
         Box(Modifier.fillMaxSize()
+            .then(if (homeScrollCollapseConnection != null) Modifier.nestedScroll(homeScrollCollapseConnection) else Modifier)
             .then(if (backdrops != null) Modifier.layerBackdrop(backdrops.capture) else Modifier)) {
             CompositionLocalProvider(
                 LocalPageBackdrop provides backdrop,
@@ -267,6 +306,21 @@ fun CouiPage(
     content: LazyListScope.() -> Unit,
 ) {
     val bottomClearance = LocalCouiBottomBarClearance.current
+    val nativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current
+    // 主页面滚回顶部时自动恢复展开完整底部导航栏（仅在曾离开顶部后再回顶时触发，避免离屏分页干扰当前页）
+    LaunchedEffect(listState, nativeTabBar, onBack) {
+        if (nativeTabBar == null || onBack != null) return@LaunchedEffect
+        var leftTop = false
+        snapshotFlow { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 20 }
+            .distinctUntilChanged()
+            .collect { atTop ->
+                if (!atTop) leftTop = true
+                else if (leftTop) {
+                    leftTop = false
+                    nativeTabBar.setHomeScrollCollapsed(false)
+                }
+            }
+    }
     CouiPageScaffold(
         title = title,
         modifier = modifier,

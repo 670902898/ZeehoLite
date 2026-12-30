@@ -1282,25 +1282,36 @@ public class IosMediaHostPort(
             var stagedModelRelPath by remember(modelKey) { mutableStateOf<String?>(null) }
             var modelReady by remember(modelKey) { mutableStateOf(false) }
             var modelFailed by remember(modelKey) { mutableStateOf(false) }
+            var retryAttempt by remember(modelKey) { mutableIntStateOf(0) }
 
-            LaunchedEffect(modelKey) {
+            LaunchedEffect(modelKey, retryAttempt) {
                 modelReady = false
                 modelFailed = false
                 val prepared = withContext(Dispatchers.Default) {
                     prepareIosOfflineModelViewer(
-                        client = client,
                         localModelPath = localArtUrl,
                         remoteModelUrl = active3dUrl,
                         vin = identity?.vin.orEmpty(),
                         revision = appearance.artworkRevision,
                     )
                 }
-                if (prepared != null) {
-                    stagedRootPath = prepared.first
-                    stagedModelRelPath = prepared.second
+                if (prepared.rootPath != null && prepared.modelRelPath != null) {
+                    stagedRootPath = prepared.rootPath
+                    stagedModelRelPath = prepared.modelRelPath
                 } else {
-                    modelFailed = true
-                    IosAppLog.event("vehicle-3d", "3D 车模回退 2D", "模型准备失败 url=${active3dUrl.take(80)} local=${localArtUrl != null}", failed = true)
+                    IosAppLog.event(
+                        "vehicle-3d",
+                        "3D 车模准备失败",
+                        "attempt=${retryAttempt + 1} reason=${prepared.error} url=${active3dUrl.take(80)} local=${localArtUrl != null}",
+                        failed = true,
+                    )
+                    // 首次遇到网络抖动或冷启动未就绪时自动静默重试一次，避免永久回退 2D
+                    if (retryAttempt == 0 && localArtUrl == null && active3dUrl.startsWith("https://")) {
+                        delay(2_500L)
+                        retryAttempt = 1
+                    } else {
+                        modelFailed = true
+                    }
                 }
             }
 
@@ -1311,17 +1322,28 @@ public class IosMediaHostPort(
                     if (!modelReady) {
                         Render2dOrFallback(Modifier.fillMaxSize())
                     }
+                    // 不对 UIKitView 施加 alpha(0f)：iOS WebKit 在完全透明视图上可能挂起 WebGL 与 rAF 渲染，
+                    // WKWebView 自身背景已设为透明，加载期间自然透出底层 2D 车图，就绪后无缝切换为 3D。
                     IosModelViewer3D(
                         rootDirPath = rootPath,
                         modelRelPath = relPath,
                         paintColor = effectivePaintColor,
                         paintFinish = effectivePaintFinish,
-                        onReady = { modelReady = true },
+                        onReady = {
+                            modelReady = true
+                            IosAppLog.event("vehicle-3d", "3D 车模就绪", "src=$relPath")
+                        },
                         onFailed = { reason ->
                             modelFailed = true
-                            IosAppLog.event("vehicle-3d", "3D 车模渲染失败", reason, failed = true)
+                            // 若远程缓存文件疑似损坏，自动清理以便下次重新下载
+                            if (relPath.startsWith("models/remote_")) {
+                                val cachedUrl = NSURL.fileURLWithPath(rootPath, isDirectory = true)
+                                    .URLByAppendingPathComponent(relPath, isDirectory = false)
+                                cachedUrl?.let(::iosRemoveBestEffort)
+                            }
+                            IosAppLog.event("vehicle-3d", "3D 车模渲染失败", "$reason src=$relPath", failed = true)
                         },
-                        modifier = Modifier.fillMaxSize().alpha(if (modelReady) 1f else 0f),
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
                 return
@@ -1332,8 +1354,9 @@ public class IosMediaHostPort(
     }
 }
 
-private val IOS_MODEL_VIEWER_ASSETS = listOf(
-    "vehicle-viewer/model-viewer-umd.min.js",
+private const val IOS_MODEL_VIEWER_MAIN_ASSET = "vehicle-viewer/model-viewer-umd.min.js"
+
+private val IOS_MODEL_VIEWER_OPTIONAL_ASSETS = listOf(
     "vehicle-viewer/draco/1.5.6/draco_decoder.js",
     "vehicle-viewer/draco/1.5.6/draco_decoder.wasm",
     "vehicle-viewer/draco/1.5.6/draco_wasm_wrapper.js",
@@ -1341,6 +1364,48 @@ private val IOS_MODEL_VIEWER_ASSETS = listOf(
     "vehicle-viewer/basis/2021-04-15-ba1c3e4/basis_transcoder.wasm",
     "vehicle-viewer/meshopt/0.18.1/meshopt_decoder.js",
 )
+
+private data class IosModelViewerStageResult(
+    val rootPath: String? = null,
+    val modelRelPath: String? = null,
+    val error: String = "",
+)
+
+private suspend fun iosReadBundledViewerAsset(rel: String): Pair<ByteArray?, String> {
+    var primaryErr = ""
+    val fromRes = runCatching { Res.readBytes("files/$rel") }
+        .onFailure { primaryErr = it::class.simpleName.orEmpty() + ":" + it.message.orEmpty().take(80) }
+        .getOrNull()
+    if (fromRes != null && fromRes.isNotEmpty()) return fromRes to ""
+
+    // 兜底直接从 .app 包内 compose-resources 目录查找（兼容不同资源包名目录结构）
+    val fm = NSFileManager.defaultManager
+    val bundleRoot = NSBundle.mainBundle.resourceURL
+    if (bundleRoot != null) {
+        val candidates = mutableListOf<String>()
+        candidates += "compose-resources/composeResources/io.github.lswlc33.zeehocoui.resources/files/$rel"
+        candidates += "compose-resources/composeResources/zeehocoui.composeapp.generated.resources/files/$rel"
+        candidates += "compose-resources/files/$rel"
+        val resRootUrl = bundleRoot.URLByAppendingPathComponent("compose-resources/composeResources", isDirectory = true)
+        val resRootPath = resRootUrl?.path
+        if (resRootPath != null) {
+            val entries = fm.contentsOfDirectoryAtPath(resRootPath, error = null)
+            entries?.forEach { entry ->
+                val name = entry as? String ?: return@forEach
+                candidates += "compose-resources/composeResources/$name/files/$rel"
+            }
+        }
+        for (candidate in candidates.distinct()) {
+            val url = bundleRoot.URLByAppendingPathComponent(candidate, isDirectory = false) ?: continue
+            val path = url.path ?: continue
+            if (fm.fileExistsAtPath(path)) {
+                val bytes = runCatching { iosReadBounded(url, 8 * 1024 * 1024) }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) return bytes to ""
+            }
+        }
+    }
+    return null to "res($primaryErr)+bundle_missing($rel)"
+}
 
 private fun iosModelViewerCacheDir(): NSURL? {
     val base = NSFileManager.defaultManager.URLsForDirectory(
@@ -1387,71 +1452,117 @@ private fun iosRemoteModelMirrors(primaryUrl: String): List<String> {
 }
 
 /**
- * 1) 将打包在 composeResources/files/vehicle-viewer/ 下的离线 UMD 引擎与 Draco/Basis/Meshopt 解码器释放到缓存目录；
- * 2) 将本地已保存的 .glb（custom/preset）或通过 Ktor 原生下载（无 CORS 限制）的官方/仓库 .glb 落盘至同一沙盒目录；
- * 返回 Pair(rootDirPath, modelRelPath)，交由 Swift 同源自定义协议 zeeho-model://local/... 加载。
+ * 1) 将打包在 composeResources/files/vehicle-viewer/ 下的离线 UMD 引擎与可选 Draco/Basis/Meshopt 解码器释放到缓存目录；
+ * 2) 将本地已保存的 .glb（custom/preset）或使用独立长超时（120s、允许重定向）客户端下载的官方/仓库 .glb 落盘至同一沙盒目录；
+ * 返回 [IosModelViewerStageResult]，任一步失败均给出精确诊断原因，不再静默失败。
  */
 private suspend fun prepareIosOfflineModelViewer(
-    client: HttpClient,
     localModelPath: String?,
     remoteModelUrl: String,
     vin: String,
     revision: Long,
-): Pair<String, String>? {
+): IosModelViewerStageResult {
     val fm = NSFileManager.defaultManager
-    val rootUrl = iosModelViewerCacheDir() ?: return null
-    val rootPath = rootUrl.path ?: return null
+    val rootUrl = iosModelViewerCacheDir() ?: return IosModelViewerStageResult(error = "cache_dir_unavailable")
+    val rootPath = rootUrl.path ?: return IosModelViewerStageResult(error = "cache_path_null")
 
-    // 1. 释放全部离线引擎与解码器资源（原子落盘，已存在即跳过）
-    for (rel in IOS_MODEL_VIEWER_ASSETS) {
-        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
-        val targetPath = target.path ?: return null
-        if (!fm.fileExistsAtPath(targetPath)) {
-            val bytes = runCatching { Res.readBytes("files/$rel") }.getOrNull() ?: return null
-            val parentRel = rel.substringBeforeLast('/', "")
-            if (parentRel.isNotEmpty()) {
-                val parent = rootUrl.URLByAppendingPathComponent(parentRel, isDirectory = true) ?: return null
-                fm.createDirectoryAtURL(parent, withIntermediateDirectories = true, attributes = null, error = null)
-            }
-            if (!bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) return null
+    suspend fun ensureAsset(rel: String, required: Boolean): String? {
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false)
+            ?: return if (required) "asset_url_failed($rel)" else null
+        val targetPath = target.path
+            ?: return if (required) "asset_path_failed($rel)" else null
+        if (fm.fileExistsAtPath(targetPath)) return null
+        val (bytes, err) = iosReadBundledViewerAsset(rel)
+        if (bytes == null) return if (required) "asset_read_failed($err)" else null
+        val parentRel = rel.substringBeforeLast('/', "")
+        if (parentRel.isNotEmpty()) {
+            val parent = rootUrl.URLByAppendingPathComponent(parentRel, isDirectory = true)
+                ?: return if (required) "asset_parent_failed($rel)" else null
+            fm.createDirectoryAtURL(parent, withIntermediateDirectories = true, attributes = null, error = null)
         }
+        val written = bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)
+        return if (!written && required) "asset_write_failed($rel)" else null
+    }
+
+    // 1. 先释放必需的离线 model-viewer 主脚本；再尽力释放可选解码器（官方 AE3 Pro 为标准 glTF 2.0，无需 Draco/Basis 也可直接渲染）
+    ensureAsset(IOS_MODEL_VIEWER_MAIN_ASSET, required = true)?.let {
+        return IosModelViewerStageResult(error = it)
+    }
+    for (rel in IOS_MODEL_VIEWER_OPTIONAL_ASSETS) {
+        ensureAsset(rel, required = false)
     }
 
     // 2. 准备 models/ 目录并落盘当前 .glb
-    val modelsDir = rootUrl.URLByAppendingPathComponent("models", isDirectory = true) ?: return null
+    val modelsDir = rootUrl.URLByAppendingPathComponent("models", isDirectory = true)
+        ?: return IosModelViewerStageResult(error = "models_dir_failed")
     fm.createDirectoryAtURL(modelsDir, withIntermediateDirectories = true, attributes = null, error = null)
 
     if (!localModelPath.isNullOrBlank() && fm.fileExistsAtPath(localModelPath)) {
         val rel = "models/local_${iosSafeModelHash(vin + ":" + revision + ":" + localModelPath)}.glb"
-        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
-        val targetPath = target.path ?: return null
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false)
+            ?: return IosModelViewerStageResult(error = "local_target_url_failed")
+        val targetPath = target.path ?: return IosModelViewerStageResult(error = "local_target_path_failed")
         if (!fm.fileExistsAtPath(targetPath)) {
-            val bytes = runCatching { iosReadBounded(NSURL.fileURLWithPath(localModelPath, isDirectory = false), 20 * 1024 * 1024) }.getOrNull()
-                ?: return null
-            if (!iosValidGlbOrGltf(bytes)) return null
-            if (!bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) return null
+            val bytes = runCatching {
+                iosReadBounded(NSURL.fileURLWithPath(localModelPath, isDirectory = false), 24 * 1024 * 1024)
+            }.getOrNull() ?: return IosModelViewerStageResult(error = "local_read_failed")
+            if (!iosValidGlbOrGltf(bytes)) return IosModelViewerStageResult(error = "local_invalid_glb(${bytes.size}B)")
+            if (!bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) {
+                return IosModelViewerStageResult(error = "local_write_failed")
+            }
         }
-        return rootPath to rel
+        return IosModelViewerStageResult(rootPath = rootPath, modelRelPath = rel)
     }
 
     if (remoteModelUrl.startsWith("https://")) {
         val rel = "models/remote_${iosSafeModelHash(remoteModelUrl)}.glb"
-        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
-        val targetPath = target.path ?: return null
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false)
+            ?: return IosModelViewerStageResult(error = "remote_target_url_failed")
+        val targetPath = target.path ?: return IosModelViewerStageResult(error = "remote_target_path_failed")
         if (fm.fileExistsAtPath(targetPath)) {
-            return rootPath to rel
-        }
-        for (candidate in iosRemoteModelMirrors(remoteModelUrl)) {
-            val downloaded = runCatching {
-                client.get(candidate).readRawBytes()
-            }.getOrNull() ?: continue
-            if (downloaded.size > 20 * 1024 * 1024 || !iosValidGlbOrGltf(downloaded)) continue
-            if (downloaded.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) {
-                return rootPath to rel
+            val existingHead = runCatching { iosReadBounded(target, 24 * 1024 * 1024) }.getOrNull()
+            if (existingHead != null && iosValidGlbOrGltf(existingHead)) {
+                return IosModelViewerStageResult(rootPath = rootPath, modelRelPath = rel)
             }
+            iosRemoveBestEffort(target)
         }
+        val errors = mutableListOf<String>()
+        val downloadClient = createIosModelDownloadClient(resourceSeconds = 120)
+        try {
+            for (candidate in iosRemoteModelMirrors(remoteModelUrl)) {
+                val reply = runCatching { downloadClient.get(candidate) }
+                val response = reply.getOrElse { ex ->
+                    errors += "get(${ex::class.simpleName}:${ex.message.orEmpty().take(50)})"
+                    continue
+                }
+                val status = response.status.value
+                if (status !in 200..299) {
+                    errors += "http_$status"
+                    continue
+                }
+                val downloaded = runCatching { response.readRawBytes() }.getOrElse { ex ->
+                    errors += "read(${ex::class.simpleName}:${ex.message.orEmpty().take(50)})"
+                    continue
+                }
+                if (downloaded.size > 24 * 1024 * 1024) {
+                    errors += "too_large(${downloaded.size}B)"
+                    continue
+                }
+                if (!iosValidGlbOrGltf(downloaded)) {
+                    errors += "invalid_glb(${downloaded.size}B)"
+                    continue
+                }
+                if (downloaded.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) {
+                    return IosModelViewerStageResult(rootPath = rootPath, modelRelPath = rel)
+                }
+                errors += "write_failed(${downloaded.size}B)"
+            }
+        } finally {
+            downloadClient.close()
+        }
+        return IosModelViewerStageResult(error = "download_failed[${errors.joinToString(";").take(140)}]")
     }
-    return null
+    return IosModelViewerStageResult(error = "no_valid_model_source")
 }
 
 @Composable
@@ -1489,7 +1600,9 @@ private fun IosModelViewer3D(
     UIKitView(
         modifier = modifier,
         factory = {
-            val cfg = WKWebViewConfiguration()
+            val cfg = WKWebViewConfiguration().apply {
+                allowsInlineMediaPlayback = true
+            }
             val sink = object : IosModelViewerStatusSink {
                 override fun onStatus(status: String) {
                     when {
@@ -1500,8 +1613,9 @@ private fun IosModelViewer3D(
                 }
             }
             IosModelViewerBridge.apply(cfg, rootDirPath, sink)
-            WKWebView(frame = platform.CoreGraphics.CGRectMake(0.0, 0.0, 1.0, 1.0), configuration = cfg).apply {
+            WKWebView(frame = platform.CoreGraphics.CGRectMake(0.0, 0.0, 320.0, 240.0), configuration = cfg).apply {
                 webViewHolder.value = this
+                autoresizingMask = UIViewAutoresizingFlexibleWidth or UIViewAutoresizingFlexibleHeight
                 opaque = false
                 backgroundColor = UIColor.clearColor
                 scrollView.scrollEnabled = false
@@ -1570,7 +1684,7 @@ private fun iosOfflineModelViewerHtml(
         <style>
           :root{color-scheme:light dark}
           html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden}
-          model-viewer{position:fixed;left:0;top:0;width:100%;height:100%;background:transparent;--progress-bar-color:transparent}
+          model-viewer{position:fixed;inset:0;width:100%;height:100%;display:block;background:transparent;--progress-bar-color:transparent}
         </style>
         </head><body>
         <script>
@@ -1584,7 +1698,10 @@ private fun iosOfflineModelViewerHtml(
             };
             var settled = false, booted = false;
             var finish = function(value){ if (settled) return; settled = true; report(value); };
-            setTimeout(function(){ finish('error:timeout'); }, 25000);
+            window.addEventListener('error', function(e){
+              if (!settled && e && e.message) finish('error:js:' + String(e.message).slice(0, 80));
+            });
+            setTimeout(function(){ finish('error:timeout'); }, 35000);
             window.__zeehoRendererFailed = function(){ finish('renderer'); };
             window.__zeehoBoot = function(){
               if (booted || settled) return;
@@ -1597,7 +1714,7 @@ private fun iosOfflineModelViewerHtml(
                 Viewer.ktx2TranscoderLocation = '$origin/vehicle-viewer/basis/2021-04-15-ba1c3e4/';
                 Viewer.meshoptDecoderLocation = '$origin/vehicle-viewer/meshopt/0.18.1/meshopt_decoder.js';
                 var probe = document.createElement('canvas');
-                if (!window.WebGLRenderingContext || !(probe.getContext('webgl') || probe.getContext('experimental-webgl'))) {
+                if (!window.WebGLRenderingContext || !(probe.getContext('webgl2') || probe.getContext('webgl') || probe.getContext('experimental-webgl'))) {
                   finish('nowebgl'); return;
                 }
                 var mv = document.createElement('model-viewer');
@@ -1610,13 +1727,11 @@ private fun iosOfflineModelViewerHtml(
                   'disable-tap': '', 'disable-zoom': '', 'disable-pan': '', loading: 'eager', reveal: 'auto'
                 };
                 Object.keys(attrs).forEach(function(k){ mv.setAttribute(k, attrs[k]); });
-                var fit = function(){
-                  var w = document.documentElement.clientWidth || window.innerWidth || 1;
-                  var h = document.documentElement.clientHeight || window.innerHeight || 1;
-                  mv.style.width = w + 'px';
-                  mv.style.height = h + 'px';
-                };
-                fit(); window.addEventListener('resize', fit); setTimeout(fit, 180);
+                var notifyResize = function(){ try { window.dispatchEvent(new Event('resize')); } catch(e){} };
+                if (window.ResizeObserver) {
+                  try { new ResizeObserver(notifyResize).observe(document.documentElement); } catch(e){}
+                }
+                setTimeout(notifyResize, 180);
 
                 var pending = { color: '$initColor', finish: '$initFinish' };
                 var orig = null;
@@ -1665,7 +1780,7 @@ private fun iosOfflineModelViewerHtml(
                   return true;
                 };
                 mv.addEventListener('load', function(){
-                  fit();
+                  notifyResize();
                   if (pending.color) window.__zeehoApplyPaint(pending.color, pending.finish);
                   finish('ready');
                 });

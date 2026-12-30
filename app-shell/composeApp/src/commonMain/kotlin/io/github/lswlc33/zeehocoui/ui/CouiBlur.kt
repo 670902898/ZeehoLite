@@ -121,7 +121,9 @@ internal fun CouiNavigationMaterialHost(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    val backdrops = rememberPageBackdropPair(LocalMediaWallpaperBackdrop.current)
+    // 启用原生 Liquid Glass 底部栏时跳过全屏离屏 LayerBackdrop 捕获，消除首页与转场时冗余的全屏 GPU 渲染通道
+    val useNativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current != null
+    val backdrops = if (useNativeTabBar) null else rememberPageBackdropPair(LocalMediaWallpaperBackdrop.current)
     val sampleBackdrop = backdrops?.sample
     val material = rememberMaterialBackdropProvider(sampleBackdrop)
     val popup = rememberPopupMaterialBlur(sampleBackdrop)
@@ -135,7 +137,6 @@ internal fun CouiNavigationMaterialHost(
             LocalMaterialBackdrop provides material,
             LocalPopupMaterialBlur provides popup,
         ) {
-            val useNativeTabBar = io.github.lswlc33.zeehocoui.platform.LocalNativeTabBarController.current != null
             if (!useNativeTabBar && sampleBackdrop != null && LocalCouiBlurEnabled.current && isRuntimeShaderSupported()) {
                 val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 Box(

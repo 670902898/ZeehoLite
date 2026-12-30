@@ -600,7 +600,13 @@ private class IosDeviceHostSession(
         if (telemetryUpdated && gaugeConnected) publishGaugeTelemetry()
     }
 
-    private suspend fun sendGaugeCommand(command: Int, payloadHex: String, expectCommand: Int, timeoutMs: Long): Pair<JsonObject?, String> {
+    private suspend fun sendGaugeCommand(
+        command: Int,
+        payloadHex: String,
+        expectCommand: Int,
+        timeoutMs: Long,
+        serviceUuid: String = ZeehoBleUuids.BLE1_SERVICE,
+    ): Pair<JsonObject?, String> {
         val frameHex = gaugeProtocol.encodeFrameHex(command, payloadHex)
         if (frameHex.startsWith("error:")) return null to "encode_failed"
         val frameBytes = hexToBytes(frameHex) ?: return null to "encode_failed"
@@ -611,7 +617,7 @@ private class IosDeviceHostSession(
             characteristicUuid = ZeehoBleUuids.WRITE_CHAR,
             payload = frameBytes,
             withResponse = true,
-            serviceUuid = ZeehoBleUuids.BLE1_SERVICE,
+            serviceUuid = serviceUuid,
             allowFallbackWriteType = true,
         )
         if (!written) {
@@ -628,15 +634,19 @@ private class IosDeviceHostSession(
         return if (reply != null) reply to "" else null to "auth_timeout"
     }
 
-    /// 复用已验证的 AE3 Pro BLE1 四步挑战认证：0x5A(64B) → 0x5B → 0x5C(8B PIN) → 0x5D(空载荷/0 判通过)
-    private suspend fun authenticateBle1(aesKey: String, encryptValueHex: String): Pair<Boolean, String> {
-        if (!ble.enableNotifyAndWait(ZeehoBleUuids.NOTIFY_CHAR, serviceUuid = ZeehoBleUuids.BLE1_SERVICE)) {
+    /// 复用已验证的 AE3 Pro 四步挑战认证（兼容 BLE1 B354 与 BLE2 B555）：0x5A(64B) → 0x5B → 0x5C(8B PIN) → 0x5D(空载荷/0 判通过)
+    private suspend fun authenticateBle1(
+        aesKey: String,
+        encryptValueHex: String,
+        serviceUuid: String = ZeehoBleUuids.BLE1_SERVICE,
+    ): Pair<Boolean, String> {
+        if (!ble.enableNotifyAndWait(ZeehoBleUuids.NOTIFY_CHAR, serviceUuid = serviceUuid)) {
             return false to "notify_failed"
         }
         // 等待车机 B357 CCCD 订阅状态稳定后再写 0x5A 认证帧
         delay(120L)
         val authPayloadHex = "0a40" + encryptValueHex.lowercase()
-        val (challengeFrame, challengeErr) = sendGaugeCommand(BLE1_AUTH, authPayloadHex, BLE1_CHALLENGE, 10_000L)
+        val (challengeFrame, challengeErr) = sendGaugeCommand(BLE1_AUTH, authPayloadHex, BLE1_CHALLENGE, 10_000L, serviceUuid)
         if (challengeFrame == null) {
             return false to challengeErr.ifBlank { "auth_timeout" }
         }
@@ -659,7 +669,7 @@ private class IosDeviceHostSession(
         if (responsePayloadHex.startsWith("error:")) {
             return false to "challenge_invalid"
         }
-        val (authResultFrame, authErr) = sendGaugeCommand(BLE1_RESPONSE, responsePayloadHex, BLE1_AUTH_RESULT, 10_000L)
+        val (authResultFrame, authErr) = sendGaugeCommand(BLE1_RESPONSE, responsePayloadHex, BLE1_AUTH_RESULT, 10_000L, serviceUuid)
         if (authResultFrame == null) {
             return false to authErr.ifBlank { "auth_timeout" }
         }
@@ -931,7 +941,7 @@ private class IosDeviceHostSession(
             !powered -> "请先开启手机蓝牙"
             !ownerVerified -> "仅车主本人可登记感应蓝牙钥匙"
             material == null -> "未获取到车端 encryptInfo 密钥，请回首页下拉刷新车况"
-            else -> "云端认证密钥已就绪（本机身份 ${stableInductivePhoneIdHex().take(8)}…），可一键开始 5 步配对"
+            else -> "云端认证密钥已就绪（本机身份 ${stableInductivePhoneIdHex().take(8)}…），可一键开始 6 步双蓝牙配对（BLE1 + BLE2 + 系统配对弹窗）"
         }
         updateInductiveJson(
             stateName = if (authorized && powered) "ready" else "unavailable",
@@ -954,12 +964,139 @@ private class IosDeviceHostSession(
     }
 
     /**
-     * 完整 AE3 Pro 双蓝牙感应钥匙 3.0 五步配对流程（经实车验证）：
-     * 1) 搜索/复用已连 B354（优先 ZEEHOK1，失败自动切换 ZEEHOK2）
-     * 2) 0x5A(64B) → 0x5B → 0x5C(8B PIN) → 0x5D（Proto3 空载荷判通过）
-     * 3) 0x77(8B 持久化本机 phoneId) → 0xF7 车机确认登记
-     * 4) 0x78(切 HID 广播) → 等待 0xF8 5s，AE3 Pro 无回包自动放行不判失败
-     * 5) 云端 POST app/inductiveUnlock/airLock/save（inductiveUnlockType = 3.0）写入白名单
+     * 查找感应解锁 3.0 双蓝牙（BLE1 T-Box / ZEEHOK1 与 BLE2 HMI 仪表 / ZEEHOK2）候选外设池。
+     * 同时融合系统已连接外设（B354 / B555 / HID 1812）、历史 UUID 与最长 4.5s 全量广播扫描，
+     * 避免找到第一路就提前停扫导致漏掉 ZEEHOK2。
+     */
+    private suspend fun discoverDualInductiveCandidates(
+        ble1Mac: String,
+        ble2Mac: String,
+        needBle2: Boolean,
+    ): Pair<List<CBPeripheral>, List<CBPeripheral>> {
+        val ble1Pool = LinkedHashMap<String, CBPeripheral>()
+        val ble2Pool = LinkedHashMap<String, CBPeripheral>()
+        val vinSuffix = identity.vin.takeLast(6).uppercase()
+        val clean1 = ble1Mac.replace(":", "").replace("-", "").uppercase()
+        val clean2 = ble2Mac.replace(":", "").replace("-", "").uppercase()
+        val mac1Bytes = macToBytes(ble1Mac)
+        val mac2Bytes = macToBytes(ble2Mac)
+
+        fun classifyRole(name: String, serviceUuids: List<String>, mfgData: ByteArray): Int {
+            val upper = name.uppercase().replace(":", "").replace("-", "")
+            if (upper.startsWith("ZEEHOK2") || upper.contains("HMI")) return 2
+            if (upper.startsWith("ZEEHOK1")) return 1
+            if (mac2Bytes != null && mfgData.isNotEmpty() &&
+                (containsSubarray(mfgData, mac2Bytes) || containsSubarray(mfgData, mac2Bytes.reversedArray()))) return 2
+            if (mac1Bytes != null && mfgData.isNotEmpty() &&
+                (containsSubarray(mfgData, mac1Bytes) || containsSubarray(mfgData, mac1Bytes.reversedArray()))) return 1
+            if (clean2.length == 12 && (upper.contains(clean2.takeLast(6)) || upper.contains(clean2.takeLast(4)))) return 2
+            if (clean1.length == 12 && (upper.contains(clean1.takeLast(6)) || upper.contains(clean1.takeLast(4)))) return 1
+            val hasB555 = serviceUuids.any { it.contains("B555", ignoreCase = true) }
+            val hasB354 = serviceUuids.any { it.contains("B354", ignoreCase = true) }
+            if (hasB555 && !hasB354) return 2
+            if (hasB354 || (vinSuffix.length == 6 && upper.contains(vinSuffix)) ||
+                upper.contains("ZEEHO") || upper.contains("CFMOTO") || upper.contains("TBOX")) return 1
+            return 0
+        }
+
+        fun addCandidate(p: CBPeripheral, role: Int) {
+            val id = p.identifier.UUIDString
+            if (role == 2) {
+                if (!ble2Pool.containsKey(id)) ble2Pool[id] = p
+            } else if (role == 1) {
+                if (!ble1Pool.containsKey(id)) ble1Pool[id] = p
+            }
+        }
+
+        // 1. 优先复用系统已连外设（已 HID 绑定的设备不会再广播，必须通过 retrieveConnectedPeripherals 找回）
+        ble.retrieveConnectedPeripherals(listOf(ZeehoBleUuids.BLE1_SERVICE)).forEach { p ->
+            val r = classifyRole(p.name.orEmpty(), listOf(ZeehoBleUuids.BLE1_SERVICE), ByteArray(0))
+            addCandidate(p, if (r == 2) 2 else 1)
+        }
+        ble.retrieveConnectedPeripherals(listOf(ZeehoBleUuids.BLE2_SOUND_SERVICE)).forEach { p ->
+            val r = classifyRole(p.name.orEmpty(), listOf(ZeehoBleUuids.BLE2_SOUND_SERVICE), ByteArray(0))
+            addCandidate(p, if (r == 1) 1 else 2)
+        }
+        ble.retrieveConnectedPeripherals(listOf(ZeehoBleUuids.HID_SERVICE)).forEach { p ->
+            val r = classifyRole(p.name.orEmpty(), listOf(ZeehoBleUuids.HID_SERVICE), ByteArray(0))
+            if (r == 1 || r == 2) addCandidate(p, r)
+        }
+        defaults.stringForKey(KEY_GAUGE_PERIPHERAL_PREFIX + identity.vin).orEmpty().takeIf { it.isNotBlank() }?.let { id ->
+            ble.retrievePeripheral(id)?.let { addCandidate(it, 1) }
+        }
+        defaults.stringForKey(KEY_BLE2_PERIPHERAL_PREFIX + identity.vin).orEmpty().takeIf { it.isNotBlank() }?.let { id ->
+            ble.retrievePeripheral(id)?.let { addCandidate(it, 2) }
+        }
+
+        // 2. 全量扫描收集广播中的 ZEEHOK1 与 ZEEHOK2（等待两路都命中或 4.5s 超时）
+        val scanned1 = LinkedHashMap<String, IosBleScannedDevice>()
+        val scanned2 = LinkedHashMap<String, IosBleScannedDevice>()
+        val bothFound = CompletableDeferred<Unit>()
+        ble.startScan(emptyList()) { dev ->
+            val role = classifyRole(dev.name, dev.serviceUuids, dev.manufacturerData)
+            if (role == 1) scanned1[dev.id] = dev
+            else if (role == 2) scanned2[dev.id] = dev
+            val done1 = ble1Pool.isNotEmpty() || scanned1.isNotEmpty()
+            val done2 = !needBle2 || ble2Pool.isNotEmpty() || scanned2.isNotEmpty()
+            if (done1 && done2 && !bothFound.isCompleted) bothFound.complete(Unit)
+        }
+        withTimeoutOrNull(4_500L) { bothFound.await() }
+        if (scanned1.isNotEmpty() || scanned2.isNotEmpty()) delay(350L)
+        ble.stopScan()
+
+        scanned1.values.sortedByDescending { gaugeMatchScore(it, ble1Mac) * 1000 + it.rssi }
+            .forEach { addCandidate(it.peripheral, 1) }
+        scanned2.values.sortedByDescending { gaugeMatchScore(it, ble2Mac) * 1000 + it.rssi }
+            .forEach { addCandidate(it.peripheral, 2) }
+
+        return ble1Pool.values.toList() to ble2Pool.values.toList()
+    }
+
+    private fun resolveZeehoControlService(chars: List<IosBleCharacteristicInfo>): String? {
+        fun hasPair(serviceUuid: String): Boolean {
+            val hasW = chars.any {
+                ExternalBmsIdentity.normalizeUuid(it.serviceUuid) == serviceUuid &&
+                    ExternalBmsIdentity.normalizeUuid(it.uuid) == ZeehoBleUuids.WRITE_CHAR
+            }
+            val hasN = chars.any {
+                ExternalBmsIdentity.normalizeUuid(it.serviceUuid) == serviceUuid &&
+                    ExternalBmsIdentity.normalizeUuid(it.uuid) == ZeehoBleUuids.NOTIFY_CHAR
+            }
+            return hasW && hasN
+        }
+        return listOf(ZeehoBleUuids.BLE1_SERVICE, ZeehoBleUuids.BLE2_SOUND_SERVICE).firstOrNull(::hasPair)
+    }
+
+    private suspend fun queryPairStatusOnConnected(
+        role: Int,
+        phoneIdHex: String,
+        serviceUuid: String,
+    ): Pair<Int?, String> {
+        val payloadHex = "080${role.coerceIn(1, 2)}1208" + phoneIdHex.lowercase()
+        val (reply, err) = sendGaugeCommand(BLE1_PAIR_QUERY, payloadHex, BLE1_PAIR_QUERY_ACK, 5_000L, serviceUuid)
+        if (reply == null) return null to err.ifBlank { "query_timeout" }
+        val rawFields = (reply["rawFields"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+        val retRole = rawFields.firstOrNull {
+            it["field"]?.jsonPrimitive?.intOrNull == 1 && it["wire"]?.jsonPrimitive?.intOrNull == 0
+        }?.get("numericBits")?.jsonPrimitive?.intOrNull
+        val resultField = rawFields.firstOrNull {
+            it["field"]?.jsonPrimitive?.intOrNull == 2 && it["wire"]?.jsonPrimitive?.intOrNull == 0
+        }?.get("numericBits")?.jsonPrimitive?.intOrNull
+        val code = when {
+            resultField != null -> resultField
+            retRole == role -> 0 // Proto3 省略默认值 0（已登记）
+            else -> -1
+        }
+        return code to (if (code == 0) "confirmed" else if (code == 1) "not_registered" else "code_$code")
+    }
+
+    /**
+     * 完整 AE3 Pro 双蓝牙感应钥匙 3.0 六步配对流程：
+     * 1) 确保云端感应总开关已开启（airLock/setting openStatus=1）并同步搜出 BLE1(ZEEHOK1) 与 BLE2(ZEEHOK2)；
+     * 2) BLE1(ZEEHOK1)：0x5A→0x5D 加密认证 → 0x77 写入 8B phoneId → 可选 0x78 切 HID → 读写 0x1812 触发 iOS 系统「蓝牙配对请求」弹窗（交换 LTK）→ 0x7F 核验；
+     * 3) BLE2(ZEEHOK2 / HMI 仪表)：断开 BLE1 后连接 BLE2（自动兼容 B354 / B555 / 纯 HID 1812）→ 若有控制服务则认证+0x77+0x78 → 读写 0x1812 触发第二路 iOS 系统蓝牙配对弹窗 → 0x7F 核验；
+     * 4) 云端 POST app/inductiveUnlock/airLock/save（inductiveUnlockType = 3.0 / 2.0）写入白名单；
+     * 5) 汇总双蓝牙认证/绑定/系统 HID LTK/0x7F 核验实情并展示清晰引导。
      */
     private suspend fun handleInductivePair(params: Map<String, String>): DeviceHostResult {
         if (!ble.isAuthorized()) {
@@ -974,9 +1111,11 @@ private class IosDeviceHostSession(
             .ifBlank { vehicleRaw?.text("bluetoothAddress", "bleMac").orEmpty() }
         val ble2 = home?.text("hmiBluetoothAddress").orEmpty()
             .ifBlank { vehicleRaw?.text("hmiBluetoothAddress").orEmpty() }
+        val cloudAlreadyHid = home?.text("broadcastType") == "1"
         val targetGen = params["generation"]?.toIntOrNull()
             ?: meterInductiveGeneration(home, vehicleRaw).takeIf { it in 1..3 }
             ?: 3
+        val needDualBle = targetGen == 3 || ble2.isNotBlank()
         val opId = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
         val runId = "ios-ind-$opId"
         val phoneIdHex = stableInductivePhoneIdHex()
@@ -1005,74 +1144,233 @@ private class IosDeviceHostSession(
             )
         }
 
-        step("connecting", detail = "步骤 1/5：加载云端认证密钥并搜索 AE3 Pro 车机…")
+        step("connecting", detail = "步骤 1/6：加载云端密钥、开启感应总开关并同时搜索 BLE1(ZEEHOK1) 与 BLE2(ZEEHOK2)…")
         val material = loadGaugeBleMaterial() ?: run {
             step("error", reason = "missing_bluetooth_material", busy = false, detail = "缺少云端 encryptInfo 密钥，请先回首页下拉刷新")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
         val (bleMac, aesKey, encryptValueHex) = material
 
-        val known = discoverKnownGaugeCandidates(bleMac)
-        val triedIds = known.map { it.identifier.UUIDString }.toSet()
-        val scanned = scanGaugeCandidates(bleMac, triedIds)
-        val candidates = (known + scanned).distinctBy { it.identifier.UUIDString }
-        if (candidates.isEmpty()) {
-            step("error", reason = "no_devices", busy = false, detail = "未发现车机蓝牙（ZEEHOK1/ZEEHOK2），请靠近车辆并唤醒仪表")
+        // 先确保云端车辆级感应总开关已开（airLock/setting openStatus=1），字段与官方 InductiveKeyCloud 保持一致
+        val settingOk = runCatching {
+            val body = buildJsonObject {
+                put("inductiveUnlockType", "")
+                put("openStatus", 1)
+                put("uniqueIdentify", "")
+                put("vinNo", identity.vin)
+            }
+            val ticket = repository.prepareFeatureWrite(identity, "inductive_unlock_setting", body = body)
+            repository.confirmFeatureWrite(ticket.id).ok
+        }.getOrDefault(false)
+        IosAppLog.event("inductive-3", "AE3 Pro 双蓝牙", "cloud_setting_on=$settingOk dual=$needDualBle cloudHid=$cloudAlreadyHid")
+
+        val (ble1Candidates, initialBle2Candidates) = discoverDualInductiveCandidates(
+            ble1Mac = ble1.ifBlank { bleMac },
+            ble2Mac = ble2,
+            needBle2 = needDualBle,
+        )
+        IosAppLog.event(
+            "inductive-3",
+            "AE3 Pro 双蓝牙",
+            "scan_done ble1=${ble1Candidates.size}(${ble1Candidates.joinToString(",") { it.name.orEmpty().take(18) }}) ble2=${initialBle2Candidates.size}(${initialBle2Candidates.joinToString(",") { it.name.orEmpty().take(18) }})",
+        )
+        val combinedBle1 = (ble1Candidates + initialBle2Candidates).distinctBy { it.identifier.UUIDString }
+        if (combinedBle1.isEmpty()) {
+            step("error", reason = "no_devices", busy = false, detail = "未发现车机蓝牙（ZEEHOK1 / ZEEHOK2），请靠近车辆并唤醒仪表后重试")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
 
-        var authedPeripheral: CBPeripheral? = null
+        // ========== 步骤 2/6：BLE1 (ZEEHOK1 / T-Box) 认证 + 0x77 + 系统 HID 弹窗配对 + 0x7F 核验 ==========
+        var ble1Peripheral: CBPeripheral? = null
+        var ble1Name = ""
+        var ble1ControlSvc = ZeehoBleUuids.BLE1_SERVICE
         var lastErr = "connect_failed"
-        for ((idx, cand) in candidates.take(4).withIndex()) {
+        for ((idx, cand) in combinedBle1.take(4).withIndex()) {
             val cname = cand.name?.takeIf { it.isNotBlank() } ?: "ZEEHO-${cand.identifier.UUIDString.take(6)}"
-            step("connecting", detail = "步骤 1/5：正在连接 $cname（候选 ${idx + 1}/${minOf(4, candidates.size)}）…")
-            val (matched, connErr) = tryConnectGaugeCandidates(listOf(cand))
-            if (matched == null) {
-                lastErr = connErr
+            step("connecting", detail = "步骤 2/6：正在连接 BLE1 $cname（候选 ${idx + 1}/${minOf(4, combinedBle1.size)}）…")
+            gaugeProtocol.clearStream()
+            val chars = ble.connect(
+                peripheral = cand,
+                onNotify = { _, bytes -> handleGaugeNotify(bytes) },
+                onDisconnect = {},
+            )
+            if (chars == null) {
+                lastErr = "connect_failed"
                 continue
             }
-            step("authenticating", detail = "步骤 2/5：已连接 $cname，正在执行 0x5A→0x5D 加密握手…")
-            val (authOk, authErr) = authenticateBle1(aesKey, encryptValueHex)
+            val svc = resolveZeehoControlService(chars)
+            if (svc == null) {
+                lastErr = "service_missing"
+                ble.disconnect()
+                continue
+            }
+            step("authenticating", detail = "步骤 2/6：已连 BLE1 $cname，执行 0x5A→0x5D 认证…")
+            val (authOk, authErr) = authenticateBle1(aesKey, encryptValueHex, svc)
             if (authOk) {
-                authedPeripheral = matched
-                IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "auth_ok device=$cname")
+                ble1Peripheral = cand
+                ble1Name = cname
+                ble1ControlSvc = svc
+                IosAppLog.event("inductive-3", "BLE1($cname)", "auth_ok svc=${svc.take(8)} svcs=${chars.map { ExternalBmsIdentity.normalizeUuid(it.serviceUuid).take(8) }.distinct().joinToString(",")}")
                 break
             }
             lastErr = authErr
-            IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "auth_retry device=$cname err=$authErr", failed = true)
+            IosAppLog.event("inductive-3", "BLE1($cname)", "auth_retry err=$authErr", failed = true)
             ble.disconnect()
         }
 
-        val matched = authedPeripheral ?: run {
-            step("error", reason = lastErr, busy = false, detail = "步骤 2/5 蓝牙认证失败（$lastErr），请确认官方 App 已完全退出后重试")
+        val matchedBle1 = ble1Peripheral ?: run {
+            step("error", reason = lastErr, busy = false, detail = "步骤 2/6 BLE1 认证失败（$lastErr），请确认官方极核 App 已完全退出后台后重试")
             return DeviceHostResult("DEVICE_NOT_CONNECTED", false)
         }
-        defaults.setObject(matched.identifier.UUIDString, forKey = KEY_GAUGE_PERIPHERAL_PREFIX + identity.vin)
+        defaults.setObject(matchedBle1.identifier.UUIDString, forKey = KEY_GAUGE_PERIPHERAL_PREFIX + identity.vin)
         defaults.synchronize()
 
-        // 步骤 3/5：下发 0x77 登记本机 8 字节身份，等待 0xF7
-        step("pairing", detail = "步骤 3/5：加密认证通过，正在写入本机身份到车机 (0x77)…")
-        val (bindAck, bindErr) = sendGaugeCommand(BLE1_BIND_KEY, "0a08" + phoneIdHex, BLE1_BIND_KEY_ACK, 6_000L)
-        if (bindAck == null) {
-            IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "bind_0x77_failed err=$bindErr", failed = true)
-            step("error", reason = bindErr.ifBlank { "bind_timeout" }, busy = false, detail = "步骤 3/5 车机未响应 0x77 登记（$bindErr）")
+        step("pairing", detail = "步骤 2/6：BLE1($ble1Name) 认证通过，写入 8 字节身份 (0x77)…")
+        val (bind1Ack, bind1Err) = sendGaugeCommand(BLE1_BIND_KEY, "0a08" + phoneIdHex, BLE1_BIND_KEY_ACK, 6_000L, ble1ControlSvc)
+        if (bind1Ack == null) {
+            IosAppLog.event("inductive-3", "BLE1($ble1Name)", "bind_0x77_failed err=$bind1Err", failed = true)
+            step("error", reason = bind1Err.ifBlank { "bind_timeout" }, busy = false, detail = "步骤 2/6 BLE1 未响应 0x77 登记（$bind1Err）")
             return DeviceHostResult("DEVICE_REQUEST_FAILED", false)
         }
-        IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "bind_0x77_ack_ok phoneId=${phoneIdHex.take(6)}..")
+        IosAppLog.event("inductive-3", "BLE1($ble1Name)", "bind_0x77_ack_ok phoneId=${phoneIdHex.take(6)}..")
 
-        // 步骤 4/5：等待 500ms 后发 0x78 切换 HID 广播；AE3 Pro 默认已广播或无回包时自动放行
-        delay(500L)
-        step("pairing", detail = "步骤 4/5：车机已受理 0x77，发送 0x78 切换 HID 广播…")
-        val (hidAck, _) = sendGaugeCommand(BLE1_SWITCH_HID, "0802", BLE1_SWITCH_HID_ACK, 5_000L)
-        val hidNote = if (hidAck != null) {
-            "HID 广播切换已确认（0xF8）"
-        } else {
-            IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "hid_0x78_no_reply_autopass")
-            "AE3 Pro 未回复 0xF8（已按兼容策略自动放行）"
+        var ble1HidSwitched = false
+        if (!cloudAlreadyHid) {
+            delay(450L)
+            step("pairing", detail = "步骤 2/6：BLE1($ble1Name) 发送 0x78 切换 HID 广播…")
+            val (hidAck, _) = sendGaugeCommand(BLE1_SWITCH_HID, "0802", BLE1_SWITCH_HID_ACK, 3_500L, ble1ControlSvc)
+            ble1HidSwitched = hidAck != null
+            IosAppLog.event("inductive-3", "BLE1($ble1Name)", if (ble1HidSwitched) "hid_0x78_ack_ok" else "hid_0x78_no_reply_continue")
         }
 
-        // 步骤 5/5：云端白名单备案（POST app/inductiveUnlock/airLock/save）
-        step("pairing", detail = "步骤 5/5：$hidNote，正在同步云端 ${if (targetGen == 2) "2.0" else "3.0"} 白名单…")
+        // 关键步骤：主动读写 BLE1 的 HID(0x1812) 加密特征，唤起 iOS 原生「蓝牙配对请求」弹窗完成 LTK 绑定！
+        step("pairing", detail = "步骤 3/6：正在唤起 BLE1($ble1Name) 系统蓝牙配对弹窗，请在系统弹窗中点击「配对」…")
+        var (ble1HidBonded, ble1HidDetail) = ble.triggerSystemHidBonding(timeoutMs = 20_000L)
+        if (!ble1HidBonded && ble1HidDetail.startsWith("no_hid_1812")) {
+            // 若刚刚切了 HID 广播，断开等待 1.5s 重新连一次刷新 GATT 服务列表（获取 0x1812）
+            ble.disconnect()
+            delay(1_500L)
+            gaugeProtocol.clearStream()
+            val refreshed = ble.connect(matchedBle1, onNotify = { _, bytes -> handleGaugeNotify(bytes) }, onDisconnect = {})
+            if (refreshed != null) {
+                val retryRes = ble.triggerSystemHidBonding(timeoutMs = 20_000L)
+                ble1HidBonded = retryRes.first
+                ble1HidDetail = retryRes.second
+                // 重连后补认证以支持 0x7F 查询
+                val svc2 = resolveZeehoControlService(refreshed)
+                if (svc2 != null) {
+                    ble1ControlSvc = svc2
+                    authenticateBle1(aesKey, encryptValueHex, svc2)
+                }
+            }
+        }
+        IosAppLog.event("inductive-3", "BLE1($ble1Name)", "system_hid_bond=$ble1HidBonded detail=$ble1HidDetail")
+
+        val (q1Code, q1Detail) = queryPairStatusOnConnected(1, phoneIdHex, ble1ControlSvc)
+        IosAppLog.event("inductive-3", "BLE1($ble1Name)", "query_0x7f_role1=$q1Detail")
+
+        // ========== 步骤 4/6：BLE2 (ZEEHOK2 / HMI 仪表) 双蓝牙配对 + 系统 HID 弹窗配对 ==========
+        var ble2Summary = "无需(2.0)"
+        var ble2PairedOk = !needDualBle
+        if (needDualBle) {
+            ble.disconnect()
+            delay(450L)
+            step("connecting", detail = "步骤 4/6：BLE1 已完成，正在搜索第二路 BLE2(ZEEHOK2 / HMI 仪表)…")
+            val (_, freshBle2) = discoverDualInductiveCandidates(
+                ble1Mac = ble1.ifBlank { bleMac },
+                ble2Mac = ble2,
+                needBle2 = true,
+            )
+            val ble2Candidates = (initialBle2Candidates + freshBle2)
+                .distinctBy { it.identifier.UUIDString }
+                .filter { it.identifier.UUIDString != matchedBle1.identifier.UUIDString }
+            IosAppLog.event(
+                "inductive-3",
+                "BLE2(HMI)",
+                "candidates=${ble2Candidates.size}(${ble2Candidates.joinToString(",") { it.name.orEmpty().take(18) }})",
+            )
+
+            if (ble2Candidates.isEmpty()) {
+                ble2Summary = "未扫到 ZEEHOK2（请确认仪表屏幕亮起并靠近车头后重试）"
+                IosAppLog.event("inductive-3", "BLE2(HMI)", "no_ble2_found", failed = true)
+            } else {
+                var ble2Connected = false
+                for ((idx, cand2) in ble2Candidates.take(3).withIndex()) {
+                    val cname2 = cand2.name?.takeIf { it.isNotBlank() } ?: "ZEEHOK2-${cand2.identifier.UUIDString.take(6)}"
+                    step("connecting", detail = "步骤 4/6：正在连接 BLE2 $cname2（${idx + 1}/${minOf(3, ble2Candidates.size)}）…")
+                    gaugeProtocol.clearStream()
+                    val chars2 = ble.connect(
+                        peripheral = cand2,
+                        onNotify = { _, bytes -> handleGaugeNotify(bytes) },
+                        onDisconnect = {},
+                    )
+                    if (chars2 == null) {
+                        IosAppLog.event("inductive-3", "BLE2($cname2)", "connect_failed", failed = true)
+                        continue
+                    }
+                    ble2Connected = true
+                    defaults.setObject(cand2.identifier.UUIDString, forKey = KEY_BLE2_PERIPHERAL_PREFIX + identity.vin)
+                    defaults.synchronize()
+                    val svcs2 = chars2.map { ExternalBmsIdentity.normalizeUuid(it.serviceUuid).take(8) }.distinct().joinToString(",")
+                    val svc2 = resolveZeehoControlService(chars2)
+                    IosAppLog.event("inductive-3", "BLE2($cname2)", "connected ctrlSvc=${svc2?.take(8) ?: "none"} svcs=$svcs2")
+
+                    var b2AuthOk = false
+                    var b2BindOk = false
+                    var b2QueryDetail = "skip"
+                    if (svc2 != null) {
+                        step("authenticating", detail = "步骤 4/6：BLE2($cname2) 正在执行认证与 0x77 绑定…")
+                        val (a2, a2Err) = authenticateBle1(aesKey, encryptValueHex, svc2)
+                        b2AuthOk = a2
+                        IosAppLog.event("inductive-3", "BLE2($cname2)", "auth=$a2 err=$a2Err")
+                        if (a2) {
+                            val (bk2, bk2Err) = sendGaugeCommand(BLE1_BIND_KEY, "0a08" + phoneIdHex, BLE1_BIND_KEY_ACK, 6_000L, svc2)
+                            b2BindOk = bk2 != null
+                            IosAppLog.event("inductive-3", "BLE2($cname2)", "bind_0x77=$b2BindOk err=$bk2Err")
+                            if (!cloudAlreadyHid) {
+                                delay(350L)
+                                sendGaugeCommand(BLE1_SWITCH_HID, "0802", BLE1_SWITCH_HID_ACK, 3_000L, svc2)
+                            }
+                        }
+                    }
+
+                    // 关键步骤：唤起 BLE2 的 iOS 系统「蓝牙配对请求」弹窗！
+                    step("pairing", detail = "步骤 4/6：正在唤起 BLE2($cname2) 系统蓝牙配对弹窗，请在系统弹窗中点击「配对」…")
+                    var (b2HidOk, b2HidDetail) = ble.triggerSystemHidBonding(timeoutMs = 20_000L)
+                    if (!b2HidOk && b2HidDetail.startsWith("no_hid_1812")) {
+                        ble.disconnect()
+                        delay(1_500L)
+                        gaugeProtocol.clearStream()
+                        val refreshed2 = ble.connect(cand2, onNotify = { _, bytes -> handleGaugeNotify(bytes) }, onDisconnect = {})
+                        if (refreshed2 != null) {
+                            val r2 = ble.triggerSystemHidBonding(timeoutMs = 20_000L)
+                            b2HidOk = r2.first
+                            b2HidDetail = r2.second
+                        }
+                    }
+                    IosAppLog.event("inductive-3", "BLE2($cname2)", "system_hid_bond=$b2HidOk detail=$b2HidDetail")
+
+                    if (svc2 != null && b2AuthOk) {
+                        val (_, q2d) = queryPairStatusOnConnected(2, phoneIdHex, svc2)
+                        b2QueryDetail = q2d
+                        IosAppLog.event("inductive-3", "BLE2($cname2)", "query_0x7f_role2=$q2d")
+                    }
+
+                    ble2PairedOk = b2BindOk || b2HidOk
+                    ble2Summary = "$cname2(" +
+                        (if (svc2 != null) "认证${if (b2AuthOk) "✓" else "×"}/0x77${if (b2BindOk) "✓" else "×"}/" else "纯HID/") +
+                        "系统配对${if (b2HidOk) "✓" else "×[$b2HidDetail]"}" +
+                        (if (b2QueryDetail != "skip") "/0x7F:$b2QueryDetail" else "") + ")"
+                    break
+                }
+                if (!ble2Connected) {
+                    ble2Summary = "ZEEHOK2 连接失败，请唤醒仪表后重试"
+                }
+            }
+        }
+
+        // ========== 步骤 5/6：云端白名单备案（POST app/inductiveUnlock/airLock/save） ==========
+        step("pairing", detail = "步骤 5/6：正在同步云端 ${if (targetGen == 2) "2.0" else "3.0"} 白名单…")
         val cloudType = if (targetGen == 2) "2.0" else "3.0"
         val saveBody = buildJsonObject {
             put("inductiveUnlockType", cloudType)
@@ -1085,15 +1383,31 @@ private class IosDeviceHostSession(
             repository.confirmFeatureWrite(ticket.id).ok
         }.getOrDefault(false)
 
-        // 保活开启周期遥测，防止连接立即空闲断开
-        sendGaugeCommand(BLE1_PERIOD, "0801", BLE1_PERIOD_ACK, 3_000L)
-
-        val finalDetail = if (cloudOk) {
-            "全部 5 步完成！车机已登记（0x77）且云端 $cloudType 白名单已备案；$hidNote"
-        } else {
-            "车机本地登记已完成（0x77），控车与连接已可用；云端白名单同步未确认（可稍后重试）；$hidNote"
+        // ========== 步骤 6/6：回连 BLE1 开启保活遥测并汇报双蓝牙实情 ==========
+        ble.disconnect()
+        delay(300L)
+        gaugeProtocol.clearStream()
+        val finalChars = ble.connect(matchedBle1, onNotify = { _, bytes -> handleGaugeNotify(bytes) }, onDisconnect = {})
+        if (finalChars != null) {
+            val finalSvc = resolveZeehoControlService(finalChars) ?: ZeehoBleUuids.BLE1_SERVICE
+            val (reAuthOk, _) = authenticateBle1(aesKey, encryptValueHex, finalSvc)
+            if (reAuthOk) sendGaugeCommand(BLE1_PERIOD, "0801", BLE1_PERIOD_ACK, 3_000L, finalSvc)
         }
-        IosAppLog.event("inductive-3", "AE3 Pro 蓝牙钥匙", "pair_done cloudOk=$cloudOk type=$cloudType")
+
+        val ble1Summary = "$ble1Name(认证✓/0x77✓/系统配对${if (ble1HidBonded) "✓" else "×[$ble1HidDetail]"}/0x7F:$q1Detail)"
+        val finalDetail = buildString {
+            append("BLE1：$ble1Summary；")
+            if (needDualBle) append("BLE2：$ble2Summary；")
+            append("云端 $cloudType：${if (cloudOk) "✓" else "未确认"}。")
+            if (!ble1HidBonded || (needDualBle && !ble2PairedOk)) {
+                append("请检查 iPhone「设置→蓝牙」是否已配对 ZEEHOK1 与 ZEEHOK2（如旧配对异常请先忽略设备后重配）。")
+            }
+        }
+        IosAppLog.event(
+            "inductive-3",
+            "AE3 Pro 双蓝牙完成",
+            "cloudOk=$cloudOk ble1Hid=$ble1HidBonded ble2Ok=$ble2PairedOk q1=$q1Detail type=$cloudType",
+        )
         step("ready", reason = "", busy = false, detail = finalDetail, acceptedEvent = true)
         return DeviceHostResult("PAIR_REQUEST_STARTED", true)
     }
@@ -1554,6 +1868,7 @@ private class IosDeviceHostSession(
         private const val KEY_BOOST_THRESHOLD = "zeehocoui.gauge.boost_threshold.v1"
         private const val KEY_GPS_MODE = "zeehocoui.gauge.gps_mode.v1"
         private const val KEY_GAUGE_PERIPHERAL_PREFIX = "zeehocoui.gauge.peripheral.v1."
+        private const val KEY_BLE2_PERIPHERAL_PREFIX = "zeehocoui.ble2.peripheral.v1."
         private const val KEY_INDUCTIVE_PHONE_ID = "zeehocoui.inductive.phone_id.v1"
         private const val BLE1_AUTH = 90
         private const val BLE1_CHALLENGE = 91
@@ -1563,12 +1878,14 @@ private class IosDeviceHostSession(
         private const val BLE1_BIND_KEY = 0x77
         private const val BLE1_SWITCH_HID = 0x78
         private const val BLE1_PERIOD = 124
+        private const val BLE1_PAIR_QUERY = 127
         private const val BLE1_DEFAULT_RESULT = 0xf2
         private const val BLE1_DASH_RESULT = 0xf3
         private const val BLE1_BIND_KEY_ACK = 0xf7
         private const val BLE1_SWITCH_HID_ACK = 0xf8
         private const val BLE1_PERIOD_ACK = 0xfc
         private const val BLE1_PERIOD_RESULT = 0xfd
+        private const val BLE1_PAIR_QUERY_ACK = 0xff
     }
 }
 

@@ -49,6 +49,7 @@ internal data class IosBleCharacteristicInfo(
     val characteristic: CBCharacteristic,
     val supportsWriteWithResponse: Boolean = writable,
     val supportsWriteWithoutResponse: Boolean = false,
+    val readable: Boolean = false,
 )
 
 /**
@@ -71,11 +72,13 @@ internal class IosBleTransport {
     private var pendingDiscover: CancellableContinuation<List<IosBleCharacteristicInfo>>? = null
     private var pendingWrite: CancellableContinuation<Boolean>? = null
     private var pendingNotify: CancellableContinuation<Boolean>? = null
+    private var pendingRead: CancellableContinuation<Pair<ByteArray?, String>>? = null
     private var pendingServicesCount = 0
     private var pendingConnectPeripheral: CBPeripheral? = null
     private var pendingDiscoverPeripheral: CBPeripheral? = null
     private var pendingWriteCharacteristic: CBCharacteristic? = null
     private var pendingNotifyCharacteristic: CBCharacteristic? = null
+    private var pendingReadCharacteristic: CBCharacteristic? = null
     private var discoverGeneration = 0
     private var lastWriteCallbackError: String = ""
     var lastWriteError: String = ""
@@ -218,6 +221,92 @@ internal class IosBleTransport {
         }
     }
 
+    fun connectedCharacteristics(): List<IosBleCharacteristicInfo> = characteristics.values.toList()
+
+    /**
+     * 读取指定 GATT 特征值。
+     * 在 iOS CoreBluetooth 中，读取带加密/认证要求的 HID(0x1812) 特征会自动触发系统级「蓝牙配对请求」弹窗并完成 LTK 绑定，
+     * 因此默认给足 15 秒等待用户点击「配对」。
+     */
+    suspend fun read(
+        characteristicUuid: String,
+        serviceUuid: String? = null,
+        timeoutMs: Long = 15_000L,
+    ): Pair<ByteArray?, String> {
+        val peripheral = connectedPeripheral ?: return null to "not_connected"
+        val target = findCharacteristic(characteristicUuid, serviceUuid) ?: return null to "char_not_found"
+        if (!target.readable) return null to "not_readable"
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<Pair<ByteArray?, String>> { cont ->
+                pendingRead = cont
+                pendingReadCharacteristic = target.characteristic
+                cont.invokeOnCancellation {
+                    if (pendingRead === cont) {
+                        pendingRead = null
+                        pendingReadCharacteristic = null
+                    }
+                }
+                peripheral.readValueForCharacteristic(target.characteristic)
+            }
+        } ?: run {
+            if (pendingReadCharacteristic === target.characteristic) {
+                pendingRead = null
+                pendingReadCharacteristic = null
+            }
+            null to "read_timeout_${timeoutMs}ms"
+        }
+    }
+
+    /**
+     * 针对当前已连接外设的 HID(0x1812) 服务发起加密特征读取/通知订阅，
+     * 主动触发 iOS 系统「蓝牙配对请求」弹窗以完成 SMP 绑定并交换 LTK。
+     */
+    suspend fun triggerSystemHidBonding(timeoutMs: Long = 20_000L): Pair<Boolean, String> {
+        val allChars = characteristics.values.toList()
+        val services = allChars.map { ExternalBmsIdentity.normalizeUuid(it.serviceUuid) }.distinct()
+        val hidChars = allChars.filter {
+            matchUuid(it.serviceUuid, ZeehoBleUuids.HID_SERVICE) ||
+                ExternalBmsIdentity.normalizeUuid(it.serviceUuid) == "00001812-0000-1000-8000-00805F9B34FB"
+        }
+        if (hidChars.isEmpty()) {
+            val shortSvcs = services.joinToString(",") { it.take(8) }.take(80)
+            return false to "no_hid_1812(svcs=$shortSvcs)"
+        }
+        val notes = mutableListOf<String>()
+        var anyOk = false
+
+        // 1. 优先读取 HID Report Map (2A4B) / HID Info (2A4A) / Report (2A4D) / Protocol Mode (2A4E)
+        val preferredReadUuids = listOf("2A4B", "2A4A", "2A4D", "2A4E")
+        val readableCandidates = buildList {
+            for (u in preferredReadUuids) {
+                hidChars.firstOrNull { it.readable && matchUuid(it.uuid, u) }?.let(::add)
+            }
+            hidChars.filter { it.readable }.forEach { ch -> if (none { it === ch }) add(ch) }
+        }
+        for (ch in readableCandidates.take(2)) {
+            val (data, err) = read(ch.uuid, ch.serviceUuid, timeoutMs = timeoutMs)
+            if (data != null) {
+                anyOk = true
+                notes += "r:${ch.uuid.take(4)}=${data.size}B"
+                break
+            } else {
+                notes += "r:${ch.uuid.take(4)}=$err"
+            }
+        }
+
+        // 2. 订阅 HID Report (2A4D) 通知：部分固件将认证门控挂在 2A4D 的 CCCD 写入上
+        val notifyTarget = hidChars.firstOrNull { it.notifiable && matchUuid(it.uuid, "2A4D") }
+            ?: hidChars.firstOrNull { it.notifiable }
+        if (notifyTarget != null) {
+            val nOk = enableNotifyAndWait(notifyTarget.uuid, timeoutMs = timeoutMs, serviceUuid = notifyTarget.serviceUuid)
+            if (nOk) anyOk = true
+            notes += "n:${notifyTarget.uuid.take(4)}=${if (nOk) "ok" else "fail"}"
+        }
+
+        val summary = notes.joinToString(",").ifBlank { "hid_empty" }
+        return anyOk to (if (anyOk) "hid_bonded($summary)" else "hid_failed($summary)")
+    }
+
     fun enableNotify(characteristicUuid: String, serviceUuid: String? = null): Boolean {
         val peripheral = connectedPeripheral ?: return false
         val target = findCharacteristic(characteristicUuid, serviceUuid) ?: return false
@@ -343,6 +432,7 @@ internal class IosBleTransport {
         onDisconnected = null
         pendingWrite?.let { if (it.isActive) it.resume(false) }; pendingWrite = null; pendingWriteCharacteristic = null
         pendingNotify?.let { if (it.isActive) it.resume(false) }; pendingNotify = null; pendingNotifyCharacteristic = null
+        pendingRead?.let { if (it.isActive) it.resume(null to "disconnected") }; pendingRead = null; pendingReadCharacteristic = null
         if (mgr != null && p != null) {
             mgr.cancelPeripheralConnection(p)
         }
@@ -427,6 +517,7 @@ internal class IosBleTransport {
             connectedPeripheral = null
             pendingWrite?.let { if (it.isActive) it.resume(false) }; pendingWrite = null; pendingWriteCharacteristic = null
             pendingNotify?.let { if (it.isActive) it.resume(false) }; pendingNotify = null; pendingNotifyCharacteristic = null
+            pendingRead?.let { if (it.isActive) it.resume(null to (error?.localizedDescription ?: "disconnected")) }; pendingRead = null; pendingReadCharacteristic = null
             onDisconnected?.invoke(error?.localizedDescription)
         }
     }
@@ -463,6 +554,7 @@ internal class IosBleTransport {
                 val withResp = (props and CBCharacteristicPropertyWrite) != 0uL
                 val withoutResp = (props and CBCharacteristicPropertyWriteWithoutResponse) != 0uL
                 val writable = withResp || withoutResp
+                val readable = (props and CBCharacteristicPropertyRead) != 0uL
                 val notifiable = (props and (CBCharacteristicPropertyNotify or CBCharacteristicPropertyIndicate)) != 0uL
                 characteristics["$svcUuid/$uuid"] = IosBleCharacteristicInfo(
                     uuid = uuid,
@@ -472,6 +564,7 @@ internal class IosBleTransport {
                     characteristic = ch,
                     supportsWriteWithResponse = withResp,
                     supportsWriteWithoutResponse = withoutResp,
+                    readable = readable,
                 )
             }
             pendingServicesCount = (pendingServicesCount - 1).coerceAtLeast(0)
@@ -490,10 +583,27 @@ internal class IosBleTransport {
             error: NSError?,
         ) {
             if (connectedPeripheral?.identifier?.UUIDString != peripheral.identifier.UUIDString) return
+            val charUuid = didUpdateValueForCharacteristic.UUID.UUIDString
+            val readTarget = pendingReadCharacteristic
+            if (readTarget != null && matchUuid(readTarget.UUID.UUIDString, charUuid)) {
+                val cont = pendingRead
+                pendingRead = null
+                pendingReadCharacteristic = null
+                if (cont != null && cont.isActive) {
+                    if (error != null) {
+                        cont.resume(null to "att_err_${error.code}_${error.localizedDescription.take(60)}")
+                    } else {
+                        val bytes = didUpdateValueForCharacteristic.value?.toByteArray() ?: ByteArray(0)
+                        cont.resume(bytes to "")
+                    }
+                }
+                return
+            }
+            if (error != null) return
             val data = didUpdateValueForCharacteristic.value ?: return
             val bytes = data.toByteArray()
             if (bytes.isNotEmpty()) {
-                onNotifyData?.invoke(didUpdateValueForCharacteristic.UUID.UUIDString, bytes)
+                onNotifyData?.invoke(charUuid, bytes)
             }
         }
 

@@ -187,8 +187,39 @@ public fun ZeehoCouiApp(
             !appSettingsVisible &&
             hostRequest == null &&
             nativeTabBarOverlayCount == 0
-        LaunchedEffect(nativeTabBar, nativeTabBarVisible) {
-            nativeTabBar?.setVisible(nativeTabBarVisible)
+        val homeScrollCollapsedFlow = remember(nativeTabBar) {
+            nativeTabBar?.homeScrollCollapsed ?: kotlinx.coroutines.flow.MutableStateFlow(false)
+        }
+        val homeScrollCollapsed by homeScrollCollapsedFlow.collectAsState()
+        val activeRootPath = (activeRoute as? AppRoute)?.path?.substringBefore('/')?.substringBefore('?').orEmpty()
+        val nativeTabBarMode = when {
+            appSettingsVisible || hostRequest != null || nativeTabBarOverlayCount > 0 ->
+                io.github.lswlc33.zeehocoui.platform.NativeTabBarMode.Hidden
+            nativeTabBarVisible ->
+                if (homeScrollCollapsed) io.github.lswlc33.zeehocoui.platform.NativeTabBarMode.Collapsed
+                else io.github.lswlc33.zeehocoui.platform.NativeTabBarMode.Expanded
+            activeRootPath in setOf(
+                "big_map", "gauge", "cast", "carplay", "carlife", "vehicle_link",
+                "projection_mirror", "projection_car_link", "projection_navigation", "ota_push",
+            ) -> io.github.lswlc33.zeehocoui.platform.NativeTabBarMode.Hidden
+            else -> io.github.lswlc33.zeehocoui.platform.NativeTabBarMode.Collapsed
+        }
+        LaunchedEffect(nativeTabBar, nativeTabBarMode) {
+            nativeTabBar?.setMode(nativeTabBarMode)
+        }
+        LaunchedEffect(activeRoute, nativeTabBar) {
+            if (activeRoute == AppRoute.Home) {
+                nativeTabBar?.setHomeScrollCollapsed(false)
+            }
+        }
+        LaunchedEffect(nativeTabBar) {
+            nativeTabBar?.returnToRootTab?.collect {
+                appSettingsModal = false
+                appSettingsVisible = false
+                parkingVisit = null
+                while (stack.size > 1) stack.removeLastOrNull()
+                nativeTabBar.setHomeScrollCollapsed(false)
+            }
         }
         // Hosts pass a method reference (new identity on every recomposition of the host content).
         // Keying this effect on that parameter re-ran the host's window/system-bar reconfigure on

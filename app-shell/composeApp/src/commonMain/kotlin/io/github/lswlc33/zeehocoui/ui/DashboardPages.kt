@@ -108,6 +108,7 @@ internal fun DashboardPage(
     LaunchedEffect(tab, nativeTabBar) {
         val target = tab.coerceIn(0, 3)
         if (target != tab) tab = target
+        nativeTabBar?.setHomeScrollCollapsed(false)
         nativeTabBar?.setSelectedTab(target)
         if (pagerState.currentPage != target) {
             programmaticTarget = target
@@ -153,7 +154,7 @@ internal fun DashboardPage(
         }) {
             CompositionLocalProvider(LocalCouiBottomBarClearance provides (if (nativeTabBar != null) 24.dp else 86.dp)) {
                 Box(Modifier.fillMaxSize()) {
-                    HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 2, key = { it }) { page ->
+                    HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1, key = { it }) { page ->
                         val bar = rememberSharedCommonTopBarState()
                         val emptyAccount = state.accountsLoaded && state.accounts.isEmpty()
                         val onProfileIconClick = rememberProfileTopBarIconClick()

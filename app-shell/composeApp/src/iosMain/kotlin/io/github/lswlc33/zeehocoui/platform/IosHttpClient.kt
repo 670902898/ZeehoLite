@@ -31,3 +31,25 @@ fun createIosHttpClient(resourceSeconds: Long = 20): HttpClient = HttpClient(Dar
         }
     }
 }
+
+/** 专用于 3D 车模等大体积静态资源（如 7MB+ 官方 GLB）下载：放宽超时并允许 CDN 重定向。 */
+fun createIosModelDownloadClient(resourceSeconds: Long = 120): HttpClient = HttpClient(Darwin) {
+    expectSuccess = false
+    followRedirects = true
+    install(HttpTimeout) {
+        requestTimeoutMillis = resourceSeconds * 1000
+        connectTimeoutMillis = 20_000
+        socketTimeoutMillis = 60_000
+    }
+    engine {
+        configureSession {
+            HTTPShouldSetCookies = false
+            HTTPCookieStorage = null
+            URLCredentialStorage = null
+            URLCache = null
+            requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData
+            timeoutIntervalForRequest = 60.0
+            timeoutIntervalForResource = resourceSeconds.toDouble()
+        }
+    }
+}
