@@ -16,10 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'macOS 构建机（排队拥堵时可在 macos-26 与 macos-15 间切换）'
+        description: 'macOS 构建机（Intel 机池排队少，ARM64 机池编译快）'
         type: choice
-        default: 'macos-26'
+        default: 'macos-15-intel'
         options:
+          - 'macos-15-intel'
           - 'macos-26'
           - 'macos-15'
   workflow_call:
@@ -29,7 +30,7 @@ on:
         default: false
       runner:
         type: string
-        default: 'macos-26'
+        default: 'macos-15-intel'
 
 permissions:
   contents: write
@@ -41,8 +42,8 @@ concurrency:
 jobs:
   build-ios:
     name: Release iphoneos (unsigned)
-    # 默认使用 macos-26（原生带 Xcode 26.x，避开 macos-15 高峰拥堵）；手动触发可切回 macos-15。
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    # 首次预发布优先走 Intel 机池（避开 ARM64 高峰排队），点 Re-run 自动切换至 macos-26；手动触发可指定任意机池。
+    runs-on: ${{ inputs.runner || (!inputs.publish_release && github.run_attempt == '1' && 'macos-15-intel' || 'macos-26') }}
     timeout-minutes: 90
     env:
       RELEASE_CHANNEL: ${{ inputs.publish_release && 'release' || 'prerelease' }}

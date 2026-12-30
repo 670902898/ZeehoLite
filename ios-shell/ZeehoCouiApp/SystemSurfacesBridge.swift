@@ -682,6 +682,10 @@ private actor CouiLiveActivities {
     private var generation: UInt64 = 0
     private var currentOwner: SystemSnapshotOwner?
     private let gate = SystemActivityOperationGate.shared
+    private var syncing = false
+    private var pending: (snapshot: SystemSnapshot?, kind: ZeehoActivityKind?, ticket: UInt64)?
+    /// 本地强引用缓存刚创建成功的实时活动，防止 ActivityKit 跨进程列表短暂滞后导致并发重复创建 2~5 个副本。
+    private var trackedActivities: [String: Activity<ZeehoActivityAttributes>] = [:]
 
     private func record(_ outcome: CouiLiveActivityOutcome, owner: SystemSnapshotOwner?,
                         kind: ZeehoActivityKind?, ticket: UInt64, activityID: String? = nil,
@@ -695,12 +699,44 @@ private actor CouiLiveActivities {
         guard ticket >= generation else { return }
         generation = ticket
         currentOwner = snapshot?.owner
+        pending = (snapshot, kind, ticket)
+        // 严格串行化，彻底消除 Swift actor 在 await 挂起点重入造成的并发多次 Activity.request 竞态
+        guard !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        while let next = pending {
+            pending = nil
+            await runSynchronize(next.snapshot, kind: next.kind, ticket: next.ticket)
+        }
+    }
+
+    private func runSynchronize(_ snapshot: SystemSnapshot?, kind: ZeehoActivityKind?, ticket: UInt64) async {
+        var allById = trackedActivities
         for activity in Activity<ZeehoActivityAttributes>.activities {
+            allById[activity.id] = activity
+        }
+        // 清理系统已终止的陈旧引用
+        for (id, activity) in allById where activity.activityState == .ended || activity.activityState == .dismissed {
+            trackedActivities.removeValue(forKey: id)
+            allById.removeValue(forKey: id)
+        }
+
+        // 全局强制只保留最多 1 个匹配当前车辆与类型的活跃实时活动，其余多余/过期(.stale)/重复副本一律立即结束
+        var keptID: String? = nil
+        if let snapshot = snapshot, let kind = kind {
+            if let existing = allById.values.first(where: {
+                $0.attributes.owner == snapshot.owner && $0.attributes.kind == kind && $0.activityState == .active
+            }) {
+                keptID = existing.id
+            }
+        }
+
+        for activity in allById.values {
             await gate.acquire(activity.id)
-            guard generation == ticket else { await gate.release(activity.id); return }
-            if snapshot == nil || kind == nil || activity.attributes.owner != snapshot?.owner || activity.attributes.kind != kind {
+            if activity.id != keptID {
                 if #available(iOS 16.2, *) { await activity.end(nil, dismissalPolicy: .immediate) }
                 else { await activity.end(dismissalPolicy: .immediate) }
+                trackedActivities.removeValue(forKey: activity.id)
                 record(.ended, owner: activity.attributes.owner, kind: activity.attributes.kind,
                        ticket: ticket, activityID: activity.id)
             } else if let snapshot = snapshot, let kind = kind {
@@ -721,11 +757,13 @@ private actor CouiLiveActivities {
                 if #available(iOS 16.2, *) {
                     await activity.update(ActivityContent(state: state, staleDate: SystemActivityPolicy.staleDate(next, kind: kind)))
                 } else { await activity.update(using: state) }
+                trackedActivities[activity.id] = activity
                 record(.updated, owner: snapshot.owner, kind: kind, ticket: ticket, activityID: activity.id)
             }
             await gate.release(activity.id)
         }
-        guard ticket == generation, let snapshot = snapshot, let kind = kind,
+
+        guard ticket == generation, keptID == nil, let snapshot = snapshot, let kind = kind,
               currentOwner == snapshot.owner else { return }
         guard !snapshot.isStale() else {
             record(.sourceStale, owner: snapshot.owner, kind: kind, ticket: ticket)
@@ -735,6 +773,7 @@ private actor CouiLiveActivities {
             record(.disabled, owner: snapshot.owner, kind: kind, ticket: ticket)
             return
         }
+        // 二次兜底复查：若系统列表刚刚同步出匹配的活跃活动，绝不重复创建
         if Activity<ZeehoActivityAttributes>.activities.contains(where: {
             $0.attributes.owner == snapshot.owner && $0.attributes.kind == kind && $0.activityState == .active
         }) { return }
@@ -768,6 +807,7 @@ private actor CouiLiveActivities {
             } else {
                 activity = try Activity.request(attributes: attributes, contentState: state, pushType: nil)
             }
+            trackedActivities[activity.id] = activity
             record(.started, owner: snapshot.owner, kind: kind, ticket: ticket, activityID: activity.id)
         } catch {
             // Keep the real failure observable without exposing ActivityKit error payloads.
