@@ -3,9 +3,9 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' 'Usage: bash ios-shell/scripts/build-ios.sh [--configuration Debug|Release] [--sdk iphonesimulator|iphoneos] [--destination VALUE] [--derived-data PATH] [--signing unsigned|configured] [--setting KEY=VALUE ...] [--quiet]' \
-        'Builds the shared Xcode scheme (unsigned by default; configured signing uses local Xcode settings). No archive, export, upload, or installation is performed.' \
+        'Builds the Pure Swift Xcode scheme (unsigned by default; configured signing uses local Xcode settings). No archive, export, upload, or installation is performed.' \
         'Repeatable --setting entries are forwarded to xcodebuild as build settings; --quiet suppresses xcodebuild log output.' \
-        'Only arm64 iOS devices and arm64 simulators are supported. macOS, full Xcode, and a JDK are required.'
+        'Only arm64 iOS devices and arm64 simulators are supported. macOS and full Xcode are required (no JDK or Gradle needed).'
 }
 fail() { printf 'error: %s\n' "$*" >&2; exit 69; }
 configuration=Debug
@@ -45,8 +45,6 @@ command -v xcrun >/dev/null || fail "xcrun is missing; install and select full X
 command -v python3 >/dev/null || fail "Python 3 is required for native product verification."
 xcodebuild -version
 xcrun --sdk "$sdk" --show-sdk-path >/dev/null
-if [[ -n "${JAVA_HOME:-}" ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
-command -v java >/dev/null || fail "A JDK is required by Gradle (JDK 21 recommended); configure JAVA_HOME."
 
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ios_root="$(cd "$script_directory/.." && pwd)"
@@ -68,8 +66,6 @@ xcode_arguments=(
     -destination "$destination"
     -derivedDataPath "$derived_data"
 )
-# macOS ships bash 3.2, where expanding an empty array under 'set -u' aborts with
-# "unbound variable". Optional argument groups are therefore only appended when non-empty.
 if [[ ${#signing_arguments[@]} -gt 0 ]]; then xcode_arguments+=("${signing_arguments[@]}"); fi
 xcodebuild "${xcode_arguments[@]}" -showBuildSettings -json > "$settings_file"
 build_arguments=("${xcode_arguments[@]}")
@@ -80,7 +76,7 @@ xcodebuild "${build_arguments[@]}" build
 app="$derived_data/Build/Products/$configuration-$sdk/ZeehoCouiApp.app"
 [[ -d "$app" ]] || fail "xcodebuild completed without the expected app directory: $app."
 [[ -f "$app/PrivacyInfo.xcprivacy" ]] || fail "The app privacy manifest was not packaged."
-[[ -d "$app/compose-resources" ]] || fail "The shared Compose resource directory was not packaged."
-[[ -n "$(find "$app/compose-resources" -type f -print -quit)" ]] || fail "The packaged Compose resource directory is empty."
+[[ -f "$app/vehicle-viewer/model-viewer-umd.min.js" ]] || fail "The offline 3D model-viewer directory was not packaged."
+[[ -f "$app/coui_audio_market.json" ]] || fail "The bundled audio market JSON was not packaged."
 python3 "$script_directory/verify-products.py" "$app" "$(dirname "$app")" "$settings_file" "$signing" "$sdk"
 printf 'App built (%s): %s\n' "$signing" "$app"

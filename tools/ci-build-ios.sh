@@ -6,13 +6,13 @@ set -euo pipefail
 fail() { printf 'error: %s\n' "$*" >&2; exit 69; }
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' 'Usage: bash tools/ci-build-ios.sh' \
-        'Requires macOS, full Xcode, JDK 21, Python 3 and zip. Builds Release/iphoneos unsigned; never publishes.' \
+        'Requires macOS, full Xcode, Python 3 and zip. Builds Pure Swift Release/iphoneos unsigned; never publishes.' \
         'Outputs ios-shell/build/ci/unsigned-*/ZeehoCouiApp-unsigned.ipa.'
     exit 0
 fi
 [[ $# -eq 0 ]] || fail "Unknown argument: $1 (see --help)."
 [[ "$(uname -s)" == Darwin ]] || fail "Unsigned IPA requires macOS with full Xcode; no iOS compilation was attempted."
-for tool in xcodebuild xcrun java python3 zip ditto; do
+for tool in xcodebuild xcrun python3 zip ditto; do
     command -v "$tool" >/dev/null || fail "Required build tool is missing: $tool."
 done
 
@@ -51,8 +51,8 @@ esac
 if [[ "${GITHUB_ACTIONS:-false}" == "true" && -n "$update_channel" ]]; then
     plist="$app/Info.plist"
     [[ -f "$plist" ]] || fail "Built app plist is missing: $plist."
-    version_name="$(sed -n 's/^webnext.versionName=//p' "$repository_root/app-shell/gradle.properties" | head -n 1)"
-    version_code="$(sed -n 's/^webnext.versionCode=//p' "$repository_root/app-shell/gradle.properties" | head -n 1)"
+    version_name="$(sed -n 's/^MARKETING_VERSION = //p' "$repository_root/ios-shell/Configuration/Base.xcconfig" | head -n 1 | tr -d '[:space:]')"
+    version_code="$(sed -n 's/^CURRENT_PROJECT_VERSION = //p' "$repository_root/ios-shell/Configuration/Base.xcconfig" | head -n 1 | tr -d '[:space:]')"
     run_id="${GITHUB_RUN_ID:-}"
     run_attempt="${GITHUB_RUN_ATTEMPT:-}"
     commit="${GITHUB_SHA:-}"

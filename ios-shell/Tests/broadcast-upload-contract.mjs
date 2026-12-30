@@ -84,7 +84,7 @@ for(const config of extensionConfigs){
   assert.ok(config.includes('CODE_SIGN_ENTITLEMENTS = BroadcastUpload/BroadcastUpload.entitlements;'));
   for(const framework of ['Network','ReplayKit','VideoToolbox']) assert.ok(config.includes('"-framework", '+framework),'BroadcastUpload does not link '+framework);
 }
-assert.ok(baseConfig.includes('-framework ZeehoCoui'),'Host does not link ZeehoCoui');
+assert.ok(!baseConfig.includes('-framework ZeehoCoui'),'Pure Swift host must not link KMP ZeehoCoui');
 assert.ok(!project.includes('Embed Frameworks'),'static ZeehoCoui framework must not be embedded');
 assert.ok(info.includes('<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>'));
 assert.match(info,/<key>NSExtensionPointIdentifier<\/key><string>com\.apple\.broadcast-services-upload<\/string>/);

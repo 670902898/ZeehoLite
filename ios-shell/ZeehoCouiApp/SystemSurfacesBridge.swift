@@ -4,7 +4,6 @@ import CoreLocation
 import WidgetKit
 import ActivityKit
 import ZeehoSystemShared
-import ZeehoCoui
 
 /// The sole COUI/native boundary for iOS Widgets, Live Activities, and Background Location Keep-Alive.
 /// Responses distinguish a committed snapshot from an asynchronously queued ActivityKit update.

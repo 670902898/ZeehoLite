@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import ZeehoCoui
 
 /// Kotlin/Native adapter for the real CarPlaySessionController facade.
 /// The controller owns the verified accessory, RTSP session, and H264Surface preview.

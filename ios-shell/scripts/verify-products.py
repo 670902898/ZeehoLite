@@ -55,7 +55,7 @@ def binary(bundle, expected_id):
     return info
 
 settings = {item['target']: item['buildSettings'] for item in json.loads(Path(settings_file).read_text())}
-for target, minimum, entitlements in [('ZeehoCouiApp', '15.0', 'Entitlements/App.entitlements'), ('ZeehoCouiWidgets', '15.4', 'Entitlements/Widgets.entitlements'), ('BroadcastUpload', '15.0', 'BroadcastUpload/BroadcastUpload.entitlements')]:
+for target, minimum, entitlements in [('ZeehoCouiApp', '17.0', 'Entitlements/App.entitlements'), ('ZeehoCouiWidgets', '17.0', 'Entitlements/Widgets.entitlements'), ('BroadcastUpload', '17.0', 'BroadcastUpload/BroadcastUpload.entitlements')]:
     value = settings[target]
     require(value['IPHONEOS_DEPLOYMENT_TARGET'] == minimum, 'Unexpected deployment target: ' + target)
     require(value['CODE_SIGN_ENTITLEMENTS'] == entitlements, 'Missing scoped signing entitlements: ' + target)
@@ -69,7 +69,7 @@ for target, minimum, entitlements in [('ZeehoCouiApp', '15.0', 'Entitlements/App
 require(settings['ZeehoCouiWidgets']['APPLICATION_EXTENSION_API_ONLY'] == 'YES', 'Extension safety must be enabled')
 shared_settings = settings['ZeehoSystemShared']
 require(shared_settings['MACH_O_TYPE'] == 'staticlib' and shared_settings['DEFINES_MODULE'] == 'YES', 'Shared module must be a static framework')
-require(shared_settings['IPHONEOS_DEPLOYMENT_TARGET'] == '15.0', 'Shared framework must remain available to iOS 15 host')
+require(shared_settings['IPHONEOS_DEPLOYMENT_TARGET'] == '17.0', 'Shared framework must match iOS 17 host')
 
 host = binary(app, 'io.github.lswlc33.zeehocoui.ios')
 # The legacy iOS CarPlay receiver was intentionally removed. The current app target
@@ -84,7 +84,7 @@ broadcast = extension_binary(broadcast_extension, 'io.github.lswlc33.zeehocoui.i
 require(broadcast['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.broadcast-services-upload', 'Expected Broadcast Upload extension point')
 require(broadcast['NSExtension']['NSExtensionPrincipalClass'].endswith('.SampleHandler'), 'Expected Broadcast Upload SampleHandler principal class')
 require(host.get('NSSupportsLiveActivities') is True, 'Host must declare Live Activities support')
-require(float(host['MinimumOSVersion']) == 15.0 and float(widget['MinimumOSVersion']) == 15.4, 'Unexpected packaged availability')
+require(float(host['MinimumOSVersion']) == 17.0 and float(widget['MinimumOSVersion']) == 17.0, 'Unexpected packaged availability')
 for field in ['CFBundleShortVersionString', 'CFBundleVersion']:
     require(host[field] == widget[field], 'Host/extension version mismatch')
 metadata = extension / 'Metadata.appintents' / 'extract.actionsdata'

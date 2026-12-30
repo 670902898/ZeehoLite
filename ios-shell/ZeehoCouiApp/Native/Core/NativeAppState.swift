@@ -1,0 +1,684 @@
+import Combine
+import CoreLocation
+import Foundation
+import SwiftUI
+import ZeehoSystemShared
+
+/// 车辆 3D/2D 外观与车漆涂装偏好（支持官方 3D、zeeho-3d-models 在线预设库、本地 .glb/图片与实时车漆改色）
+struct VehicleArtworkPreference: Codable, Equatable {
+    enum DisplayMode: String, Codable, CaseIterable, Identifiable {
+        case model3D = "3d"
+        case image2D = "2d"
+
+        var id: String { rawValue }
+        var title: String { self == .model3D ? "3D 交互车模" : "2D 高清立绘" }
+    }
+
+    enum PaintFinish: String, Codable, CaseIterable, Identifiable {
+        case original = "original"
+        case gloss = "gloss"
+        case metallic = "metallic"
+        case matte = "matte"
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .original: return "原厂车漆"
+            case .gloss: return "高光亮面"
+            case .metallic: return "金属珠光"
+            case .matte: return "哑光磨砂"
+            }
+        }
+    }
+
+    var mode: DisplayMode = .model3D
+    var custom3dUrlOrPreset: String = ""     // 为空时自动使用云端 vehiclePic3dUrl 或 AE3 Pro 官方 GLB
+    var localGlbFilename: String = ""        // 用户导入到缓存目录的本地 .glb 文件名
+    var localImageFilename: String = ""      // 用户导入的自定义 2D 图片文件名
+    var paintHex: String = ""                // 如 "#FF6B00"；为空保持原厂材质色
+    var paintFinish: PaintFinish = .original
+}
+
+/// 桌面小组件、单实例灵动岛实时活动与后台定位保活偏好
+struct SystemSurfacePreferences: Codable, Equatable {
+    var enabled: Bool = true
+    var liveVehicleActivity: Bool = true
+    var liveChargingActivity: Bool = true
+    var independentRefreshEnabled: Bool = true
+    var keepAliveMode: String = "charging"   // "off" | "charging" | "always"
+    var showVehicleName: Bool = true
+    var showUpdateTime: Bool = true
+}
+
+/// 全局应用状态协调中心（单一事实来源：多账号、车库、30s 自动刷新、BMS 自动覆盖电池参数、小组件与单实例灵动岛同步）
+@MainActor
+final class NativeAppState: ObservableObject {
+    static let shared = NativeAppState()
+
+    // 账号与车库
+    @Published var accountSnapshot: NativeAccountSnapshot
+    @Published var vehicles: [Vehicle] = []
+    @Published var selectedVehicle: Vehicle?
+    @Published var batteryStatus: BatteryStatus?
+    @Published var tireStatus: TireStatus?
+
+    // 骑行与设置
+    @Published var rideSummary = RideSummaryStats()
+    @Published var monthRides: [RideTrack] = []
+    @Published var selectedRideMonth: Date = Date()
+    @Published var vehicleSettingsMap: [String: Any] = [:]
+    @Published var customModes: [CustomDrivingModeProfile] = [.defaultM1, .defaultM2]
+    @Published var pointsDashboard = PointsDashboard()
+    @Published var messages: [MessageItem] = []
+
+    // 外观、胎径与系统能力
+    @Published var rearTireSpec: RearTireSpecOption = {
+        let raw = UserDefaults.standard.string(forKey: "zeehocoui.native.rear_tire.v1") ?? RearTireSpecOption.stock90_90_10.rawValue
+        return RearTireSpecOption(rawValue: raw) ?? .stock90_90_10
+    }() {
+        didSet {
+            UserDefaults.standard.set(rearTireSpec.rawValue, forKey: "zeehocoui.native.rear_tire.v1")
+        }
+    }
+
+    @Published var surfacePrefs: SystemSurfacePreferences = {
+        if let data = UserDefaults.standard.data(forKey: "zeehocoui.native.surface_prefs.v1"),
+           let decoded = try? JSONDecoder().decode(SystemSurfacePreferences.self, from: data) {
+            return decoded
+        }
+        return SystemSurfacePreferences()
+    }() {
+        didSet {
+            if let data = try? JSONEncoder().encode(surfacePrefs) {
+                UserDefaults.standard.set(data, forKey: "zeehocoui.native.surface_prefs.v1")
+            }
+            synchronizeWidgetsAndLiveActivity()
+        }
+    }
+
+    @Published var artworkByVin: [String: VehicleArtworkPreference] = [:]
+    @Published var homeWallpaperFilename: String = UserDefaults.standard.string(forKey: "zeehocoui.native.home_wallpaper.v1") ?? ""
+
+    // 交互反馈与弹窗确认
+    @Published var isRefreshing = false
+    @Published var isControlling = false
+    @Published var toastMessage: String?
+    @Published var errorBanner: String?
+    @Published var pendingWidgetCommand: String?
+
+    /// Tab 导航收起态总线（供原生 Liquid Glass 底部胶囊与左下角液态玻璃圆球联动）
+    @Published var activeTabIndex: Int = 0
+    @Published var subpageDepthByTab: [Int: Int] = [0: 0, 1: 0, 2: 0, 3: 0]
+    @Published var homeScrolledDownCollapse: Bool = false
+    @Published var isFullscreenOverlayPresented: Bool = false
+    @Published var popToRootTrigger: UUID = UUID()
+
+    private var autoRefreshTask: Task<Void, Never>?
+    private var mailboxPollTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+    private let artworkKeyPrefix = "zeehocoui.native.artwork.v1."
+
+    var activeAccount: NativeAccount? {
+        accountSnapshot.accounts.first(where: { $0.id == accountSnapshot.activeAccountId })
+            ?? accountSnapshot.accounts.first
+    }
+
+    var isLoggedIn: Bool {
+        guard let acc = activeAccount else { return false }
+        return !acc.token.isEmpty
+    }
+
+    private init() {
+        let (loaded, migratedPoints) = NativeAccountStore.shared.loadOrMigrate()
+        self.accountSnapshot = loaded
+        ZeehoCloudClient.shared.gatewayConfig = loaded.gatewayConfig
+
+        if !migratedPoints.isEmpty {
+            BatteryAndRangeStore.shared.importMigratedPoints(migratedPoints)
+        }
+
+        // 绑定外部蓝牙 BMS 自动覆盖并持久化电池设置 + 实时刷新灵动岛
+        ExternalBmsManager.shared.onValidProfileReceived = { [weak self] bmsReading in
+            guard let self, let vehicle = self.selectedVehicle else { return }
+            BatteryAndRangeStore.shared.autoOverwriteFromLiveBmsIfNeeded(
+                vin: vehicle.vinNo,
+                cellCount: bmsReading.cellCount,
+                totalCapacityAh: bmsReading.capacityAh,
+                chemistryName: bmsReading.chemistryName,
+                liveVoltageV: bmsReading.voltageV
+            )
+            BatteryAndRangeStore.shared.recordObservation(vehicle: vehicle, battery: self.batteryStatus, liveBms: bmsReading)
+            self.synchronizeWidgetsAndLiveActivity()
+        }
+
+        NotificationCenter.default.publisher(for: Notification.Name("ZeehoCouiWidgetConfirmationAvailable"))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.consumeSystemSurfaceMailbox()
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - 实时融合续航 / 电量 / 充电时间计算属性
+
+    /// 当前选中车辆的实时电量（连接蓝牙 BMS 时优先采用 BMS 真实 SOC）
+    var displaySocPercent: Int {
+        if ExternalBmsManager.shared.isConnected, let bms = ExternalBmsManager.shared.reading {
+            return bms.socPercent
+        }
+        return batteryStatus?.soc ?? selectedVehicle?.soc ?? 0
+    }
+
+    var displaySocDouble: Double {
+        if ExternalBmsManager.shared.isConnected, let bms = ExternalBmsManager.shared.reading {
+            return bms.socDouble
+        }
+        if let s = batteryStatus?.soc { return Double(s) }
+        return Double(selectedVehicle?.soc ?? 0)
+    }
+
+    var currentBatteryPrefs: VehicleBatteryPreferences {
+        guard let v = selectedVehicle else { return VehicleBatteryPreferences() }
+        return BatteryAndRangeStore.shared.preferences(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
+    }
+
+    var currentRangeEstimate: ZLinkRangeEstimateResult {
+        guard let v = selectedVehicle else {
+            return ZLinkRangeEstimateResult(
+                fullKm: nil, remainingKm: nil, learningProgressPct: 0, segmentCount: 0,
+                totalLearnedSocDrop: 0, standbyRatePctPerDay: 0, whPerKm: nil, kmPerTenPercent: nil,
+                drivenKmSinceCharge: nil, usedSocSinceCharge: nil, lowReserve: false, isColdStartBlended: true
+            )
+        }
+        let prefs = currentBatteryPrefs
+        let records = BatteryAndRangeStore.shared.records(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
+        let charging = (ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading?.isCharging : nil) ?? v.isCharging
+        return ZLinkRangeAndChargeAlgorithms.estimateRange(
+            records: records,
+            currentSoc: displaySocDouble,
+            currentOdometerKm: v.totalMileageKm,
+            isCharging: charging,
+            apiReportedRangeKm: v.rangeKm,
+            batteryTotalWh: prefs.ratedWh,
+            tireFactor: rearTireSpec.factor
+        )
+    }
+
+    /// 首页与灵动岛/小组件统一展示的剩余续航（严格遵循用户选择的续航来源！）
+    var displayRangeKm: Double {
+        guard let v = selectedVehicle else { return 0 }
+        let prefs = currentBatteryPrefs
+        switch prefs.rangeMode {
+        case .vehicle:
+            return ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+        case .custom:
+            let usable = ZLinkRangeAndChargeAlgorithms.usableSoc(displaySocDouble)
+            return ZLinkRangeAndChargeAlgorithms.round1(prefs.customFullRangeKm * usable / 100.0)
+        case .estimated:
+            return currentRangeEstimate.remainingKm ?? ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+        }
+    }
+
+    var currentChargeCalibration: ZLinkChargeCalibrationResult {
+        guard let v = selectedVehicle else { return ZLinkChargeCalibrationResult() }
+        let records = BatteryAndRangeStore.shared.records(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
+        return ZLinkRangeAndChargeAlgorithms.calibrateChargeTime(records: records, batteryTotalWh: currentBatteryPrefs.ratedWh)
+    }
+
+    var currentChargeEta: ZLinkChargeEtaResult? {
+        guard let v = selectedVehicle else { return nil }
+        let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
+        let isCharging = liveBms?.isCharging ?? v.isCharging
+        guard isCharging else { return nil }
+        let prefs = currentBatteryPrefs
+        let powerW: Double? = {
+            if let bms = liveBms, abs(bms.powerW) >= 20 { return Double(abs(bms.powerW)) }
+            if let p = batteryStatus?.powerW, abs(p) >= 20 { return abs(p) }
+            if let p = v.powerW, abs(p) >= 20 { return abs(p) }
+            return nil
+        }()
+        return ZLinkRangeAndChargeAlgorithms.estimateChargeEta(
+            currentSoc: displaySocDouble,
+            currentPowerW: powerW,
+            batteryTotalWh: prefs.ratedWh,
+            calibration: currentChargeCalibration,
+            correctionEnabled: prefs.chargeCorrectionEnabled,
+            scale: prefs.chargeTimeScale,
+            fallbackMinutes: v.expectFullMinutes
+        )
+    }
+
+    // MARK: - 生命周期与轮询
+
+    func onAppAppear() {
+        guard isLoggedIn else { return }
+        startForegroundLoops()
+        Task {
+            await refreshAll(silent: false)
+        }
+    }
+
+    func onScenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            if isLoggedIn {
+                startForegroundLoops()
+                consumeSystemSurfaceMailbox()
+                ExternalBmsManager.shared.autoConnectIfRemembered(currentVin: selectedVehicle?.vinNo)
+                Task { await refreshAll(silent: true) }
+            }
+        case .background, .inactive:
+            autoRefreshTask?.cancel()
+            autoRefreshTask = nil
+            mailboxPollTask?.cancel()
+            mailboxPollTask = nil
+        @unknown default:
+            break
+        }
+    }
+
+    private func startForegroundLoops() {
+        if autoRefreshTask == nil {
+            autoRefreshTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    guard !Task.isCancelled, let self, self.isLoggedIn else { break }
+                    await self.refreshAll(silent: true)
+                }
+            }
+        }
+        if mailboxPollTask == nil {
+            mailboxPollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled, let self else { break }
+                    self.consumeSystemSurfaceMailbox()
+                }
+            }
+        }
+    }
+
+    // MARK: - 账号管理
+
+    func registerLoggedInAccount(_ account: NativeAccount, initialVehicles: [Vehicle]? = nil) async {
+        if let idx = accountSnapshot.accounts.firstIndex(where: { $0.id == account.id || (!account.userId.isEmpty && $0.userId == account.userId) }) {
+            accountSnapshot.accounts[idx] = account
+            accountSnapshot.activeAccountId = accountSnapshot.accounts[idx].id
+        } else {
+            accountSnapshot.accounts.append(account)
+            accountSnapshot.activeAccountId = account.id
+        }
+        NativeAccountStore.shared.save(accountSnapshot)
+        if let initialVehicles, !initialVehicles.isEmpty {
+            vehicles = initialVehicles
+            selectVehicle(initialVehicles[0])
+        }
+        startForegroundLoops()
+        await refreshAll(silent: false)
+    }
+
+    func switchAccount(_ account: NativeAccount) async {
+        guard accountSnapshot.activeAccountId != account.id else { return }
+        accountSnapshot.activeAccountId = account.id
+        NativeAccountStore.shared.save(accountSnapshot)
+        await refreshAll(silent: false)
+    }
+
+    func removeAccount(_ account: NativeAccount) {
+        accountSnapshot.accounts.removeAll { $0.id == account.id }
+        if accountSnapshot.activeAccountId == account.id {
+            accountSnapshot.activeAccountId = accountSnapshot.accounts.first?.id ?? ""
+        }
+        NativeAccountStore.shared.save(accountSnapshot)
+        if accountSnapshot.accounts.isEmpty {
+            vehicles = []
+            selectedVehicle = nil
+            _ = IosSystemSurfaces.shared.synchronize(payload: "{\"clear\":true}")
+        } else {
+            Task { await refreshAll(silent: false) }
+        }
+    }
+
+    func updateGatewayConfig(_ cfg: GatewayConfig) {
+        accountSnapshot.gatewayConfig = cfg
+        ZeehoCloudClient.shared.gatewayConfig = cfg
+        NativeAccountStore.shared.save(accountSnapshot)
+        showToast("网关配置已保存")
+    }
+
+    func selectVehicle(_ vehicle: Vehicle) {
+        selectedVehicle = vehicle
+        accountSnapshot.selectedVin = vehicle.vinNo
+        accountSnapshot.selectedVehicleOwnerId = vehicle.ownerAccountId
+        NativeAccountStore.shared.save(accountSnapshot)
+        ExternalBmsManager.shared.autoConnectIfRemembered(currentVin: vehicle.vinNo)
+        Task { await refreshCurrentVehicleDetail(silent: false) }
+    }
+
+    // MARK: - 车况、行程与设置全量刷新
+
+    func refreshAll(silent: Bool) async {
+        guard !accountSnapshot.accounts.isEmpty else { return }
+        if !silent { isRefreshing = true }
+        defer { if !silent { isRefreshing = false } }
+
+        // 汇总所有已登录账号名下的车辆
+        var allVehicles: [Vehicle] = []
+        for idx in accountSnapshot.accounts.indices {
+            var acc = accountSnapshot.accounts[idx]
+            if acc.userId.isEmpty, let probed = await ZeehoCloudClient.shared.probeUserId(token: acc.token) {
+                acc.userId = probed
+                accountSnapshot.accounts[idx] = acc
+                NativeAccountStore.shared.save(accountSnapshot)
+            }
+            do {
+                let list = try await ZeehoCloudClient.shared.fetchVehicles(token: acc.token, userId: acc.userId, ownerAccountId: acc.id)
+                for v in list {
+                    if let existing = selectedVehicle, existing.vinNo == v.vinNo, existing.ownerAccountId == v.ownerAccountId {
+                        allVehicles.append(existing.merged(with: v))
+                    } else {
+                        allVehicles.append(v)
+                    }
+                }
+            } catch ZeehoAPIError.unauthorized {
+                if acc.id == accountSnapshot.activeAccountId {
+                    errorBanner = "\(acc.displayTitle) 登录已过期，请在设置中重新登录"
+                }
+            } catch {
+                if !silent {
+                    errorBanner = error.localizedDescription
+                }
+            }
+        }
+
+        if !allVehicles.isEmpty {
+            vehicles = allVehicles
+            errorBanner = nil
+            if let sel = allVehicles.first(where: { $0.vinNo == accountSnapshot.selectedVin && $0.ownerAccountId == accountSnapshot.selectedVehicleOwnerId })
+                ?? allVehicles.first(where: { $0.vinNo == accountSnapshot.selectedVin })
+                ?? allVehicles.first {
+                selectedVehicle = sel
+                accountSnapshot.selectedVin = sel.vinNo
+                accountSnapshot.selectedVehicleOwnerId = sel.ownerAccountId
+                NativeAccountStore.shared.save(accountSnapshot)
+            }
+        }
+
+        await refreshCurrentVehicleDetail(silent: silent)
+    }
+
+    func refreshCurrentVehicleDetail(silent: Bool) async {
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+
+        // 先导入小组件后台采样的历史点
+        if let ownerObj = makeSystemOwner(for: vehicle, ownerAccount: ownerAcc) {
+            BatteryAndRangeStore.shared.importWidgetAppGroupSamples(for: vehicle.vinNo, expectedOwnerID: ownerObj.ownerIdentifierString)
+        }
+
+        async let detailTask = try? ZeehoCloudClient.shared.fetchVehicleDetail(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId, ownerAccountId: ownerAcc.id)
+        async let batteryTask = try? ZeehoCloudClient.shared.fetchBatteryInfo(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
+        async let tireTask = ZeehoCloudClient.shared.fetchTireStatus(vin: vehicle.vinNo, builtIn: vehicle.builtInTirePressure, token: ownerAcc.token, userId: ownerAcc.userId)
+        async let rideSummaryTask = ZeehoCloudClient.shared.fetchRideSummary(vin: vehicle.vinNo, monthDate: selectedRideMonth, token: ownerAcc.token, userId: ownerAcc.userId)
+
+        let (detail, bat, tire, rSum) = await (detailTask, batteryTask, tireTask, rideSummaryTask)
+
+        var merged = vehicle
+        if let detail {
+            merged = vehicle.merged(with: detail)
+            selectedVehicle = merged
+            if let idx = vehicles.firstIndex(where: { $0.id == merged.id }) {
+                vehicles[idx] = merged
+            }
+        }
+        if let bat { batteryStatus = bat }
+        if let tire { tireStatus = tire }
+        rideSummary = rSum
+
+        let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
+        BatteryAndRangeStore.shared.recordObservation(vehicle: merged, battery: bat, liveBms: liveBms)
+        ExternalBmsManager.shared.autoConnectIfRemembered(currentVin: merged.vinNo)
+
+        // 同步 App Group 续航偏好与小组件/单实例灵动岛
+        let prefs = currentBatteryPrefs
+        BatteryAndRangeStore.shared.syncWidgetRangePreference(vin: merged.vinNo, prefs: prefs, estimate: currentRangeEstimate)
+        synchronizeWidgetsAndLiveActivity()
+
+        if monthRides.isEmpty {
+            await reloadMonthRides(month: selectedRideMonth)
+        }
+    }
+
+    func reloadMonthRides(month: Date) async {
+        selectedRideMonth = month
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+        async let tracksTask = try? ZeehoCloudClient.shared.fetchRideTracks(vin: vehicle.vinNo, monthDate: month, token: ownerAcc.token, userId: ownerAcc.userId)
+        async let summaryTask = ZeehoCloudClient.shared.fetchRideSummary(vin: vehicle.vinNo, monthDate: month, token: ownerAcc.token, userId: ownerAcc.userId)
+        let (tracks, sum) = await (tracksTask, summaryTask)
+        if let tracks { monthRides = tracks }
+        rideSummary = sum
+    }
+
+    func reloadVehicleSettings() async {
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+        async let mapTask = try? ZeehoCloudClient.shared.fetchVehicleSettings(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
+        async let modesTask = ZeehoCloudClient.shared.fetchCustomDrivingModes(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
+        let (map, modes) = await (mapTask, modesTask)
+        if let map { vehicleSettingsMap = map }
+        customModes = modes
+    }
+
+    func executeRemoteControl(_ action: ZeehoCloudClient.RemoteControlAction) async {
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+        isControlling = true
+        defer { isControlling = false }
+        do {
+            let msg = try await ZeehoCloudClient.shared.sendRemoteControl(vin: vehicle.vinNo, action: action, token: ownerAcc.token, userId: ownerAcc.userId)
+            showToast(msg)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await refreshCurrentVehicleDetail(silent: true)
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - 3D 车模与涂装偏好管理
+
+    func artworkPreference(for vin: String) -> VehicleArtworkPreference {
+        let key = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let cached = artworkByVin[key] { return cached }
+        if let data = UserDefaults.standard.data(forKey: artworkKeyPrefix + key),
+           let decoded = try? JSONDecoder().decode(VehicleArtworkPreference.self, from: data) {
+            artworkByVin[key] = decoded
+            return decoded
+        }
+        let fresh = VehicleArtworkPreference()
+        artworkByVin[key] = fresh
+        return fresh
+    }
+
+    func saveArtworkPreference(_ pref: VehicleArtworkPreference, for vin: String) {
+        let key = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !key.isEmpty else { return }
+        artworkByVin[key] = pref
+        if let data = try? JSONEncoder().encode(pref) {
+            UserDefaults.standard.set(data, forKey: artworkKeyPrefix + key)
+        }
+    }
+
+    // MARK: - 桌面小组件与单实例灵动岛同步（对接 SystemSurfacesBridge.swift）
+
+    private func makeSystemOwner(for vehicle: Vehicle, ownerAccount: NativeAccount) -> SystemSnapshotOwner? {
+        guard let active = activeAccount else { return nil }
+        let rawVinHash = GatewaySigner.sha256Hex("\(active.id)\u{0000}\(ownerAccount.id)\u{0000}\(ownerAccount.userId)\u{0000}\(vehicle.vinNo)")
+        let rawAccHash = GatewaySigner.sha256Hex("\(active.id)\u{0000}\(active.userId)")
+        let safeScope = vehicle.vinSuffix.filter { $0.isLetter || $0.isNumber }
+        let owner = SystemSnapshotOwner(
+            scopeID: safeScope.isEmpty ? "vehicle" : safeScope,
+            accountVINHash: rawVinHash,
+            accountHash: rawAccHash
+        )
+        return owner.isValid ? owner : nil
+    }
+
+    func synchronizeWidgetsAndLiveActivity() {
+        guard surfacePrefs.enabled,
+              let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount,
+              let owner = makeSystemOwner(for: vehicle, ownerAccount: ownerAcc) else {
+            if !surfacePrefs.enabled {
+                _ = IosSystemSurfaces.shared.synchronize(payload: "{\"clear\":true}")
+            }
+            return
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
+        let voltage = liveBms?.voltageV ?? batteryStatus?.voltage ?? vehicle.voltage
+        let current = liveBms?.currentA ?? batteryStatus?.current ?? vehicle.current
+        let power = liveBms.map { Double($0.powerW) } ?? batteryStatus?.powerW ?? vehicle.powerW
+        let unreadCount = messages.filter { !$0.isRead }.count
+
+        let safeName = String(vehicle.name.filter { !CharacterSet.controlCharacters.contains($0.unicodeScalars.first!) }.prefix(36))
+        let suffixRaw = String(vehicle.vinSuffix.filter { $0.isLetter || $0.isNumber }.suffix(6))
+        let validSuffix: String? = (4...6).contains(suffixRaw.count) ? suffixRaw : nil
+
+        let vSnap = SystemVehicleSnapshot(
+            name: safeName.isEmpty ? "AE3 Pro" : safeName,
+            vinDisplaySuffix: validSuffix,
+            socPercent: displaySocDouble,
+            socUpdatedAt: nowMs,
+            charging: isCharging,
+            chargingUpdatedAt: nowMs,
+            chargeProgressPercent: vehicle.chargeProgressPercent.map(Double.init),
+            chargeProgressUpdatedAt: vehicle.chargeProgressPercent != nil ? nowMs : nil,
+            updatedAt: nowMs,
+            voltage: voltage,
+            current: current,
+            power: power,
+            lockState: vehicle.isLocked ? 1 : 0,
+            seatState: vehicle.isSeatClosed.map { $0 ? 1 : 0 },
+            online: vehicle.isOnline ? 1 : 0,
+            todayMileKm: rideSummary.todayMileageKm,
+            lastMileKm: rideSummary.lastMileageKm,
+            lastRideMinutes: Double(rideSummary.lastMinutes),
+            totalMileKm: vehicle.totalMileageKm,
+            rangeKm: displayRangeKm,
+            integral: pointsDashboard.totalPoints > 0 ? Double(pointsDashboard.totalPoints) : nil,
+            unread: unreadCount,
+            tireFrontBar: tireStatus?.frontBar,
+            tireRearBar: tireStatus?.rearBar,
+            tireFrontTemp: tireStatus?.frontTempC,
+            tireRearTemp: tireStatus?.rearTempC,
+            statsUpdatedAt: nowMs,
+            dualDisplay: currentBatteryPrefs.dualBatteryDisplay
+        )
+
+        let gaugeSnap: SystemGaugeSnapshot? = ZeehoBleVehicleManager.shared.isGaugeStreaming
+            ? SystemGaugeSnapshot(
+                source: ZeehoBleVehicleManager.shared.gpsSpeedMode == .off ? .ble : .gps,
+                speedKph: Double(ZeehoBleVehicleManager.shared.effectiveGaugeSpeedKph),
+                updatedAt: nowMs
+            )
+            : nil
+
+        let snapshot = SystemSnapshot(
+            owner: owner,
+            capturedAt: nowMs,
+            expiresAt: nowMs + SystemSnapshot.maxLifetimeMs,
+            vehicle: vSnap,
+            ride: nil,
+            gauge: gaugeSnap
+        )
+
+        let cfg = ZeehoCloudClient.shared.gatewayConfig
+        let cred: WidgetCredential? = surfacePrefs.independentRefreshEnabled
+            ? WidgetCredential(
+                ownerID: owner.ownerIdentifierString,
+                vin: vehicle.vinNo,
+                token: ownerAcc.token,
+                appID: cfg.appId,
+                appSecret: cfg.appSecret,
+                updatedAt: nowMs
+            )
+            : nil
+
+        struct OutgoingAppearance: Encodable {
+            let showName: Bool
+            let showTime: Bool
+            let darkMode: Int
+            let statsHidden: Bool
+        }
+        struct OutgoingConfig: Encodable {
+            let enabled: Bool
+            let dualDisplay: Bool
+            let settings: OutgoingAppearance
+            let liveVehicle: Bool
+            let liveCharging: Bool
+            let independentRefreshEnabled: Bool
+            let keepAliveMode: String
+        }
+        struct OutgoingEnvelope: Encodable {
+            let snapshot: SystemSnapshot
+            let configuration: OutgoingConfig
+            let credential: WidgetCredential?
+            let credentialApproved: Bool
+            let chargingHint: Bool
+            let vehicleArtURL: String?
+        }
+
+        let envelope = OutgoingEnvelope(
+            snapshot: snapshot,
+            configuration: OutgoingConfig(
+                enabled: true,
+                dualDisplay: currentBatteryPrefs.dualBatteryDisplay,
+                settings: OutgoingAppearance(
+                    showName: surfacePrefs.showVehicleName,
+                    showTime: surfacePrefs.showUpdateTime,
+                    darkMode: -1,
+                    statsHidden: false
+                ),
+                liveVehicle: surfacePrefs.liveVehicleActivity,
+                liveCharging: surfacePrefs.liveChargingActivity,
+                independentRefreshEnabled: surfacePrefs.independentRefreshEnabled,
+                keepAliveMode: surfacePrefs.keepAliveMode
+            ),
+            credential: cred,
+            credentialApproved: surfacePrefs.independentRefreshEnabled,
+            chargingHint: isCharging,
+            vehicleArtURL: vehicle.vehiclePicUrl
+        )
+
+        if let data = try? JSONEncoder().encode(envelope),
+           let jsonString = String(data: data, encoding: .utf8) {
+            _ = IosSystemSurfaces.shared.synchronize(payload: jsonString)
+        }
+    }
+
+    private func consumeSystemSurfaceMailbox() {
+        while let raw = IosSystemSurfaces.shared.pollAction(),
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let action = obj["action"] as? String {
+            if action == "background_refresh" {
+                Task { await refreshCurrentVehicleDetail(silent: true) }
+            } else if ["horn", "seat", "loud"].contains(action) {
+                pendingWidgetCommand = action
+            }
+        }
+    }
+
+    func showToast(_ text: String) {
+        toastMessage = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if self?.toastMessage == text {
+                self?.toastMessage = nil
+            }
+        }
+    }
+}

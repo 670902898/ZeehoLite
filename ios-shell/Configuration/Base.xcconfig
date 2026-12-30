@@ -1,10 +1,9 @@
-// Independent iOS identity; never changes the Android package or version source.
+// Independent iOS identity; 100% Pure Native Swift architecture.
 PRODUCT_BUNDLE_IDENTIFIER = io.github.lswlc33.zeehocoui.ios
 PRODUCT_NAME = ZeehoCouiApp
-// Android and iOS share the repository version source.
-MARKETING_VERSION = 0.26.8
-CURRENT_PROJECT_VERSION = 91
-IPHONEOS_DEPLOYMENT_TARGET = 15.0
+MARKETING_VERSION = 0.27.0
+CURRENT_PROJECT_VERSION = 92
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
 TARGETED_DEVICE_FAMILY = 1,2
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
 SDKROOT = iphoneos
@@ -20,12 +19,11 @@ INFOPLIST_FILE = ZeehoCouiApp/Info.plist
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
 CODE_SIGN_STYLE = Automatic
 // Intentionally no DEVELOPMENT_TEAM, signing identity, or provisioning profile.
-// Kotlin 2.4.20 uses CONFIGURATION / SDK_NAME, not EFFECTIVE_PLATFORM_NAME.
-FRAMEWORK_SEARCH_PATHS = $(inherited) "$(BUILT_PRODUCTS_DIR)" "$(SRCROOT)/../app-shell/composeApp/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)"
+FRAMEWORK_SEARCH_PATHS = $(inherited) "$(BUILT_PRODUCTS_DIR)"
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
 CODE_SIGN_ENTITLEMENTS = Entitlements/App.entitlements
 // Optional machine-local team/profile settings; never commit signing credentials.
 #include? "Local.xcconfig"
 
 SWIFT_OBJC_BRIDGING_HEADER = $(SRCROOT)/ZeehoCouiApp/CarPlay/CarPlay-Bridging-Header.h
-OTHER_LDFLAGS = $(inherited) -framework ZeehoCoui -framework Network -framework AVFoundation -framework Security -framework CryptoKit -framework CoreMedia -framework VideoToolbox -weak_framework ActivityKit -weak_framework AppIntents
+OTHER_LDFLAGS = $(inherited) -framework Network -framework NetworkExtension -framework AVFoundation -framework Security -framework CryptoKit -framework CoreMedia -framework VideoToolbox -framework WebKit -framework MapKit -framework CoreBluetooth -framework CoreLocation -weak_framework ActivityKit -weak_framework AppIntents

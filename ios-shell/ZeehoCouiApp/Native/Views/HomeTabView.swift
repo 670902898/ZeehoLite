@@ -1,0 +1,678 @@
+import CoreLocation
+import MapKit
+import SwiftUI
+
+/// Tab 0：车辆主页（3D/2D 展台、BMS/软件估算续航、4G 远控、投屏导航 + 蓝牙仪表快捷栏、仅已安装地图导航寻车）
+struct HomeTabView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @EnvironmentObject private var bmsManager: ExternalBmsManager
+    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @Binding var path: [NativeRoute]
+
+    @State private var pendingControlAction: ZeehoCloudClient.RemoteControlAction?
+    @State private var showMapAppSheet = false
+    @State private var mapFocusTarget: MapFocusTarget = .vehicle
+    @StateObject private var userLoc = SingleShotLocationHelper()
+
+    enum MapFocusTarget: String, CaseIterable, Identifiable {
+        case vehicle = "车辆位置"
+        case me = "我的位置"
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        ScrollView {
+            RootScrollCollapseTracker()
+
+            VStack(spacing: 16) {
+                topHeaderBar
+
+                if let err = appState.errorBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(Color.primary)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                if let vehicle = appState.selectedVehicle {
+                    heroVehicleCard(vehicle)
+
+                    if (bmsManager.isConnected && bmsManager.reading?.isCharging == true) || vehicle.isCharging {
+                        liveChargingBanner(vehicle)
+                    }
+
+                    externalBmsCard(vehicle)
+
+                    if let tire = appState.tireStatus, tire.hasAnyValue {
+                        tirePressureStrip(tire)
+                    }
+
+                    remoteControlGrid(vehicle)
+
+                    quickInterconnectRow
+
+                    parkingMapCard(vehicle)
+                } else {
+                    ContentUnavailableView(
+                        appState.isRefreshing ? "正在同步车辆…" : "当前账号暂无绑定车辆",
+                        systemImage: "scooter",
+                        description: Text("可下拉刷新，或前往车库通过车架号绑定您的极核车辆。")
+                    )
+                    .padding(.vertical, 48)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 112)
+        }
+        .coordinateSpace(name: "rootTabScroll")
+        .background(homeBackgroundLayer)
+        .navigationBarHidden(true)
+        .refreshable {
+            await appState.refreshAll(silent: false)
+        }
+        .confirmationDialog(
+            "确认执行 4G 远程控车？",
+            isPresented: Binding(get: { pendingControlAction != nil }, set: { if !$0 { pendingControlAction = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let act = pendingControlAction {
+                Button(act.rawValue, role: (act == .unlock || act == .openSeat) ? .destructive : nil) {
+                    pendingControlAction = nil
+                    Task { await appState.executeRemoteControl(act) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingControlAction = nil }
+        } message: {
+            Text("即将通过 4G 云端向 \(appState.selectedVehicle?.name ?? "当前车辆") 发送「\(pendingControlAction?.rawValue ?? "")」指令。")
+        }
+        .confirmationDialog("选择已安装的导航应用", isPresented: $showMapAppSheet, titleVisibility: .visible) {
+            if let coord = selectedNavigationCoordinate {
+                let destName = mapFocusTarget == .vehicle
+                    ? (appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置")
+                    : "我的位置"
+                ForEach(InstalledMapNavigator.installedApps()) { app in
+                    Button(app.title) {
+                        InstalledMapNavigator.openNavigation(appId: app.id, coordinate: coord, destinationName: destName)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    // MARK: - 顶部车辆切换与快捷图标栏
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 12) {
+            Menu {
+                ForEach(appState.vehicles) { v in
+                    Button {
+                        appState.selectVehicle(v)
+                    } label: {
+                        HStack {
+                            Text("\(v.name) (…\(v.vinSuffix))")
+                            if appState.selectedVehicle?.id == v.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    path.append(.garageAndAccounts)
+                } label: {
+                    Label("多账号与车库管理", systemImage: "person.2.badge.key")
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(appState.selectedVehicle?.name ?? "选择车辆")
+                        .font(.title2.bold())
+                        .foregroundStyle(Color.primary)
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+
+            Spacer()
+
+            Button {
+                path.append(.messages)
+            } label: {
+                circleTopIcon("envelope")
+            }
+
+            Button {
+                path.append(.artworkSettings)
+            } label: {
+                circleTopIcon("tshirt")
+            }
+
+            Button {
+                path.append(.batteryParameters)
+            } label: {
+                circleTopIcon("slider.horizontal.3")
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private func circleTopIcon(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(Color.primary)
+            .frame(width: 38, height: 38)
+            .background(.ultraThinMaterial, in: Circle())
+    }
+
+    // MARK: - 核心车况与 3D 展台大卡
+
+    private func heroVehicleCard(_ vehicle: Vehicle) -> some View {
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
+        let soc = appState.displaySocPercent
+        let rangeKm = appState.displayRangeKm
+        let prefs = appState.currentBatteryPrefs
+        let est = appState.currentRangeEstimate
+
+        return VStack(spacing: 14) {
+            // 状态胶囊条
+            HStack(spacing: 8) {
+                statusPill(
+                    vehicle.isOnline ? "在线" : "离线",
+                    tint: vehicle.isOnline ? .green : .secondary
+                )
+                statusPill(
+                    isCharging ? "充电中" : "未充电",
+                    tint: isCharging ? .green : .secondary
+                )
+                Spacer()
+                if let seatClosed = vehicle.isSeatClosed {
+                    statusPill(
+                        seatClosed ? "坐垫已锁" : "坐垫已开",
+                        tint: seatClosed ? .secondary : .orange
+                    )
+                }
+                statusPill(
+                    vehicle.isLocked ? "已关锁" : "已开锁",
+                    tint: vehicle.isLocked ? .blue : .orange
+                )
+            }
+
+            // 3D 离线车模 / 2D 立绘展台
+            VehicleHeroStageView(
+                vehicle: vehicle,
+                preference: appState.artworkPreference(for: vehicle.vinNo)
+            )
+            .frame(height: 205)
+
+            // 电量与软件估算续航双主指标
+            HStack(alignment: .lastTextBaseline) {
+                Button {
+                    path.append(bmsManager.isConnected ? .bmsDetail : .batteryParameters)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text("电量")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            if liveBms != nil {
+                                Text("BMS 实时")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(soc)")
+                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .foregroundStyle(soc <= 15 ? Color.red : Color.accentColor)
+                            Text("%")
+                                .font(.headline)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Menu {
+                    ForEach(RangeDisplayMode.allCases) { mode in
+                        Button {
+                            var updated = prefs
+                            updated.rangeMode = mode
+                            batteryStore.savePreferences(updated, for: vehicle.vinNo, currentEstimate: est)
+                            appState.synchronizeWidgetsAndLiveActivity()
+                        } label: {
+                            HStack {
+                                Text(mode.label)
+                                if prefs.rangeMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        path.append(.batteryParameters)
+                    } label: {
+                        Label("电池参数与续航校准进度 (\(est.learningProgressPct)%)", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                } label: {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text(prefs.rangeMode.label)
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(String(format: "%.1f", rangeKm))
+                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.primary)
+                            Text("km")
+                                .font(.headline)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+            }
+
+            // 电量进度条 + 总里程/学习进度小字
+            VStack(spacing: 6) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.16))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: isCharging ? [.green, .mint] : [.blue, .cyan],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(8, geo.size.width * CGFloat(min(100, max(0, soc))) / 100.0))
+                    }
+                }
+                .frame(height: 7)
+
+                HStack {
+                    Text(String(format: "总里程 %.1f km", vehicle.totalMileageKm * appState.rearTireSpec.factor))
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    if prefs.rangeMode == .estimated {
+                        Text("自学习校准 \(est.learningProgressPct)% · 预留 5% 底电")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    } else {
+                        Text("VIN …\(vehicle.vinSuffix)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    private func statusPill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint == .secondary ? Color.secondary : tint)
+    }
+
+    // MARK: - Z-Link 实时充电横幅
+
+    private func liveChargingBanner(_ vehicle: Vehicle) -> some View {
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let v = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle.voltage
+        let a = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle.current
+        let w = liveBms.map { Double(abs($0.powerW)) } ?? appState.batteryStatus?.powerW.map(abs) ?? vehicle.powerW.map(abs)
+        let eta = appState.currentChargeEta
+
+        return Button {
+            path.append(.batteryParameters)
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "bolt.batteryblock.fill")
+                    .font(.title2)
+                    .foregroundStyle(.green)
+                    .frame(width: 44, height: 44)
+                    .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("正在充电")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.green)
+                        if let eta {
+                            Text("约 \(eta.formattedRemaining) 充满（\(eta.formattedFinishClock)）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        if let w { Text(String(format: "%.0f W", w)) }
+                        if let v { Text(String(format: "%.1f V", v)) }
+                        if let a { Text(String(format: "%.1f A", abs(a))) }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 蓝牙 BMS 实时摘要卡片（点击进入 1:1 Z-Link 20S 单体详情）
+
+    private func externalBmsCard(_ vehicle: Vehicle) -> some View {
+        Button {
+            path.append(.bmsDetail)
+        } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(bmsManager.isConnected ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 8, height: 8)
+                        Text(bmsManager.connectedDeviceName ?? bmsManager.rememberedDevice?.name ?? "蓝牙电池 BMS")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.primary)
+                    }
+                    Spacer()
+                    Text(bmsManager.isConnected ? "查看 20S 单体详情" : "点击连接保护板")
+                        .font(.caption)
+                        .foregroundStyle(bmsManager.isConnected ? Color.green : Color.accentColor)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+
+                if bmsManager.isConnected, let r = bmsManager.reading {
+                    HStack(spacing: 0) {
+                        miniMetric("总压", String(format: "%.2f V", r.voltageV))
+                        miniMetric("电流", String(format: "%.2f A", r.currentA))
+                        miniMetric("功率", "\(r.powerW) W")
+                        miniMetric("压差", "\(r.cellDeltaMv ?? 0) mV")
+                        miniMetric("温度", r.maxTempC.map { String(format: "%.0f°C", $0) } ?? "--")
+                    }
+                } else {
+                    Text("连接蚂蚁/极空/嘉佰达蓝牙保护板后，自动展示实时 20S 单体压差并覆盖持久化电池容量设置。")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func miniMetric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption2).foregroundStyle(Color.secondary)
+            Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tirePressureStrip(_ tire: TireStatus) -> some View {
+        HStack(spacing: 12) {
+            tireTile(title: "前轮胎压", bar: tire.frontBar, temp: tire.frontTempC)
+            tireTile(title: "后轮胎压", bar: tire.rearBar, temp: tire.rearTempC)
+        }
+    }
+
+    private func tireTile(title: String, bar: Double?, temp: Double?) -> some View {
+        HStack {
+            Image(systemName: "tirepressure")
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption2).foregroundStyle(Color.secondary)
+                Text(bar.map { String(format: "%.2f bar", $0) } ?? "--")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Spacer()
+            if let temp {
+                Text(String(format: "%.0f°C", temp))
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // MARK: - 4G 远程控车四宫格
+
+    private func remoteControlGrid(_ vehicle: Vehicle) -> some View {
+        let lockAction: ZeehoCloudClient.RemoteControlAction = vehicle.isLocked ? .unlock : .lock
+        return HStack(spacing: 10) {
+            controlButton(
+                title: vehicle.isLocked ? "远程开锁" : "远程关锁",
+                icon: vehicle.isLocked ? "lock.open.fill" : "lock.fill",
+                tint: vehicle.isLocked ? .blue : .orange
+            ) {
+                pendingControlAction = lockAction
+            }
+
+            controlButton(title: "开坐垫", icon: "archivebox.fill", tint: .indigo) {
+                pendingControlAction = .openSeat
+            }
+
+            controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan) {
+                pendingControlAction = .findFlash
+            }
+
+            controlButton(title: "鸣笛寻车", icon: "speaker.wave.3.fill", tint: .teal) {
+                pendingControlAction = .findHorn
+            }
+        }
+        .disabled(appState.isControlling)
+    }
+
+    private func controlButton(title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 44, height: 44)
+                    .background(tint.opacity(0.14), in: Circle())
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.primary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 车机快捷入口（投屏导航在左，蓝牙仪表紧邻在右，外加无感解锁 3.0 与电池校准）
+
+    private var quickInterconnectRow: some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+            quickEntryTile(title: "投屏导航", subtitle: "离屏高帧率地图推流", icon: "map.circle.fill", tint: .blue) {
+                path.append(.offscreenNavCast)
+            }
+            quickEntryTile(title: "蓝牙仪表", subtitle: "实时功率与 GPS 车速", icon: "gauge.open.with.lines.needle.33percent", tint: .purple) {
+                path.append(.bluetoothGauge)
+            }
+            quickEntryTile(title: "无感解锁 3.0", subtitle: "AE3 Pro 双蓝牙系统配对", icon: "wave.3.forward.circle.fill", tint: .green) {
+                path.append(.inductiveUnlock3)
+            }
+            quickEntryTile(title: "电池参数", subtitle: "Z-Link 续航与充电校准", icon: "battery.100percent.bolt", tint: .orange) {
+                path.append(.batteryParameters)
+            }
+        }
+    }
+
+    private func quickEntryTile(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.title2)
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
+                    Text(subtitle).font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 车辆位置 & 我的位置地图卡（仅展示已安装地图应用，直达高德/百度/Apple 地图）
+
+    private var selectedNavigationCoordinate: CLLocationCoordinate2D? {
+        switch mapFocusTarget {
+        case .vehicle:
+            guard let v = appState.selectedVehicle, let lat = v.latitude, let lon = v.longitude, abs(lat) > 0.001 else { return nil }
+            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        case .me:
+            return userLoc.coordinate
+        }
+    }
+
+    private func parkingMapCard(_ vehicle: Vehicle) -> some View {
+        let vCoord: CLLocationCoordinate2D? = {
+            guard let lat = vehicle.latitude, let lon = vehicle.longitude, abs(lat) > 0.001 else { return nil }
+            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Picker("定位视角", selection: $mapFocusTarget) {
+                    ForEach(MapFocusTarget.allCases) { target in
+                        Text(target.rawValue).tag(target)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 210)
+
+                Spacer()
+
+                Button {
+                    showMapAppSheet = true
+                } label: {
+                    Label("导航", systemImage: "arrow.triangle.turn.up.right.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .disabled(selectedNavigationCoordinate == nil)
+            }
+
+            if let activeCoord = selectedNavigationCoordinate ?? vCoord {
+                let region = MKCoordinateRegion(
+                    center: activeCoord,
+                    span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+                )
+                Map(initialPosition: .region(region)) {
+                    if let vc = vCoord {
+                        Marker(vehicle.name, systemImage: "scooter", coordinate: vc)
+                            .tint(.blue)
+                    }
+                    if let mc = userLoc.coordinate {
+                        Marker("我的位置", systemImage: "person.fill", coordinate: mc)
+                            .tint(.green)
+                    }
+                }
+                .frame(height: 175)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "mappin.and.ellipse")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Text(vehicle.address ?? "已获取车辆定位坐标")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onChange(of: mapFocusTarget) { _, target in
+            if target == .me {
+                userLoc.requestOnce()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var homeBackgroundLayer: some View {
+        if !appState.homeWallpaperFilename.isEmpty,
+           let dir = try? Vehicle3DAssetManager.customArtDirectory(),
+           let img = UIImage(contentsOfFile: dir.appendingPathComponent(appState.homeWallpaperFilename).path) {
+            ZStack {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .ignoresSafeArea()
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea()
+            }
+        } else {
+            Color(.systemGroupedBackground).ignoresSafeArea()
+        }
+    }
+}
+
+@MainActor
+private final class SingleShotLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var coordinate: CLLocationCoordinate2D?
+    private let manager = CLLocationManager()
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+    }
+
+    func requestOnce() {
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+        manager.requestLocation()
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        Task { @MainActor in
+            self.coordinate = loc.coordinate
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}

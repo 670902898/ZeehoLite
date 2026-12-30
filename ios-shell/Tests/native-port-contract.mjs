@@ -17,9 +17,8 @@ const group=read('Shared/AppGroup.swift');has(group,'group.io.github.lswlc33.zee
 const appEntitlements=read('Entitlements/App.entitlements');has(appEntitlements,'io.github.lswlc33.zeehocoui.widgets');not(appEntitlements,'io.github.lswlc33.zeehocoui.private');
 const appInfo=read('ZeehoCouiApp/Info.plist');has(appInfo,'ZeehoLegacyPrivateKeychainAccessGroup');not(appInfo,'ZeehoPrivateKeychainAccessGroup');
 const widgetInfo=read('Widgets/Info.plist');not(widgetInfo,'ZeehoPrivateKeychainAccessGroup');not(widgetInfo,'ZeehoLegacyPrivateKeychainAccessGroup');
-const keychainStore=read('../app-shell/composeApp/src/iosMain/kotlin/io/github/lswlc33/zeehocoui/platform/KeychainAppStore.kt');
-const activeKeychainQuery=keychainStore.split('private fun keychainQuery()')[1].split('private fun legacyWidgetKeychainQuery()')[0];
-not(activeKeychainQuery,'kSecAttrAccessGroup');has(keychainStore,'legacyPrivateKeychainQueryOrNull');has(keychainStore,'SECURE_STORE_KEYCHAIN_READ_-34018');has(keychainStore,'contentEquals(bytes)');has(keychainStore,'iosCanRecoverOrphanedManifest');has(keychainStore,'deleteManifest(keychainQuery())');
+const nativeKeychain=read('ZeehoCouiApp/Native/Core/GatewayCryptoAndKeychain.swift');
+has(nativeKeychain,'io.github.lswlc33.zeehocoui.snapshot.v1');has(nativeKeychain,'ZeehoLegacyPrivateKeychainAccessGroup');has(nativeKeychain,'NativeAccountStore');has(nativeKeychain,'kSecAttrSynchronizable as String: false');
 not(group,'group.io.github.lswlc33.dashboard');has(group,'ALTAppGroups');has(group,'com.apple.security.application-groups');has(group,'legacyPrefix');
 // Extract actual Swift schema declarations, not a duplicate hardcoded allowlist.
 const settingsModel=read('Shared/SystemWidgetSettings.swift');
@@ -54,8 +53,8 @@ for(const m of ['catch { /* snapshot commit remains valid; ActivityKit acceptanc
 has(bridge,'errorType: String(describing: type(of: error))');
 // Background location ticks are unique one-shot events with anonymous owner/epoch and no coordinates.
 for(const m of ['fileprivate struct IosKeepAliveTick','pendingRefreshTicks','"id": pending.id','"epoch": pending.epoch','UUID().uuidString','expiresAt: createdAt + 60_000','pendingRefreshTicks.removeAll','startUpdatingLocation','allowsBackgroundLocationUpdates = true','runtimeStatusValue = "system_error"'])has(bridge,m);
-const controller=read('../app-shell/composeApp/src/commonMain/kotlin/io/github/lswlc33/zeehocoui/surfaces/SystemSurfacesController.kt');
-for(const m of ['json.text("ownerID") != ownerID(f)','epoch != expectedOwner.text("scopeID")','expires<=now','val result=refresh()','identity != f || !current(f)'])has(controller,m);
+const appStateSource=read('ZeehoCouiApp/Native/Core/NativeAppState.swift');
+for(const m of ['IosSystemSurfaces.shared.synchronize','IosSystemSurfaces.shared.pollAction','ZeehoCouiWidgetConfirmationAvailable','background_refresh'])has(appStateSource,m);
 // Synthetic race model: two valid ticks refresh twice; foreign, expired and duplicate IDs never refresh.
 const tick=(id,ownerID,epoch,createdAt,expiresAt)=>({id,ownerID,epoch,createdAt,expiresAt});
 const active={ownerID:'anon-owner',epoch:'epoch-a'};
@@ -70,7 +69,8 @@ assert.equal(consume(tick('keepalive-foreign','other-owner','epoch-a',3_000,63_0
 assert.equal(consume(tick('keepalive-expired','anon-owner','epoch-a',-200_000,-140_000),4_000),false);
 assert.equal(consume(tick('keepalive-1','anon-owner','epoch-a',1000,61_000),4_000),false);
 assert.equal(refreshes,2,'each valid tick must trigger exactly one refresh');
-has(read('ZeehoCouiApp/ComposeView.swift'),'MainViewController(delegate: IosSystemSurfaces.shared, carPlay: NativeCarPlayDelegate.shared, screenCast: NativeScreenCastDelegate.shared, meterApps: NativeMeterApps.shared)');
+has(read('ZeehoCouiApp/ComposeView.swift'),'UIHostingController(rootView: NativeRootView())');
+has(read('ZeehoCouiApp/ComposeView.swift'),'CollapsedGlassCircleButton');
 // iOS rejects a second provider at packaging time ("Only 1 'AppIntents.AppShortcutsProvider'
 // conformance is allowed per app"), after the whole 40-minute build; keep that check instant here.
 const swiftUnder=dir=>readdirSync(resolve(root,dir),{recursive:true}).map(String).filter(x=>x.endsWith('.swift')).map(x=>dir+'/'+x);
@@ -161,17 +161,9 @@ for(const changed of [{...original,token:'synthetic-new-token'},{...original,upd
  assert.equal(s.owner,original.owner);assert.notEqual(proof(s.credential),oldProof);assertions+=2;
 }
 assert.equal(proof({...original}),oldProof);assertions++;
-const iosPlatform='../app-shell/composeApp/src/iosMain/kotlin/io/github/lswlc33/zeehocoui/platform/';
-const logs=read(iosPlatform+'IosAppLog.kt');
-const host=read(iosPlatform+'IosSystemHostPort.kt');
+const logs=read('ZeehoCouiApp/Native/Core/DiagnosticsAndLogStore.swift');
 const replay=read('BroadcastUpload/SampleHandler.swift');
-for(const m of ['"logs.export"','files.exportLog','IosAppLog.export(group)','IosAppLog.page(group'])has(host,m);
-for(const [file,source] of [['IosCarPlayBridge.kt','carplay'],['IosDeviceHostPort.kt','meter-pack-push'],['IosMediaHostPort.kt','screen-cast']]){
-    const code=read(iosPlatform+file);
-    has(code,'IosAppLog.event("'+source+'"');
-}
-has(logs,'zeehocoui.screen-cast.log.v1');has(replay,'zeehocoui.screen-cast.log.v1');
-for(const m of ['first-frame-sent','encoder-ready','protocol-failed']){has(logs,m);has(replay,m);}
-has(logs,'.takeLast(200)');has(replay,'rows.suffix(100)');
-not(logs,'BuildConfig.DEBUG');not(host,'BuildConfig.DEBUG');
+has(logs,'zeehocoui.screen-cast.log.v1');has(logs,'exportText');has(replay,'zeehocoui.screen-cast.log.v1');
+for(const m of ['first-frame-sent','encoder-ready','protocol-failed']){has(replay,m);}
+has(replay,'rows.suffix(100)');
 console.log(JSON.stringify({ok:true,assertions,shared:shared.length,widgets:widgets.length,scope:'static source checks and synthetic race models only; Swift/Xcode/Keychain/WidgetKit execution NOT verified'}));

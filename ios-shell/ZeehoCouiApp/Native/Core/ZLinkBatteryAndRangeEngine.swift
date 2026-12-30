@@ -1,0 +1,809 @@
+import Foundation
+import ZeehoSystemShared
+
+/// 电池采样台账单条记录（兼容旧版 zeehocoui.ios.ledger.v2.* JSON 字段格式）
+struct NativeBatteryRecord: Codable, Equatable, Identifiable {
+    var t: Int64       // Unix 毫秒
+    var v: Double?     // 电压 V
+    var a: Double?     // 电流 A
+    var w: Double?     // 功率 W
+    var soc: Double    // 电量百分比（支持 BMS 实数或车机整数）
+    var temp: Double?  // 温度 °C
+    var chg: Int       // 1=充电中, 0=未充电, 2=充满
+    var odo: Double    // 总里程（米或公里，由 normalizeOdoKm 自动归一化）
+
+    var id: Int64 { t }
+}
+
+/// 电池铭牌与续航来源配置（连接蓝牙 BMS 后自动按真实总串数/总容量覆盖并持久化）
+enum RangeDisplayMode: String, Codable, CaseIterable, Identifiable {
+    case vehicle = "vehicle"
+    case estimated = "estimated"
+    case custom = "custom"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .vehicle: return "车机原厂续航"
+        case .estimated: return "软件估算续航"
+        case .custom: return "自定义满电续航"
+        }
+    }
+}
+
+struct VehicleBatteryPreferences: Codable, Equatable {
+    var rangeMode: RangeDisplayMode = .estimated
+    var customFullRangeKm: Double = 120.0
+    var nominalVoltageV: Double = 72.0
+    var capacityAh: Double = 70.0
+    var seriesCells: Int? = 20
+    var chemistry: String = "三元锂"
+    var dualBatteryDisplay: Bool = false
+    var autoSyncedFromBms: Bool = false
+    var chargeCorrectionEnabled: Bool = true
+    var chargeTimeScale: Double = 1.00
+
+    var ratedWh: Double {
+        let base = nominalVoltageV * capacityAh * (dualBatteryDisplay ? 2.0 : 1.0)
+        return (base.isFinite && base >= 200) ? base : 5040.0
+    }
+
+    var ratedKwh: Double {
+        (ratedWh / 10.0).rounded() / 100.0
+    }
+}
+
+/// Z-Link 软件估算续航结果（含自学习进度百分比、学习段数与能耗指标）
+struct ZLinkRangeEstimateResult: Equatable {
+    var fullKm: Double?
+    var remainingKm: Double?
+    var learningProgressPct: Int // 0..100（累计学满 60% 真实放电后达 100%）
+    var segmentCount: Int
+    var totalLearnedSocDrop: Double
+    var standbyRatePctPerDay: Double
+    var whPerKm: Double?
+    var kmPerTenPercent: Double?
+    var drivenKmSinceCharge: Double?
+    var usedSocSinceCharge: Double?
+    var lowReserve: Bool
+    var isColdStartBlended: Bool
+}
+
+/// Z-Link 充电时间自学习校准与实时充满预计结果
+struct ZLinkChargeCalibrationResult: Equatable {
+    var calibratedSpanPct: Int = 0
+    var efficiencyPct: Int? = nil
+    var hasCvCurve: Bool = false
+    var cvSlowdownFactor: Double = 1.65
+    var sampleMinutes: Double = 0.0
+}
+
+struct ZLinkChargeEtaResult: Equatable {
+    var remainingMinutes: Double
+    var finishDate: Date
+    var ratePctPerHour: Double
+    var usedCorrection: Bool
+
+    var formattedRemaining: String {
+        let mins = Int(remainingMinutes.rounded())
+        if mins <= 0 { return "即将充满" }
+        if mins < 60 { return "\(mins) 分钟" }
+        let h = mins / 60
+        let m = mins % 60
+        return m > 0 ? "\(h) 小时 \(m) 分钟" : "\(h) 小时"
+    }
+
+    var formattedFinishClock: String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "HH:mm"
+        return df.string(from: finishDate)
+    }
+}
+
+/// 1:1 移植 Z-Link 软件估算续航引擎（RangeLearner）与充电时间修正引擎（ChargeTimeLearner）
+enum ZLinkRangeAndChargeAlgorithms {
+    static let reserveSoc = 5.0
+    private static let minSegmentKm = 2.5
+    private static let minSegmentDSoc = 5.0
+    private static let maxSegmentGapMs: Int64 = 48 * 3_600_000
+    private static let maxRealisticSpeedKph = 135.0
+    private static let minFullRangeKm = 20.0
+    private static let maxFullRangeKm = 320.0
+    private static let halfLifeDays = 14.0
+    static let coldStartFullWeightDSoc = 60.0
+    private static let defaultWhPerKm = 42.0
+    private static let minStandbyHours = 4.0
+    private static let maxStandbyPctPerDay = 5.0
+    private static let cvThresholdSoc = 85.0
+
+    static func usableSoc(_ soc: Double) -> Double {
+        max(0.0, soc - reserveSoc)
+    }
+
+    private struct Sample {
+        let timeMs: Int64
+        let odoKm: Double
+        let soc: Double
+        let charging: Bool
+    }
+
+    private struct Segment {
+        let startMs: Int64
+        let endMs: Int64
+        let dKm: Double
+        let rawDSoc: Double
+        let parkedHours: Double
+    }
+
+    private struct StandbySample {
+        let endMs: Int64
+        let hours: Double
+        let dSoc: Double
+    }
+
+    static func estimateRange(
+        records: [NativeBatteryRecord],
+        currentSoc: Double?,
+        currentOdometerKm: Double?,
+        isCharging: Bool,
+        apiReportedRangeKm: Double?,
+        batteryTotalWh: Double?,
+        tireFactor: Double = 1.0,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> ZLinkRangeEstimateResult {
+        guard let soc = currentSoc, soc.isFinite, (0.0...100.0).contains(soc) else {
+            return ZLinkRangeEstimateResult(
+                fullKm: nil, remainingKm: nil, learningProgressPct: 0, segmentCount: 0,
+                totalLearnedSocDrop: 0, standbyRatePctPerDay: 0, whPerKm: nil, kmPerTenPercent: nil,
+                drivenKmSinceCharge: nil, usedSocSinceCharge: nil, lowReserve: false, isColdStartBlended: true
+            )
+        }
+        let factor = (tireFactor.isFinite && (0.8...1.3).contains(tireFactor)) ? tireFactor : 1.0
+        let lowReserve = soc > 0 && soc <= reserveSoc
+
+        var samples: [Sample] = []
+        for r in records {
+            if r.t <= 0 || r.t > nowMs + 60_000 { continue }
+            if !(0.0...100.0).contains(r.soc) || r.odo < 0 { continue }
+            let odoKm = normalizeOdoKm(r.odo, currentOdoKm: currentOdometerKm) * factor
+            samples.append(Sample(timeMs: r.t, odoKm: odoKm, soc: r.soc, charging: r.chg == 1))
+        }
+        if let curOdo = currentOdometerKm, curOdo.isFinite, curOdo >= 0 {
+            let scaled = curOdo * factor
+            if samples.last == nil || nowMs > samples.last!.timeMs {
+                samples.append(Sample(timeMs: nowMs, odoKm: scaled, soc: soc, charging: isCharging))
+            }
+        }
+        samples.sort { $0.timeMs < $1.timeMs }
+
+        var segments: [Segment] = []
+        var standbySamples: [StandbySample] = []
+        var segStart: Sample?
+        var segLast: Sample?
+        var segParkedHours = 0.0
+        var lastChargeEnd: Sample?
+
+        func flushSegment() {
+            let s0 = segStart
+            let s1 = segLast
+            let parked = segParkedHours
+            segStart = nil
+            segLast = nil
+            segParkedHours = 0.0
+            guard let a = s0, let b = s1, b.timeMs > a.timeMs else { return }
+            let dKm = b.odoKm - a.odoKm
+            let dSoc = a.soc - b.soc
+            if dKm >= minSegmentKm && dSoc >= minSegmentDSoc {
+                let hours = Double(b.timeMs - a.timeMs) / 3_600_000.0
+                if hours > 0 && (dKm / hours) <= maxRealisticSpeedKph {
+                    segments.append(Segment(startMs: a.timeMs, endMs: b.timeMs, dKm: dKm, rawDSoc: dSoc, parkedHours: parked))
+                }
+            }
+        }
+
+        for s in samples {
+            if s.charging {
+                flushSegment()
+                lastChargeEnd = s
+                continue
+            }
+            guard let prev = segLast else {
+                segStart = s
+                segLast = s
+                segParkedHours = 0.0
+                continue
+            }
+            let dtMs = s.timeMs - prev.timeMs
+            if dtMs <= 0 { continue }
+            let dKmStep = s.odoKm - prev.odoKm
+            let dSocStep = prev.soc - s.soc
+
+            if dSocStep <= -2.0 || dKmStep < -0.5 {
+                flushSegment()
+                if dSocStep <= -2.0 { lastChargeEnd = s }
+                segStart = s
+                segLast = s
+                segParkedHours = 0.0
+                continue
+            }
+
+            let stepHours = Double(dtMs) / 3_600_000.0
+            if dKmStep <= 0.05 && stepHours >= minStandbyHours {
+                segParkedHours += stepHours
+                if (0.5...15.0).contains(dSocStep) {
+                    let pctPerDay = dSocStep / (stepHours / 24.0)
+                    if (0.0...maxStandbyPctPerDay).contains(pctPerDay) {
+                        standbySamples.append(StandbySample(endMs: s.timeMs, hours: stepHours, dSoc: dSocStep))
+                    }
+                }
+            }
+
+            if dtMs > maxSegmentGapMs || (dKmStep > 0.5 && stepHours > 0 && (dKmStep / stepHours) > maxRealisticSpeedKph) {
+                flushSegment()
+                segStart = s
+                segLast = s
+                segParkedHours = 0.0
+                continue
+            }
+
+            segLast = s
+            let accKm = s.odoKm - (segStart?.odoKm ?? s.odoKm)
+            let accSoc = (segStart?.soc ?? s.soc) - s.soc
+            if accSoc >= 10.0 && accKm >= 4.0 {
+                flushSegment()
+                segStart = s
+                segLast = s
+                segParkedHours = 0.0
+            }
+        }
+        flushSegment()
+
+        let standbyRate = computeStandbyRate(standbySamples, nowMs: nowMs)
+        var totalLearnedDSoc = 0.0
+        var weightedFullRanges: [(Double, Double)] = []
+        for seg in segments {
+            let standbyDrop = standbyRate * (seg.parkedHours / 24.0)
+            let netDSoc = max(seg.rawDSoc * 0.5, seg.rawDSoc - standbyDrop)
+            if netDSoc < minSegmentDSoc { continue }
+            let fullKm = (seg.dKm / netDSoc) * 100.0
+            if !(minFullRangeKm...maxFullRangeKm).contains(fullKm) { continue }
+
+            let ageDays = max(0.0, Double(nowMs - seg.endMs) / 86_400_000.0)
+            let timeWeight = exp(-log(2.0) * ageDays / halfLifeDays)
+            let depthWeight = max(0.25, min(1.0, netDSoc / 15.0))
+            weightedFullRanges.append((fullKm, timeWeight * depthWeight))
+            totalLearnedDSoc += netDSoc
+        }
+
+        let learnedFullKm: Double? = {
+            guard !weightedFullRanges.isEmpty else { return nil }
+            let center = weightedMedian(weightedFullRanges)
+            let lo = center * 0.65
+            let hi = center * 1.35
+            var wSum = 0.0
+            var vSum = 0.0
+            for (v, w) in weightedFullRanges {
+                wSum += w
+                vSum += min(hi, max(lo, v)) * w
+            }
+            guard wSum > 0 else { return nil }
+            let val = vSum / wSum
+            return (val.isFinite && (minFullRangeKm...maxFullRangeKm).contains(val)) ? val : nil
+        }()
+
+        let usable = usableSoc(soc)
+        let simpleAnchorKm: Double? = {
+            if let wh = batteryTotalWh, wh.isFinite, (300.0...20_000.0).contains(wh) {
+                return min(maxFullRangeKm, max(minFullRangeKm, wh / defaultWhPerKm))
+            }
+            if let api = apiReportedRangeKm, api.isFinite, api > 0, usable >= 10.0 {
+                return min(maxFullRangeKm, max(minFullRangeKm, api / (usable / 100.0)))
+            }
+            return nil
+        }()
+
+        let finalFullKm: Double?
+        let isBlended: Bool
+        if let learned = learnedFullKm, let anchor = simpleAnchorKm, totalLearnedDSoc < coldStartFullWeightDSoc {
+            let alpha = min(1.0, max(0.10, totalLearnedDSoc / coldStartFullWeightDSoc))
+            finalFullKm = learned * alpha + anchor * (1.0 - alpha)
+            isBlended = true
+        } else if let learned = learnedFullKm {
+            finalFullKm = learned
+            isBlended = false
+        } else {
+            finalFullKm = simpleAnchorKm
+            isBlended = true
+        }
+
+        let progressPct = min(100, max(0, Int(((totalLearnedDSoc / coldStartFullWeightDSoc) * 100.0).rounded())))
+        let whPerKm: Double? = {
+            guard let full = finalFullKm, full > 0, let wh = batteryTotalWh, wh > 0 else { return nil }
+            return round1(wh / full)
+        }()
+        let curScaled = currentOdometerKm.map { $0 * factor }
+        let drivenSince: Double? = {
+            guard let anchor = lastChargeEnd, let cur = curScaled, cur >= anchor.odoKm else { return nil }
+            return round1(cur - anchor.odoKm)
+        }()
+        let usedSince: Double? = {
+            guard let anchor = lastChargeEnd, !isCharging, anchor.soc >= soc else { return nil }
+            return round1(anchor.soc - soc)
+        }()
+
+        guard let full = finalFullKm else {
+            return ZLinkRangeEstimateResult(
+                fullKm: nil,
+                remainingKm: apiReportedRangeKm.map(round1),
+                learningProgressPct: progressPct,
+                segmentCount: segments.count,
+                totalLearnedSocDrop: round1(totalLearnedDSoc),
+                standbyRatePctPerDay: round1(standbyRate),
+                whPerKm: nil,
+                kmPerTenPercent: nil,
+                drivenKmSinceCharge: drivenSince,
+                usedSocSinceCharge: usedSince,
+                lowReserve: lowReserve,
+                isColdStartBlended: true
+            )
+        }
+
+        return ZLinkRangeEstimateResult(
+            fullKm: round1(full),
+            remainingKm: round1(full * usable / 100.0),
+            learningProgressPct: progressPct,
+            segmentCount: segments.count,
+            totalLearnedSocDrop: round1(totalLearnedDSoc),
+            standbyRatePctPerDay: round1(standbyRate),
+            whPerKm: whPerKm,
+            kmPerTenPercent: round1(full / 10.0),
+            drivenKmSinceCharge: drivenSince,
+            usedSocSinceCharge: usedSince,
+            lowReserve: lowReserve,
+            isColdStartBlended: isBlended
+        )
+    }
+
+    static func calibrateChargeTime(
+        records: [NativeBatteryRecord],
+        batteryTotalWh: Double?,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> ZLinkChargeCalibrationResult {
+        let charging = records
+            .filter { $0.chg == 1 && (0.0...100.0).contains($0.soc) && $0.t > 0 && $0.t <= nowMs }
+            .sorted { $0.t < $1.t }
+        guard charging.count >= 2 else { return ZLinkChargeCalibrationResult() }
+
+        var covered = [Bool](repeating: false, count: 100)
+        var totalMinutes = 0.0
+        var ccWh = 0.0
+        var ccSoc = 0.0
+        var ccHours = 0.0
+        var cvSoc = 0.0
+        var cvHours = 0.0
+
+        for i in 1..<charging.count {
+            let prev = charging[i - 1]
+            let cur = charging[i]
+            let dtMs = cur.t - prev.t
+            guard dtMs >= 1_000, dtMs <= 15 * 60_000 else { continue }
+            let dSoc = cur.soc - prev.soc
+            guard dSoc >= 0 else { continue }
+
+            let dtHours = Double(dtMs) / 3_600_000.0
+            totalMinutes += Double(dtMs) / 60_000.0
+            let lo = min(99, max(0, Int(prev.soc.rounded())))
+            let hi = min(99, max(0, Int(cur.soc.rounded())))
+            if lo <= hi {
+                for b in lo...hi { covered[b] = true }
+            }
+
+            let avgW = averagePowerW(prev, cur)
+            if dSoc > 0 {
+                let midSoc = (prev.soc + cur.soc) * 0.5
+                if midSoc < cvThresholdSoc {
+                    ccSoc += dSoc
+                    ccHours += dtHours
+                    if let w = avgW { ccWh += w * dtHours }
+                } else {
+                    cvSoc += dSoc
+                    cvHours += dtHours
+                }
+            }
+        }
+
+        let spanPct = covered.filter { $0 }.count
+        let effPct: Int? = {
+            guard let wh = batteryTotalWh, (300.0...20_000.0).contains(wh), ccSoc >= 5.0, ccWh > 5.0 else { return nil }
+            let theoretical = wh * (ccSoc / 100.0)
+            guard theoretical > 1.0 else { return nil }
+            return min(135, max(70, Int(((ccWh / theoretical) * 100.0).rounded())))
+        }()
+        let hasCv = cvSoc >= 4.0 && cvHours > 0.05
+        let cvFactor: Double = {
+            guard hasCv, ccSoc >= 8.0, ccHours > 0.05 else { return 1.65 }
+            let ccRate = ccSoc / ccHours
+            let cvRate = cvSoc / cvHours
+            guard cvRate > 0.1, ccRate > 0.1 else { return 1.65 }
+            return min(3.20, max(1.10, ccRate / cvRate))
+        }()
+
+        return ZLinkChargeCalibrationResult(
+            calibratedSpanPct: spanPct,
+            efficiencyPct: effPct,
+            hasCvCurve: hasCv,
+            cvSlowdownFactor: cvFactor,
+            sampleMinutes: totalMinutes
+        )
+    }
+
+    static func estimateChargeEta(
+        currentSoc: Double?,
+        currentPowerW: Double?,
+        batteryTotalWh: Double?,
+        calibration: ZLinkChargeCalibrationResult,
+        correctionEnabled: Bool,
+        scale: Double,
+        fallbackMinutes: Int?,
+        now: Date = Date()
+    ) -> ZLinkChargeEtaResult? {
+        let safeScale = (scale.isFinite && (0.5...2.0).contains(scale)) ? scale : 1.0
+        if let soc = currentSoc, soc >= 99.5 {
+            return ZLinkChargeEtaResult(remainingMinutes: 0, finishDate: now, ratePctPerHour: 0, usedCorrection: correctionEnabled)
+        }
+        let absPower: Double? = {
+            guard let p = currentPowerW, p.isFinite else { return nil }
+            let v = abs(p)
+            return (20.0...25_000.0).contains(v) ? v : nil
+        }()
+
+        let rawMinutes: Double?
+        if correctionEnabled,
+           let soc = currentSoc, (0.0...100.0).contains(soc),
+           let power = absPower,
+           let totalWh = batteryTotalWh, (300.0...20_000.0).contains(totalWh) {
+            let effRatio = min(1.35, max(0.70, Double(calibration.efficiencyPct ?? 105) / 100.0))
+            let ccRemain = max(0.0, min(cvThresholdSoc, 100.0) - soc)
+            let cvRemain = max(0.0, 100.0 - max(soc, cvThresholdSoc))
+            let ccHours = ccRemain > 0 ? (totalWh * (ccRemain / 100.0) * effRatio) / power : 0
+            let factor = soc >= cvThresholdSoc ? (1.0 + (calibration.cvSlowdownFactor - 1.0) * 0.45) : calibration.cvSlowdownFactor
+            let cvHours = cvRemain > 0 ? (totalWh * (cvRemain / 100.0) * effRatio * factor) / power : 0
+            let mins = (ccHours + cvHours) * 60.0
+            rawMinutes = (mins.isFinite && (1.0...1440.0).contains(mins)) ? mins : fallbackMinutes.map(Double.init)
+        } else {
+            rawMinutes = fallbackMinutes.flatMap { $0 > 0 ? Double($0) : nil }
+        }
+
+        guard let baseMins = rawMinutes else { return nil }
+        let adjusted = min(1440.0, max(1.0, baseMins * safeScale))
+        let remainSoc = currentSoc.map { max(0.0, 100.0 - $0) } ?? 0.0
+        let rate = (adjusted > 0 && remainSoc > 0) ? min(200.0, max(0.1, remainSoc / (adjusted / 60.0))) : 0.0
+        return ZLinkChargeEtaResult(
+            remainingMinutes: adjusted,
+            finishDate: now.addingTimeInterval(adjusted * 60.0),
+            ratePctPerHour: rate,
+            usedCorrection: correctionEnabled
+        )
+    }
+
+    private static func averagePowerW(_ a: NativeBatteryRecord, _ b: NativeBatteryRecord) -> Double? {
+        func single(_ r: NativeBatteryRecord) -> Double? {
+            if let w = r.w, w.isFinite, (20.0...25_000.0).contains(abs(w)) { return abs(w) }
+            if let v = r.v, let cur = r.a, v.isFinite, cur.isFinite, (10.0...200.0).contains(v) {
+                let p = abs(v * cur)
+                if (20.0...25_000.0).contains(p) { return p }
+            }
+            return nil
+        }
+        let items = [single(a), single(b)].compactMap { $0 }
+        guard !items.isEmpty else { return nil }
+        return items.reduce(0, +) / Double(items.count)
+    }
+
+    private static func normalizeOdoKm(_ rawOdo: Double, currentOdoKm: Double?) -> Double {
+        guard rawOdo > 0 else { return 0 }
+        if let cur = currentOdoKm, cur > 10.0 {
+            let asMeters = rawOdo / 1000.0
+            return abs(asMeters - cur) <= abs(rawOdo - cur) ? asMeters : rawOdo
+        }
+        return rawOdo > 50_000.0 ? (rawOdo / 1000.0) : rawOdo
+    }
+
+    private static func computeStandbyRate(_ samples: [StandbySample], nowMs: Int64) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        let pairs: [(Double, Double)] = samples.map { s in
+            let pct = min(maxStandbyPctPerDay, max(0.0, s.dSoc / (s.hours / 24.0)))
+            let ageDays = max(0.0, Double(nowMs - s.endMs) / 86_400_000.0)
+            let w = exp(-log(2.0) * ageDays / halfLifeDays) * min(1.0, s.hours / 24.0)
+            return (pct, w)
+        }
+        return min(maxStandbyPctPerDay, max(0.0, weightedMedian(pairs)))
+    }
+
+    private static func weightedMedian(_ values: [(Double, Double)]) -> Double {
+        let sorted = values.sorted { $0.0 < $1.0 }
+        let total = sorted.reduce(0.0) { $0 + $1.1 }
+        guard total > 0 else { return sorted[sorted.count / 2].0 }
+        var acc = 0.0
+        for (v, w) in sorted {
+            acc += w
+            if acc >= total * 0.5 { return v }
+        }
+        return sorted.last?.0 ?? 0
+    }
+
+    static func round1(_ value: Double) -> Double {
+        floor(value * 10.0 + 0.5) / 10.0
+    }
+}
+
+/// 按车辆持久化的充放电台账、电池参数自同步与 App Group 灵动岛续航同步管理器
+@MainActor
+final class BatteryAndRangeStore: ObservableObject {
+    static let shared = BatteryAndRangeStore()
+
+    @Published private(set) var preferencesByVin: [String: VehicleBatteryPreferences] = [:]
+    @Published private(set) var recordsByVin: [String: [NativeBatteryRecord]] = [:]
+
+    private let prefsPrefix = "zeehocoui.native.battery_prefs.v1."
+    private let ledgerPrefix = "zeehocoui.native.ledger.v1."
+    private let widgetRangePrefKey = "zeehocoui.ios.widget-range-pref.v1"
+    private let retentionMs: Int64 = 31 * 24 * 60 * 60 * 1000
+
+    private init() {}
+
+    private func norm(_ vin: String) -> String {
+        vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    func preferences(for vin: String, accountId: String = "", ownerAccountId: String = "") -> VehicleBatteryPreferences {
+        let key = norm(vin)
+        if let cached = preferencesByVin[key] { return cached }
+        var loaded = VehicleBatteryPreferences()
+        if let data = UserDefaults.standard.data(forKey: prefsPrefix + key),
+           let decoded = try? JSONDecoder().decode(VehicleBatteryPreferences.self, from: data) {
+            loaded = decoded
+        } else {
+            // 兼容读取旧版 KMP zeehocoui.ios.battery_spec.v2.* 与 range_pref.v2.*
+            let legacyScope = "[\"\(accountId)\",\"\(ownerAccountId.isEmpty ? accountId : ownerAccountId)\",\"\(vin)\"]"
+            if let specStr = UserDefaults.standard.string(forKey: "zeehocoui.ios.battery_spec.v2.\(legacyScope)")
+                ?? UserDefaults.standard.string(forKey: "zeehocoui.ios.battery_spec.v1.\(key)"),
+               let specData = specStr.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: specData) as? [String: Any] {
+                if let v = JSONValue.double(obj["v"]), v > 10 { loaded.nominalVoltageV = v }
+                if let ah = JSONValue.double(obj["ah"]), ah > 5 { loaded.capacityAh = ah }
+                if let cells = JSONValue.int(obj["cells"]), (4...40).contains(cells) { loaded.seriesCells = cells }
+                if let dual = JSONValue.bool(obj["dual"]) { loaded.dualBatteryDisplay = dual }
+            }
+            if let chargeStr = UserDefaults.standard.string(forKey: "zeehocoui.ios.charge_time_pref.v1.\(legacyScope)"),
+               let cData = chargeStr.data(using: .utf8),
+               let cObj = try? JSONSerialization.jsonObject(with: cData) as? [String: Any] {
+                if let en = JSONValue.bool(cObj["enabled"]) { loaded.chargeCorrectionEnabled = en }
+                if let sc = JSONValue.double(cObj["scale"]), (0.5...2.0).contains(sc) { loaded.chargeTimeScale = sc }
+            }
+        }
+        preferencesByVin[key] = loaded
+        return loaded
+    }
+
+    func savePreferences(_ prefs: VehicleBatteryPreferences, for vin: String, currentEstimate: ZLinkRangeEstimateResult? = nil) {
+        let key = norm(vin)
+        guard !key.isEmpty else { return }
+        preferencesByVin[key] = prefs
+        if let data = try? JSONEncoder().encode(prefs) {
+            UserDefaults.standard.set(data, forKey: prefsPrefix + key)
+        }
+        syncWidgetRangePreference(vin: key, prefs: prefs, estimate: currentEstimate)
+    }
+
+    /// 清空指定车辆的手动电池参数，恢复 AE3 Pro 72V 70Ah 默认值
+    func clearBatteryParameters(for vin: String) {
+        var fresh = VehicleBatteryPreferences()
+        fresh.rangeMode = preferences(for: vin).rangeMode
+        savePreferences(fresh, for: vin, currentEstimate: nil)
+    }
+
+    /// 连接蓝牙保护板（如 ANT~BLE24EKCB-3A8L）获取到真实串数与总容量后，自动覆盖电池设置并持久化！
+    func autoOverwriteFromLiveBmsIfNeeded(
+        vin: String,
+        cellCount: Int,
+        totalCapacityAh: Double,
+        chemistryName: String,
+        liveVoltageV: Double
+    ) {
+        let key = norm(vin)
+        guard !key.isEmpty, (4...40).contains(cellCount), (5.0...400.0).contains(totalCapacityAh) else { return }
+        let cellNominalV: Double = {
+            if chemistryName.contains("铁锂") { return 3.2 }
+            if chemistryName.contains("钛酸") { return 2.4 }
+            // 20S 三元锂电摩标准铭牌电压 72V (3.6V/串)
+            return 3.6
+        }()
+        let derivedNominalV = (Double(cellCount) * cellNominalV * 10.0).rounded() / 10.0
+        let roundedAh = (totalCapacityAh * 10.0).rounded() / 10.0
+
+        var cur = preferences(for: key)
+        let changed = abs(cur.nominalVoltageV - derivedNominalV) >= 0.2
+            || abs(cur.capacityAh - roundedAh) >= 0.2
+            || cur.seriesCells != cellCount
+            || cur.chemistry != chemistryName
+            || !cur.autoSyncedFromBms
+        guard changed else { return }
+
+        cur.nominalVoltageV = derivedNominalV
+        cur.capacityAh = roundedAh
+        cur.seriesCells = cellCount
+        if !chemistryName.isEmpty { cur.chemistry = chemistryName }
+        cur.autoSyncedFromBms = true
+        savePreferences(cur, for: key)
+        DiagnosticsStore.log("BMS", "已按保护板真实数据覆盖并持久化电池设置：\(cellCount)串(\(chemistryName)) · \(derivedNominalV)V × \(roundedAh)Ah", level: .ok)
+    }
+
+    func records(for vin: String, accountId: String = "", ownerAccountId: String = "") -> [NativeBatteryRecord] {
+        let key = norm(vin)
+        if let cached = recordsByVin[key] { return cached }
+        var list: [NativeBatteryRecord] = []
+        if let data = UserDefaults.standard.data(forKey: ledgerPrefix + key),
+           let decoded = try? JSONDecoder().decode([NativeBatteryRecord].self, from: data) {
+            list = decoded
+        } else {
+            // 无缝迁移旧版 KMP zeehocoui.ios.ledger.v2.* 历史记录
+            let legacyScope = "[\"\(accountId)\",\"\(ownerAccountId.isEmpty ? accountId : ownerAccountId)\",\"\(vin)\"]"
+            if let raw = UserDefaults.standard.string(forKey: "zeehocoui.ios.ledger.v2.\(legacyScope)"),
+               let data = raw.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for row in arr {
+                    guard let t = (row["t"] as? NSNumber)?.int64Value,
+                          let soc = JSONValue.double(row["soc"]) else { continue }
+                    list.append(NativeBatteryRecord(
+                        t: t,
+                        v: JSONValue.double(row["v"]),
+                        a: JSONValue.double(row["a"]),
+                        w: JSONValue.double(row["w"]),
+                        soc: soc,
+                        temp: JSONValue.double(row["temp"]),
+                        chg: JSONValue.int(row["chg"]) ?? 0,
+                        odo: JSONValue.double(row["odo"]) ?? 0
+                    ))
+                }
+                persistRecords(list, for: key)
+            }
+        }
+        recordsByVin[key] = list
+        return list
+    }
+
+    /// 导入旧版迁移遥测点
+    func importMigratedPoints(_ points: [LegacyCouiSnapshotMigrator.MigratedTelemetryPoint]) {
+        guard !points.isEmpty else { return }
+        let grouped = Dictionary(grouping: points) { norm($0.vin) }
+        for (vinKey, pts) in grouped where !vinKey.isEmpty {
+            var cur = records(for: vinKey)
+            let existingTimes = Set(cur.map(\.t))
+            var added = 0
+            for p in pts where !existingTimes.contains(p.timeMs) {
+                guard let soc = p.soc, (0.0...100.0).contains(soc) else { continue }
+                cur.append(NativeBatteryRecord(t: p.timeMs, v: p.voltage, a: nil, w: nil, soc: soc, temp: p.tempC, chg: 0, odo: 0))
+                added += 1
+            }
+            if added > 0 {
+                persistRecords(cur, for: vinKey)
+            }
+        }
+    }
+
+    /// 吸收小组件后台独立刷新的 App Group 采样（zeehocoui.ios.widget-history.v1）
+    func importWidgetAppGroupSamples(for vin: String, expectedOwnerID: String) {
+        let key = norm(vin)
+        guard !key.isEmpty, !expectedOwnerID.isEmpty,
+              let groupDefaults = UserDefaults(suiteName: AppGroup.current()),
+              let data = groupDefaults.data(forKey: "zeehocoui.ios.widget-history.v1"),
+              let samples = try? JSONDecoder().decode([WidgetHistorySample].self, from: data) else { return }
+
+        var cur = records(for: key)
+        let existingTimes = Set(cur.map(\.t))
+        var dirty = false
+        for s in samples where s.ownerID == expectedOwnerID && !existingTimes.contains(s.sampledAt) {
+            guard let soc = s.socPercent, (0.0...100.0).contains(soc) else { continue }
+            cur.append(NativeBatteryRecord(
+                t: s.sampledAt,
+                v: s.voltage,
+                a: s.current,
+                w: s.power,
+                soc: soc,
+                temp: nil,
+                chg: s.chargeState,
+                odo: s.totalMileKm ?? 0
+            ))
+            dirty = true
+        }
+        if dirty {
+            persistRecords(cur, for: key)
+        }
+    }
+
+    /// 记录一次前台/后台实时车况 + BMS 读数到本机自学习台账
+    func recordObservation(vehicle: Vehicle, battery: BatteryStatus?, liveBms: ExternalBmsLiveReading?) {
+        let key = norm(vehicle.vinNo)
+        guard !key.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        let soc = liveBms.map(\.socDouble) ?? battery?.soc.map(Double.init) ?? Double(vehicle.soc)
+        let voltage = liveBms?.voltageV ?? battery?.voltage ?? vehicle.voltage
+        let current = liveBms?.currentA ?? battery?.current ?? vehicle.current
+        let power = liveBms.map { Double($0.powerW) } ?? battery?.powerW ?? vehicle.powerW
+        let temp = liveBms?.maxTempC ?? battery?.tempC ?? vehicle.batteryTempC
+        let chg: Int = {
+            if let bms = liveBms {
+                if bms.isCharging { return 1 }
+                if bms.isDischarging { return 0 }
+            }
+            return vehicle.isCharging ? 1 : vehicle.chargeStateCode
+        }()
+
+        var list = records(for: key, accountId: vehicle.ownerAccountId, ownerAccountId: vehicle.ownerAccountId)
+        if let last = list.last {
+            let dt = nowMs - last.t
+            let sameSoc = abs(last.soc - soc) < 0.2
+            let sameChg = last.chg == chg
+            let sameOdo = abs(last.odo - vehicle.totalMileageKm) < 0.2
+            if dt < 120_000 && sameSoc && sameChg && sameOdo {
+                return
+            }
+        }
+        list.append(NativeBatteryRecord(
+            t: nowMs,
+            v: voltage,
+            a: current,
+            w: power,
+            soc: soc,
+            temp: temp,
+            chg: chg,
+            odo: vehicle.totalMileageKm
+        ))
+        persistRecords(list, for: key)
+    }
+
+    /// 将当前车辆的「续航来源 + 满电里程基准」同步写入 App Group，保证灵动岛与桌面小组件独立刷新时口径 100% 一致！
+    func syncWidgetRangePreference(vin: String, prefs: VehicleBatteryPreferences, estimate: ZLinkRangeEstimateResult?) {
+        let key = norm(vin)
+        guard !key.isEmpty,
+              let groupDefaults = UserDefaults(suiteName: AppGroup.current()) else { return }
+        let fullKm: Double? = {
+            switch prefs.rangeMode {
+            case .vehicle:
+                return nil
+            case .custom:
+                return prefs.customFullRangeKm
+            case .estimated:
+                return estimate?.fullKm ?? (prefs.ratedWh / 42.0)
+            }
+        }()
+        var payload: [String: Any] = [
+            "vin": key,
+            "mode": prefs.rangeMode.rawValue,
+        ]
+        if let f = fullKm, f.isFinite, f >= 10 {
+            payload["fullKm"] = f
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let text = String(data: data, encoding: .utf8) {
+            groupDefaults.set(text, forKey: widgetRangePrefKey)
+            groupDefaults.synchronize()
+        }
+    }
+
+    private func persistRecords(_ rows: [NativeBatteryRecord], for vinKey: String) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let trimmed = rows
+            .filter { $0.t >= nowMs - retentionMs }
+            .sorted { $0.t < $1.t }
+            .suffix(4000)
+        let finalRows = Array(trimmed)
+        recordsByVin[vinKey] = finalRows
+        if let data = try? JSONEncoder().encode(finalRows) {
+            UserDefaults.standard.set(data, forKey: ledgerPrefix + vinKey)
+        }
+    }
+}

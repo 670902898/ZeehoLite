@@ -1,5 +1,4 @@
 import AppIntents
-import ZeehoCoui
 
 /// 快捷指令：一键跑今日任务（签到 + 可领取的 30 天盲盒）。
 /// 复用应用内同一套「准备写入 → 确认」票据，不绕过身份/车辆校验。
@@ -12,9 +11,7 @@ struct RunDailyTasksIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let code: String
         do {
-            // Kotlin/Native exports the suspend function as an Objective-C completion-handler
-            // method, which Swift imports as `async throws`.
-            code = try await IosTaskShortcut.shared.runDaily()
+            code = try await NativeDailyTaskRunner.shared.runDaily()
         } catch {
             code = "SHORTCUT_FAILED"
         }

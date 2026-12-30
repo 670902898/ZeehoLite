@@ -1,14 +1,12 @@
-import CryptoKit
+import Combine
 import SwiftUI
 import UIKit
-import WebKit
-import ZeehoCoui
 
-/// 使用普通根 UIViewController 同时托管：
-/// 1) 唯一常驻的 Kotlin/Compose 主视图控制器（终身不迁移、不触发 removeFromParent / ON_DESTROY）；
-/// 2) 上层透明透传的标准原生 UITabBarController，在 iOS 26/27 上原生渲染 Liquid Glass 液态玻璃浮动胶囊底部栏；
-/// 3) 左下角独立原生 Liquid Glass 圆形收起态按钮：主页面上滑或进入二级菜单时平滑收起为一个圆球，
-///    同时彻底隐藏全屏透传容器以恢复 120Hz Direct-to-Display 渲染帧率；点击圆球可弹簧展开完整四格胶囊。
+/// 纯 Swift 根容器：
+/// 1) 底层全屏常驻 UIHostingController(rootView: NativeRootView())，100% 原生 Metal 120Hz SwiftUI 渲染；
+/// 2) 上层仅拦截底部导航条区域的透明透传标准 UITabBarController，在 iOS 26/27 上呈现真正原生的 Liquid Glass 液态玻璃浮动四格胶囊；
+/// 3) 左下角独立原生 UIGlassEffect 液态玻璃圆形收起按钮（52×52pt）：进入任何二级菜单或主页面上滑浏览时，
+///    平滑弹簧收起为一个左下角液态圆球并彻底隐藏透传容器（零掉帧）；点击圆球可随时弹簧展开四格胶囊一键跳回任意首页。
 struct ComposeView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
         RootLiquidTabHostController()
@@ -33,8 +31,7 @@ private final class TransparentTabSlotController: UIViewController {
     }
 }
 
-/// 仅将触摸事件交给底部原生 UITabBar / Liquid Glass 液态玻璃胶囊区域，其余区域 100% 透传给底层 Compose 界面。
-/// 当二级页面临时展开完整导航栏时，点击导航栏上方任意区域会在不拦截该次触摸的前提下自动收起回左下角圆球。
+/// 仅将底部原生 UITabBar / Liquid Glass 胶囊区域的触摸交给 UITabBarController，其余区域 100% 透传给底层 SwiftUI NavigationStack。
 private final class PassthroughTabOverlayView: UIView {
     weak var tabController: UITabBarController?
     var isTabBarVisible = true
@@ -84,7 +81,7 @@ private final class PassthroughTabOverlayView: UIView {
     }
 }
 
-/// 左下角收起态原生 Liquid Glass 圆形按钮（iOS 26/27 使用 UIGlassEffect(style: .regular) + isInteractive，旧系统回退毛玻璃）。
+/// 左下角收起态原生 Liquid Glass 圆形按钮（iOS 26/27 原生 UIGlassEffect(style: .regular) + isInteractive）
 private final class CollapsedGlassCircleButton: UIControl {
     static let diameter: CGFloat = 52
 
@@ -138,7 +135,7 @@ private final class CollapsedGlassCircleButton: UIControl {
         effectView.layer.cornerRadius = min(bounds.width, bounds.height) / 2
         fallbackBorderLayer.frame = effectView.bounds
         fallbackBorderLayer.cornerRadius = effectView.layer.cornerRadius
-        let iconSide: CGFloat = 24
+        let iconSide: CGFloat = 23
         iconView.frame = CGRect(
             x: (bounds.width - iconSide) / 2,
             y: (bounds.height - iconSide) / 2,
@@ -155,44 +152,9 @@ private final class CollapsedGlassCircleButton: UIControl {
     override var isHighlighted: Bool {
         didSet {
             let scale: CGFloat = isHighlighted ? 0.90 : 1.0
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
                 self.transform = CGAffineTransform(scaleX: scale, y: scale)
             }
-        }
-    }
-}
-
-private final class NativeTabBarBridgeAdapter: IosNativeTabBarDelegate {
-    private weak var owner: RootLiquidTabHostController?
-
-    init(owner: RootLiquidTabHostController) {
-        self.owner = owner
-        super.init()
-    }
-
-    override func onTabSelectedFromKotlin(index: Int32) {
-        let target = Int(index)
-        DispatchQueue.main.async { [weak self] in
-            self?.owner?.applyKotlinSelectedTab(target)
-        }
-    }
-
-    override func onVisibilityChanged(visible: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            self?.owner?.applyTabBarMode(visible ? .expanded : .hidden)
-        }
-    }
-
-    override func onModeChanged(mode: Int32) {
-        let parsed = NativeTabMode(rawValue: Int(mode)) ?? .expanded
-        DispatchQueue.main.async { [weak self] in
-            self?.owner?.applyTabBarMode(parsed)
-        }
-    }
-
-    override func onDarkChanged(dark: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            self?.owner?.applyDarkStyle(dark)
         }
     }
 }
@@ -204,36 +166,35 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
         let fallback: String
     }
 
-    private var composeController: UIViewController?
+    private var hostingController: UIHostingController<NativeRootView>?
     private let tabController = UITabBarController()
     private let overlayView = PassthroughTabOverlayView()
     private let collapsedCircle = CollapsedGlassCircleButton()
-    private var tabDelegate: NativeTabBarBridgeAdapter?
     private var tabSpecs: [TabSpec] = []
     private var currentMode: NativeTabMode = .expanded
     private var temporarilyExpandedOnCollapsed = false
     private var transitionEpoch = 0
+    private var cancellables = Set<AnyCancellable>()
 
-    override var childForStatusBarStyle: UIViewController? { composeController }
-    override var childForStatusBarHidden: UIViewController? { composeController }
-    override var childForHomeIndicatorAutoHidden: UIViewController? { composeController }
+    override var childForStatusBarStyle: UIViewController? { hostingController }
+    override var childForStatusBarHidden: UIViewController? { hostingController }
+    override var childForHomeIndicatorAutoHidden: UIViewController? { hostingController }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        view.backgroundColor = .systemBackground
 
-        // 1. 配置标准原生 UITabBarController（仅包含透明占位槽位，严禁向 UITabBarController 直接 addChild）
+        // 1. 配置标准四格原生 UITabBarController（车辆 / 今日行程 / 参数 / 设置）
         tabController.delegate = self
         tabController.view.backgroundColor = .clear
         tabController.view.isOpaque = false
         tabController.tabBar.tintColor = .systemBlue
 
-        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
         tabSpecs = [
-            TabSpec(title: chinese ? "车辆" : "Vehicle", symbol: "car.fill", fallback: "bicycle"),
-            TabSpec(title: chinese ? "今日行程" : "Rides", symbol: "point.topleft.down.to.point.bottomright.curvepath.fill", fallback: "map.fill"),
-            TabSpec(title: chinese ? "参数" : "Params", symbol: "square.grid.2x2.fill", fallback: "square.grid.2x2"),
-            TabSpec(title: chinese ? "设置" : "Settings", symbol: "gearshape.fill", fallback: "gearshape"),
+            TabSpec(title: "车辆", symbol: "car.fill", fallback: "bicycle"),
+            TabSpec(title: "今日行程", symbol: "point.topleft.down.to.point.bottomright.curvepath.fill", fallback: "map.fill"),
+            TabSpec(title: "参数", symbol: "square.grid.2x2.fill", fallback: "square.grid.2x2"),
+            TabSpec(title: "设置", symbol: "gearshape.fill", fallback: "gearshape"),
         ]
         tabController.viewControllers = tabSpecs.enumerated().map { idx, spec in
             let slot = TransparentTabSlotController()
@@ -242,23 +203,17 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
             return slot
         }
 
-        // 2. 先挂载桥接再创建 Compose 主控制器，确保首帧即启用原生 Liquid Glass 底部栏与离线 3D 模型同源协议
-        IosModelViewerBridge.shared.attach(configurator: NativeModelViewerConfigurator.shared)
-        let adapter = NativeTabBarBridgeAdapter(owner: self)
-        tabDelegate = adapter
-        IosNativeTabBarBridge.shared.attach(delegate: adapter)
+        // 2. 挂载纯 SwiftUI 根视图
+        let host = UIHostingController(rootView: NativeRootView())
+        hostingController = host
+        addChild(host)
+        host.view.translatesAutoresizingMaskIntoConstraints = true
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.view.frame = view.bounds
+        view.addSubview(host.view)
+        host.didMove(toParent: self)
 
-        // 3. 标准子控制器挂载底层 Compose（全屏常驻，永不迁出）
-        let compose = MainViewControllerKt.MainViewController(delegate: IosSystemSurfaces.shared, carPlay: NativeCarPlayDelegate.shared, screenCast: NativeScreenCastDelegate.shared, meterApps: NativeMeterApps.shared)
-        composeController = compose
-        addChild(compose)
-        compose.view.translatesAutoresizingMaskIntoConstraints = true
-        compose.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        compose.view.frame = view.bounds
-        view.addSubview(compose.view)
-        compose.didMove(toParent: self)
-
-        // 4. 上层透明透传容器挂载原生 UITabBarController
+        // 3. 上层透明透传容器挂载原生 Liquid Glass UITabBarController
         overlayView.backgroundColor = .clear
         overlayView.isOpaque = false
         overlayView.tabController = tabController
@@ -279,18 +234,63 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
         overlayView.addSubview(tabController.view)
         tabController.didMove(toParent: self)
 
-        // 5. 左下角收起态原生 Liquid Glass 圆形按钮（仅占 52x52，不覆盖页面其余区域）
+        // 4. 左下角收起态原生 Liquid Glass 圆球按钮
         collapsedCircle.isHidden = true
         collapsedCircle.alpha = 0
         collapsedCircle.addTarget(self, action: #selector(handleCollapsedCircleTap), for: .touchUpInside)
         view.addSubview(collapsedCircle)
-        updateCollapsedCircleIcon(for: tabController.selectedIndex)
+        updateCollapsedCircleIcon(for: 0)
         applyPresentation(animated: false)
+
+        // 5. 订阅纯 Swift 全局状态，零延迟驱动液态玻璃展开 / 圆球收起 / 全屏隐藏
+        bindState()
+    }
+
+    private func bindState() {
+        let appState = NativeAppState.shared
+
+        appState.$activeTabIndex
+            .receive(on: RunLoop.main)
+            .sink { [weak self] idx in
+                guard let self else { return }
+                if self.tabController.selectedIndex != idx, idx >= 0, idx < self.tabSpecs.count {
+                    self.tabController.selectedIndex = idx
+                }
+                self.updateCollapsedCircleIcon(for: idx)
+                self.recomputeMode(appState: appState)
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            appState.isLoggedInPublisher,
+            appState.$subpageDepthByTab,
+            appState.$homeScrolledDownCollapse,
+            appState.$isFullscreenOverlayPresented
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _, _, _, _ in
+            guard let self else { return }
+            self.recomputeMode(appState: appState)
+        }
+        .store(in: &cancellables)
+    }
+
+    private func recomputeMode(appState: NativeAppState) {
+        if !appState.isLoggedIn || appState.isFullscreenOverlayPresented {
+            applyTabBarMode(.hidden)
+            return
+        }
+        let depth = appState.subpageDepthByTab[appState.activeTabIndex] ?? 0
+        if depth > 0 || appState.homeScrolledDownCollapse {
+            applyTabBarMode(.collapsed)
+        } else {
+            applyTabBarMode(.expanded)
+        }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        composeController?.view.frame = view.bounds
+        hostingController?.view.frame = view.bounds
         overlayView.frame = view.bounds
         tabController.view.frame = overlayView.bounds
         let size = CollapsedGlassCircleButton.diameter
@@ -304,12 +304,6 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
         )
     }
 
-    deinit {
-        if let adapter = tabDelegate {
-            IosNativeTabBarBridge.shared.detach(delegate: adapter)
-        }
-    }
-
     private func updateCollapsedCircleIcon(for index: Int) {
         guard index >= 0, index < tabSpecs.count else { return }
         let spec = tabSpecs[index]
@@ -321,43 +315,47 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
 
     @objc private func handleCollapsedCircleTap() {
         guard currentMode == .collapsed else { return }
-        // 主页面上滑收起时：通知 Kotlin 解除上滑收起态直接切回 .expanded；
-        // 二级菜单页时：mode 维持 .collapsed，由宿主临时弹簧展开完整四格液态玻璃胶囊
+        let appState = NativeAppState.shared
+        let depth = appState.subpageDepthByTab[appState.activeTabIndex] ?? 0
+        if depth == 0 && appState.homeScrolledDownCollapse {
+            // 主页面上滑收起态：点击圆球直接恢复完整液态玻璃导航栏
+            appState.homeScrolledDownCollapse = false
+            return
+        }
+        // 二级菜单页：弹簧临时展开四格液态玻璃胶囊
         temporarilyExpandedOnCollapsed = true
-        IosNativeTabBarBridge.shared.expandFromNative()
         applyPresentation(animated: true)
     }
 
     func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
         let idx = tabBarController.viewControllers?.firstIndex(of: viewController) ?? tabBarController.selectedIndex
+        let appState = NativeAppState.shared
         updateCollapsedCircleIcon(for: idx)
+
         if currentMode == .collapsed && temporarilyExpandedOnCollapsed {
-            // 二级页面临时展开后点击任意 Tab（包含点击当前已选中 Tab）：立即退出二级页面返回对应主 Tab 首页
             temporarilyExpandedOnCollapsed = false
             tabBarController.selectedIndex = idx
-            IosNativeTabBarBridge.shared.selectTabAndReturnToRoot(index: Int32(idx))
+            appState.homeScrolledDownCollapse = false
+            appState.activeTabIndex = idx
+            appState.subpageDepthByTab[idx] = 0
+            appState.popToRootTrigger = UUID()
+            applyPresentation(animated: true)
             return false
+        }
+
+        if appState.activeTabIndex == idx {
+            appState.homeScrolledDownCollapse = false
+            appState.subpageDepthByTab[idx] = 0
+            appState.popToRootTrigger = UUID()
+        } else {
+            appState.homeScrolledDownCollapse = false
+            appState.activeTabIndex = idx
         }
         return true
     }
 
-    func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
-        let idx = tabBarController.selectedIndex
-        updateCollapsedCircleIcon(for: idx)
-        IosNativeTabBarBridge.shared.selectFromNative(index: Int32(idx))
-    }
-
-    fileprivate func applyKotlinSelectedTab(_ index: Int) {
-        guard let vcs = tabController.viewControllers, index >= 0, index < vcs.count else { return }
-        if tabController.selectedIndex != index {
-            tabController.selectedIndex = index
-        }
-        updateCollapsedCircleIcon(for: index)
-    }
-
-    fileprivate func applyTabBarMode(_ mode: NativeTabMode) {
+    private func applyTabBarMode(_ mode: NativeTabMode) {
         if currentMode == mode {
-            // 若在二级页面展开后 Kotlin 重新切到 .expanded，清理临时标记
             if mode != .collapsed && temporarilyExpandedOnCollapsed {
                 temporarilyExpandedOnCollapsed = false
                 applyPresentation(animated: view.window != nil)
@@ -381,7 +379,6 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
         overlayView.shouldCollapseOnOutsideTouch = (currentMode == .collapsed && temporarilyExpandedOnCollapsed)
 
         if showFullBar {
-            // 展开完整四格胶囊前恢复透传容器可见
             overlayView.isHidden = false
             tabController.view.isHidden = false
             if #available(iOS 18.0, *) {
@@ -395,7 +392,6 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
             } else {
                 tabController.tabBar.isHidden = true
             }
-            // 收起或隐藏时彻底隐藏全屏透传容器，释放 WindowServer 全屏离屏合成压力、恢复 120Hz 帧率
             if !animated {
                 overlayView.isHidden = true
                 tabController.view.isHidden = true
@@ -456,130 +452,16 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
             }
         }
     }
-
-    fileprivate func applyDarkStyle(_ dark: Bool) {
-        let style: UIUserInterfaceStyle = dark ? .dark : .light
-        overrideUserInterfaceStyle = style
-        tabController.overrideUserInterfaceStyle = style
-        collapsedCircle.overrideUserInterfaceStyle = style
-    }
 }
 
-private final class NativeModelViewerSchemeHandler: NSObject, WKURLSchemeHandler {
-    private let rootURL: URL
-
-    init(rootPath: String) {
-        self.rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
-        super.init()
-    }
-
-    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        guard let url = urlSchemeTask.request.url else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
-            return
-        }
-        let rel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !rel.isEmpty, !rel.contains("..") else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
-            return
-        }
-        let fileURL = rootURL.appendingPathComponent(rel).standardizedFileURL
-        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        guard fileURL.path.hasPrefix(rootPrefix),
-              let data = try? Data(contentsOf: fileURL) else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
-            return
-        }
-        let mime: String
-        switch fileURL.pathExtension.lowercased() {
-        case "html": mime = "text/html; charset=utf-8"
-        case "js": mime = "application/javascript; charset=utf-8"
-        case "wasm": mime = "application/wasm"
-        case "glb": mime = "model/gltf-binary"
-        case "gltf": mime = "model/gltf+json"
-        case "json": mime = "application/json; charset=utf-8"
-        default: mime = "application/octet-stream"
-        }
-
-        let total = data.count
-        var statusCode = 200
-        var payload = data
-        var headers: [String: String] = [
-            "Content-Type": mime,
-            "Accept-Ranges": "bytes",
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-        ]
-        if let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range"),
-           rangeHeader.hasPrefix("bytes="), total > 0 {
-            let spec = rangeHeader.dropFirst("bytes=".count).split(separator: ",").first ?? ""
-            let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
-            if parts.count == 2 {
-                let start = Int(parts[0]) ?? 0
-                let end = parts[1].isEmpty ? (total - 1) : min(Int(parts[1]) ?? (total - 1), total - 1)
-                if start >= 0 && start <= end && end < total {
-                    statusCode = 206
-                    payload = data.subdata(in: start..<(end + 1))
-                    headers["Content-Range"] = "bytes \(start)-\(end)/\(total)"
-                }
+extension NativeAppState {
+    var isLoggedInPublisher: AnyPublisher<Bool, Never> {
+        $accountSnapshot
+            .map { snap in
+                let acc = snap.accounts.first(where: { $0.id == snap.activeAccountId }) ?? snap.accounts.first
+                return !(acc?.token ?? "").isEmpty
             }
-        }
-        headers["Content-Length"] = "\(payload.count)"
-
-        if let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) {
-            urlSchemeTask.didReceive(response)
-            urlSchemeTask.didReceive(payload)
-            urlSchemeTask.didFinish()
-        } else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown))
-        }
-    }
-
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
-}
-
-private final class NativeModelViewerMessageHandler: NSObject, WKScriptMessageHandler {
-    private let sink: IosModelViewerStatusSink
-
-    init(sink: IosModelViewerStatusSink) {
-        self.sink = sink
-        super.init()
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let text = message.body as? String else { return }
-        DispatchQueue.main.async { [sink] in
-            sink.onStatus(status: text)
-        }
-    }
-}
-
-private final class NativeModelViewerConfigurator: IosModelViewerConfigurator {
-    static let shared = NativeModelViewerConfigurator()
-
-    override func configure(
-        configuration: WKWebViewConfiguration,
-        rootDirPath: String,
-        sink: IosModelViewerStatusSink
-    ) {
-        configuration.setURLSchemeHandler(
-            NativeModelViewerSchemeHandler(rootPath: rootDirPath),
-            forURLScheme: IosModelViewerBridge.shared.SCHEME
-        )
-        configuration.userContentController.add(
-            NativeModelViewerMessageHandler(sink: sink),
-            name: IosModelViewerBridge.shared.MESSAGE_NAME
-        )
-    }
-}
-
-private final class NativeMeterApps: NSObject, IosMeterAppsDelegate {
-    static let shared = NativeMeterApps()
-
-    func wifiAddress() -> String? { ReceiverConfiguration.wifiIPv4Address() }
-
-    func sign(seed: Data, challenge: Data) -> Data? {
-        guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { return nil }
-        return try? key.signature(for: challenge)
+            .removeDuplicates()
+            .eraseToAnyPublisher()
     }
 }

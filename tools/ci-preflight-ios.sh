@@ -36,7 +36,7 @@ swift_files=()
 while IFS= read -r file; do swift_files+=("$file"); done < <(find "$ios_root" -name '*.swift' -not -path '*/build/*' -not -path '*/DerivedData/*' | sort)
 [[ ${#swift_files[@]} -gt 0 ]] || fail "No Swift source files were found under ios-shell."
 # -parse is syntax only (no type checking, no module loading); one frontend call keeps it fast.
-xcrun --sdk iphoneos swiftc -parse -sdk "$sdk_path" -target arm64-apple-ios15.0 "${swift_files[@]}" \
+xcrun --sdk iphoneos swiftc -parse -sdk "$sdk_path" -target arm64-apple-ios17.0 "${swift_files[@]}" \
     || fail "Swift parsing failed (${#swift_files[@]} files checked)."
 printf 'preflight: parsed %s Swift files\n' "${#swift_files[@]}"
 
