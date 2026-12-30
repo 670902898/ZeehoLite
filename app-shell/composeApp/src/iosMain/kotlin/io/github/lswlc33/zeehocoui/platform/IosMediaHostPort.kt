@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.UIKitView
 import io.github.lswlc33.zeehocoui.data.*
 import io.github.lswlc33.zeehocoui.projection.ProjectionContent
+import io.github.lswlc33.zeehocoui.resources.Res
 import io.github.lswlc33.zeehocoui.ui.MediaHomeWallpaperHost
 import io.github.lswlc33.zeehocoui.ui.ProjectionHudState
 import io.ktor.client.HttpClient
@@ -485,7 +487,7 @@ public class IosMediaHostPort(
         val vin = normVin(identity.vin)
         if (vin.isEmpty()) return false
         if (asset != null && asset.bytes.isNotEmpty()) {
-            if (value.source != "custom") return false
+            if (value.source != "custom" && value.source != "preset") return false
             val limit = if (value.channel3d) MODEL_PICK_LIMIT else IMAGE_PICK_LIMIT
             if (asset.bytes.size > limit) return false
             val url = localAssetUrl(vin, value.channel3d) ?: return false
@@ -494,7 +496,7 @@ public class IosMediaHostPort(
             } catch (_: Exception) {
                 return false
             }
-            // A previous 2D/3D custom file for the same VIN must not remain selectable after switching.
+            // A previous 2D/3D local file for the same VIN must not remain selectable after switching.
             localAssetUrl(vin, !value.channel3d)?.let(::iosRemoveBestEffort)
         } else if (value.source == "custom") {
             // A custom choice without bytes can only refer to an already stored file for this VIN.
@@ -1206,7 +1208,7 @@ public class IosMediaHostPort(
         val official3d = home.text("vehiclePic3dUrl").trim().takeIf { it.startsWith("https://") }.orEmpty()
 
         val art = appearance.artwork
-        val localArtUrl = if (art.source == "custom") {
+        val localArtUrl = if (art.source == "custom" || art.source == "preset") {
             identity?.vin?.let { vin ->
                 localAssetUrl(normVin(vin), art.channel3d)
                     ?.takeIf { url -> url.path?.let { NSFileManager.defaultManager.fileExistsAtPath(it) } == true }
@@ -1225,46 +1227,43 @@ public class IosMediaHostPort(
         }
         val effectivePaintColor = paintColorOverride ?: art.paintColor
         val effectivePaintFinish = (paintFinishOverride ?: art.paintFinish).ifBlank { "gloss" }
-        val artIdentity = listOf(identity, art.channel3d, art.source, active3dUrl, activePicUrl, localArtUrl, effectivePaintColor, effectivePaintFinish)
+        val artIdentity = listOf(identity, art.channel3d, art.source, active3dUrl, activePicUrl, localArtUrl, appearance.artworkRevision, effectivePaintColor, effectivePaintFinish)
+        val modelKey = listOf(identity?.vin.orEmpty(), art.channel3d, art.source, active3dUrl, localArtUrl, appearance.artworkRevision)
         val currentDoubleTap by rememberUpdatedState(onDoubleTap)
         val doubleTap = doubleTap@{
             if (currentDoubleTap != null &&
                 (identity == null || repository.featureIdentityCurrent(identity))) currentDoubleTap?.invoke()
         }
 
-        if (localArtUrl != null && art.channel3d) {
-            IosModelViewer3D(
-                modelUrl = NSURL.fileURLWithPath(localArtUrl, isDirectory = false).absoluteString ?: "",
-                paintColor = effectivePaintColor,
-                paintFinish = effectivePaintFinish,
-                modifier = modifier.then(Modifier.pointerInput(artIdentity) { detectTapGestures(onDoubleTap = { doubleTap() }) }),
-            )
-            return
-        }
-
-        if (active3dUrl.isNotBlank()) {
-            IosModelViewer3D(
-                modelUrl = active3dUrl,
-                paintColor = effectivePaintColor,
-                paintFinish = effectivePaintFinish,
-                modifier = modifier.then(Modifier.pointerInput(artIdentity) { detectTapGestures(onDoubleTap = { doubleTap() }) }),
-            )
-            return
-        }
-
+        // 2D 车图同时作为 2D 模式主画面、3D 加载期间的垫底画面与 3D 失败时的自动兜底画面，避免出现一片空白
         val localPicPath = if (localArtUrl != null && !art.channel3d) localArtUrl else null
-        if (localPicPath != null || activePicUrl.isNotBlank()) {
-            var bitmap by remember(artIdentity) { mutableStateOf<ImageBitmap?>(null) }
-            LaunchedEffect(artIdentity) {
-                bitmap = runCatching {
-                    val bytes = if (localPicPath != null) iosReadBounded(NSURL.fileURLWithPath(localPicPath, isDirectory = false), IMAGE_PICK_LIMIT)
-                    else client.get(activePicUrl).readRawBytes().takeIf { it.size <= IMAGE_PICK_LIMIT }
+        val picKey = listOf(localPicPath, activePicUrl, appearance.artworkRevision)
+        var bitmap by remember(picKey) { mutableStateOf<ImageBitmap?>(null) }
+        LaunchedEffect(picKey) {
+            if (localPicPath == null && activePicUrl.isBlank()) {
+                bitmap = null
+                return@LaunchedEffect
+            }
+            bitmap = withContext(Dispatchers.Default) {
+                runCatching {
+                    val bytes = if (localPicPath != null) {
+                        iosReadBounded(NSURL.fileURLWithPath(localPicPath, isDirectory = false), IMAGE_PICK_LIMIT)
+                    } else {
+                        client.get(activePicUrl).readRawBytes().takeIf { it.size <= IMAGE_PICK_LIMIT }
+                    }
                     bytes?.let { decodeImage(it) }
                 }.getOrNull()
             }
+        }
+
+        @Composable
+        fun Render2dOrFallback(boxModifier: Modifier) {
             val bmp = bitmap
             if (bmp != null) {
-                Box(modifier.then(Modifier.pointerInput(artIdentity) { detectTapGestures(onDoubleTap = { doubleTap() }) }), contentAlignment = Alignment.Center) {
+                Box(
+                    boxModifier.then(Modifier.pointerInput(artIdentity) { detectTapGestures(onDoubleTap = { doubleTap() }) }),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Image(
                         bitmap = bmp,
                         contentDescription = art.name.ifBlank { appState.vehicle?.name },
@@ -1272,84 +1271,267 @@ public class IosMediaHostPort(
                         modifier = Modifier.fillMaxSize().padding(8.dp),
                     )
                 }
+            } else {
+                fallback(boxModifier)
+            }
+        }
+
+        val wants3d = art.channel3d && IosModelViewerBridge.available && (localArtUrl != null || active3dUrl.isNotBlank())
+        if (wants3d) {
+            var stagedRootPath by remember(modelKey) { mutableStateOf<String?>(null) }
+            var stagedModelRelPath by remember(modelKey) { mutableStateOf<String?>(null) }
+            var modelReady by remember(modelKey) { mutableStateOf(false) }
+            var modelFailed by remember(modelKey) { mutableStateOf(false) }
+
+            LaunchedEffect(modelKey) {
+                modelReady = false
+                modelFailed = false
+                val prepared = withContext(Dispatchers.Default) {
+                    prepareIosOfflineModelViewer(
+                        client = client,
+                        localModelPath = localArtUrl,
+                        remoteModelUrl = active3dUrl,
+                        vin = identity?.vin.orEmpty(),
+                        revision = appearance.artworkRevision,
+                    )
+                }
+                if (prepared != null) {
+                    stagedRootPath = prepared.first
+                    stagedModelRelPath = prepared.second
+                } else {
+                    modelFailed = true
+                    IosAppLog.event("vehicle-3d", "3D 车模回退 2D", "模型准备失败 url=${active3dUrl.take(80)} local=${localArtUrl != null}", failed = true)
+                }
+            }
+
+            val rootPath = stagedRootPath
+            val relPath = stagedModelRelPath
+            if (rootPath != null && relPath != null && !modelFailed) {
+                Box(modifier) {
+                    if (!modelReady) {
+                        Render2dOrFallback(Modifier.fillMaxSize())
+                    }
+                    IosModelViewer3D(
+                        rootDirPath = rootPath,
+                        modelRelPath = relPath,
+                        paintColor = effectivePaintColor,
+                        paintFinish = effectivePaintFinish,
+                        onReady = { modelReady = true },
+                        onFailed = { reason ->
+                            modelFailed = true
+                            IosAppLog.event("vehicle-3d", "3D 车模渲染失败", reason, failed = true)
+                        },
+                        modifier = Modifier.fillMaxSize().alpha(if (modelReady) 1f else 0f),
+                    )
+                }
                 return
             }
         }
-        fallback(modifier)
+
+        Render2dOrFallback(modifier)
     }
+}
+
+private val IOS_MODEL_VIEWER_ASSETS = listOf(
+    "vehicle-viewer/model-viewer-umd.min.js",
+    "vehicle-viewer/draco/1.5.6/draco_decoder.js",
+    "vehicle-viewer/draco/1.5.6/draco_decoder.wasm",
+    "vehicle-viewer/draco/1.5.6/draco_wasm_wrapper.js",
+    "vehicle-viewer/basis/2021-04-15-ba1c3e4/basis_transcoder.js",
+    "vehicle-viewer/basis/2021-04-15-ba1c3e4/basis_transcoder.wasm",
+    "vehicle-viewer/meshopt/0.18.1/meshopt_decoder.js",
+)
+
+private fun iosModelViewerCacheDir(): NSURL? {
+    val base = NSFileManager.defaultManager.URLsForDirectory(
+        NSCachesDirectory,
+        inDomains = NSUserDomainMask,
+    ).firstOrNull() as? NSURL ?: return null
+    val dir = base.URLByAppendingPathComponent("coui-model-viewer-v2", isDirectory = true) ?: return null
+    NSFileManager.defaultManager.createDirectoryAtURL(dir, withIntermediateDirectories = true, attributes = null, error = null)
+    return dir
+}
+
+private fun iosSafeModelHash(value: String): String {
+    var h1 = 0x811c9dc5u
+    var h2 = 0x9e3779b9u
+    for (ch in value) {
+        h1 = (h1 xor ch.code.toUInt()) * 0x01000193u
+        h2 = ((h2 shl 5) + h2) xor ch.code.toUInt()
+    }
+    return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
+}
+
+private fun iosValidGlbOrGltf(bytes: ByteArray): Boolean {
+    if (bytes.size < 16) return false
+    // 二进制 GLB 魔数 "glTF"
+    if (bytes[0] == 0x67.toByte() && bytes[1] == 0x6C.toByte() &&
+        bytes[2] == 0x54.toByte() && bytes[3] == 0x46.toByte()) return true
+    // 文本 GLTF JSON 兜底校验
+    var idx = 0
+    while (idx < bytes.size && idx < 32 && bytes[idx].toInt().toChar().isWhitespace()) idx++
+    return idx < bytes.size && bytes[idx] == '{'.code.toByte()
+}
+
+private fun iosRemoteModelMirrors(primaryUrl: String): List<String> {
+    val list = linkedSetOf(primaryUrl)
+    val marker = "/models/pic3d/"
+    val idx = primaryUrl.indexOf(marker)
+    if (idx >= 0 && ("zeeho-3d-models" in primaryUrl)) {
+        val tail = primaryUrl.substring(idx + 1) // "models/pic3d/..."
+        list += "https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/$tail"
+        list += "https://lswlc33.github.io/zeeho-3d-models/$tail"
+        list += "https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/$tail"
+    }
+    return list.toList()
+}
+
+/**
+ * 1) 将打包在 composeResources/files/vehicle-viewer/ 下的离线 UMD 引擎与 Draco/Basis/Meshopt 解码器释放到缓存目录；
+ * 2) 将本地已保存的 .glb（custom/preset）或通过 Ktor 原生下载（无 CORS 限制）的官方/仓库 .glb 落盘至同一沙盒目录；
+ * 返回 Pair(rootDirPath, modelRelPath)，交由 Swift 同源自定义协议 zeeho-model://local/... 加载。
+ */
+private suspend fun prepareIosOfflineModelViewer(
+    client: HttpClient,
+    localModelPath: String?,
+    remoteModelUrl: String,
+    vin: String,
+    revision: Int,
+): Pair<String, String>? {
+    val fm = NSFileManager.defaultManager
+    val rootUrl = iosModelViewerCacheDir() ?: return null
+    val rootPath = rootUrl.path ?: return null
+
+    // 1. 释放全部离线引擎与解码器资源（原子落盘，已存在即跳过）
+    for (rel in IOS_MODEL_VIEWER_ASSETS) {
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
+        val targetPath = target.path ?: return null
+        if (!fm.fileExistsAtPath(targetPath)) {
+            val bytes = runCatching { Res.readBytes("files/$rel") }.getOrNull() ?: return null
+            val parentRel = rel.substringBeforeLast('/', "")
+            if (parentRel.isNotEmpty()) {
+                val parent = rootUrl.URLByAppendingPathComponent(parentRel, isDirectory = true) ?: return null
+                fm.createDirectoryAtURL(parent, withIntermediateDirectories = true, attributes = null, error = null)
+            }
+            if (!bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) return null
+        }
+    }
+
+    // 2. 准备 models/ 目录并落盘当前 .glb
+    val modelsDir = rootUrl.URLByAppendingPathComponent("models", isDirectory = true) ?: return null
+    fm.createDirectoryAtURL(modelsDir, withIntermediateDirectories = true, attributes = null, error = null)
+
+    if (!localModelPath.isNullOrBlank() && fm.fileExistsAtPath(localModelPath)) {
+        val rel = "models/local_${iosSafeModelHash(vin + ":" + revision + ":" + localModelPath)}.glb"
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
+        val targetPath = target.path ?: return null
+        if (!fm.fileExistsAtPath(targetPath)) {
+            val bytes = runCatching { iosReadBounded(NSURL.fileURLWithPath(localModelPath, isDirectory = false), 20 * 1024 * 1024) }.getOrNull()
+                ?: return null
+            if (!iosValidGlbOrGltf(bytes)) return null
+            if (!bytes.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) return null
+        }
+        return rootPath to rel
+    }
+
+    if (remoteModelUrl.startsWith("https://")) {
+        val rel = "models/remote_${iosSafeModelHash(remoteModelUrl)}.glb"
+        val target = rootUrl.URLByAppendingPathComponent(rel, isDirectory = false) ?: return null
+        val targetPath = target.path ?: return null
+        if (fm.fileExistsAtPath(targetPath)) {
+            return rootPath to rel
+        }
+        for (candidate in iosRemoteModelMirrors(remoteModelUrl)) {
+            val downloaded = runCatching {
+                client.get(candidate).readRawBytes()
+            }.getOrNull() ?: continue
+            if (downloaded.size > 20 * 1024 * 1024 || !iosValidGlbOrGltf(downloaded)) continue
+            if (downloaded.iosData().writeToURL(target, options = NSDataWritingAtomic, error = null)) {
+                return rootPath to rel
+            }
+        }
+    }
+    return null
 }
 
 @Composable
 private fun IosModelViewer3D(
-    modelUrl: String,
+    rootDirPath: String,
+    modelRelPath: String,
     paintColor: String,
     paintFinish: String,
+    onReady: () -> Unit,
+    onFailed: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val loadedUrl = remember { mutableStateOf("") }
-    val loadedHtmlPath = remember { mutableStateOf("") }
-    val tempDir = remember { NSTemporaryDirectory().trimEnd('/') + "/coui-model-viewer" }
-    val localModel = modelUrl.startsWith("file://")
-    fun viewerPage(): Pair<NSURL?, String> {
-        if (!localModel) return null to iosModelViewerHtml(modelUrl, paintColor, paintFinish)
-        // A file:// GLB cannot be fetched from an HTML document whose base URL is the CDN.
-        // Stage a tiny page in the same directory and load it with loadFileURL(..., allowingReadAccessToURL:).
-        val manager = NSFileManager.defaultManager
-        val dir = NSURL.fileURLWithPath(tempDir, isDirectory = true)
-        val page = dir.URLByAppendingPathComponent("viewer.html", isDirectory = false) ?: return null to ""
-        val modelPath = NSURL.URLWithString(modelUrl)?.path.orEmpty()
-        val html = iosModelViewerHtml(modelPath, paintColor, paintFinish)
-        runCatching {
-            manager.createDirectoryAtURL(dir, withIntermediateDirectories = true, attributes = null, error = null)
-            if (!html.encodeToByteArray().iosData().writeToURL(page, options = NSDataWritingAtomic, error = null)) return null to ""
-        }.onFailure { return null to "" }
-        return page to html
+    val latestOnReady by rememberUpdatedState(onReady)
+    val latestOnFailed by rememberUpdatedState(onFailed)
+    val schemeOrigin = "${IosModelViewerBridge.SCHEME}://local"
+    val modelSrc = "$schemeOrigin/$modelRelPath"
+    val loadedSrc = remember { mutableStateOf("") }
+    val webViewHolder = remember { mutableStateOf<WKWebView?>(null) }
+
+    fun writeViewerPage(initialSrc: String, color: String, finish: String): Boolean {
+        val pageUrl = NSURL.fileURLWithPath(rootDirPath, isDirectory = true)
+            .URLByAppendingPathComponent("viewer.html", isDirectory = false) ?: return false
+        val html = iosOfflineModelViewerHtml(schemeOrigin, initialSrc, color, finish)
+        return html.encodeToByteArray().iosData().writeToURL(pageUrl, options = NSDataWritingAtomic, error = null)
     }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewHolder.value?.configuration?.userContentController
+                ?.removeScriptMessageHandlerForName(IosModelViewerBridge.MESSAGE_NAME)
+            webViewHolder.value = null
+        }
+    }
+
     UIKitView(
         modifier = modifier,
         factory = {
             val cfg = WKWebViewConfiguration()
+            val sink = object : IosModelViewerStatusSink {
+                override fun onStatus(status: String) {
+                    when {
+                        status == "ready" -> latestOnReady()
+                        status.startsWith("error:") || status in setOf("renderer", "noscript", "notupgraded", "nowebgl") ->
+                            latestOnFailed(status)
+                    }
+                }
+            }
+            IosModelViewerBridge.apply(cfg, rootDirPath, sink)
             WKWebView(frame = platform.CoreGraphics.CGRectMake(0.0, 0.0, 1.0, 1.0), configuration = cfg).apply {
+                webViewHolder.value = this
                 opaque = false
                 backgroundColor = UIColor.clearColor
                 scrollView.scrollEnabled = false
                 scrollView.bounces = false
                 scrollView.backgroundColor = UIColor.clearColor
-                loadedUrl.value = modelUrl
-                if (localModel) {
-                    val (page, html) = viewerPage()
-                    if (page != null) {
-                        val root = NSURL.fileURLWithPath(tempDir, isDirectory = true)
-                        loadedHtmlPath.value = page.path.orEmpty()
-                        loadFileURL(page, allowingReadAccessToURL = root)
-                    } else {
-                        loadHTMLString(html, baseURL = null)
+                loadedSrc.value = modelSrc
+                if (writeViewerPage(modelSrc, paintColor, paintFinish)) {
+                    NSURL.URLWithString("$schemeOrigin/viewer.html?v=${iosSafeModelHash(modelSrc)}")?.let { url ->
+                        loadRequest(NSURLRequest.requestWithURL(url))
                     }
                 } else {
-                    loadHTMLString(iosModelViewerHtml(modelUrl, paintColor, paintFinish), baseURL = NSURL.URLWithString("https://cdn.jsdelivr.net/"))
+                    latestOnFailed("error:write_html")
                 }
             }
         },
         update = { webView ->
-            if (loadedUrl.value != modelUrl) {
-                loadedUrl.value = modelUrl
-                if (localModel) {
-                    val (page, html) = viewerPage()
-                    if (page != null) {
-                        val root = NSURL.fileURLWithPath(tempDir, isDirectory = true)
-                        loadedHtmlPath.value = page.path.orEmpty()
-                        webView.loadFileURL(page, allowingReadAccessToURL = root)
-                    } else {
-                        webView.loadHTMLString(html, baseURL = null)
-                    }
-                } else {
-                    loadedHtmlPath.value = ""
-                    webView.loadHTMLString(iosModelViewerHtml(modelUrl, paintColor, paintFinish), baseURL = NSURL.URLWithString("https://cdn.jsdelivr.net/"))
-                }
+            val c = iosJsEscape(paintColor)
+            val f = iosJsEscape(paintFinish.ifBlank { "gloss" })
+            if (loadedSrc.value != modelSrc) {
+                loadedSrc.value = modelSrc
+                val s = iosJsEscape(modelSrc)
+                webView.evaluateJavaScript(
+                    "if (window.__zeehoLoadModel) { window.__zeehoLoadModel('$s','$c','$f'); }",
+                    completionHandler = null,
+                )
             } else {
-                val c = iosJsEscape(paintColor)
-                val f = iosJsEscape(paintFinish.ifBlank { "gloss" })
-                webView.evaluateJavaScript("window.__zeehoApplyPaint && window.__zeehoApplyPaint('$c','$f')", completionHandler = null)
+                webView.evaluateJavaScript(
+                    "if (window.__zeehoApplyPaint) { window.__zeehoApplyPaint('$c','$f'); }",
+                    completionHandler = null,
+                )
             }
         },
     )
@@ -1363,76 +1545,144 @@ private fun iosJsEscape(value: String): String = buildString(value.length + 8) {
             '\'' -> append("\\'")
             '<' -> append("\\u003c")
             '>' -> append("\\u003e")
+            '&' -> append("\\u0026")
             '\n', '\r' -> Unit
             else -> append(ch)
         }
     }
 }
 
-private fun iosModelViewerHtml(rawUrl: String, paintColor: String, paintFinish: String): String {
+private fun iosOfflineModelViewerHtml(
+    schemeOrigin: String,
+    rawUrl: String,
+    paintColor: String,
+    paintFinish: String,
+): String {
+    val origin = iosJsEscape(schemeOrigin)
     val src = iosJsEscape(rawUrl)
     val initColor = iosJsEscape(paintColor)
     val initFinish = iosJsEscape(paintFinish.ifBlank { "gloss" })
+    val msgName = IosModelViewerBridge.MESSAGE_NAME
     return """
         <!doctype html>
         <html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
         <style>
+          :root{color-scheme:light dark}
           html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden}
-          model-viewer{width:100%;height:100%;background:transparent;--progress-bar-color:transparent}
+          model-viewer{position:fixed;left:0;top:0;width:100%;height:100%;background:transparent;--progress-bar-color:transparent}
         </style>
-        <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js"></script>
         </head><body>
-        <model-viewer id="mv" src="$src" camera-controls touch-action="none" interaction-prompt="none"
-          shadow-intensity="0" exposure="1" camera-orbit="0deg 90deg 2.6m" camera-target="0m auto auto"
-          min-camera-orbit="-90deg 0deg auto" max-camera-orbit="90deg 180deg auto"
-          disable-tap disable-zoom disable-pan loading="eager" reveal="auto"></model-viewer>
         <script>
           (function(){
-            var mv = document.getElementById('mv');
-            var pending = { color: '$initColor', finish: '$initFinish' };
-            var orig = null;
-            function parseHex(h){
-              var s = (h || '').trim().replace(/^#/, '');
-              if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
-              function lin(c){ var v = c / 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
-              return [lin(parseInt(s.slice(0,2),16)), lin(parseInt(s.slice(2,4),16)), lin(parseInt(s.slice(4,6),16)), 1];
-            }
-            function isBody(m, base){
-              var n = ((m && m.name) || '').toLowerCase();
-              if (/tire|tyre|wheel|rim|glass|window|lamp|light|led|chrome|seat|saddle|rubber|brake|disc|screen|dash|meter|logo|badge|bolt|screw|spring|shock|mirror|chain|belt|cable|hose|wire|stand|pedal|grip|handle|black|dark|carbon/.test(n)) return false;
-              if (/body|paint|shell|fairing|carpaint|panel|cover|fender|hood|tank|side|front|rear|main|color|coat/.test(n)) return true;
-              if (m.alphaMode === 'BLEND' || (base && base[3] < 0.95)) return false;
-              if (base && base[0] < 0.04 && base[1] < 0.04 && base[2] < 0.04) return false;
-              return true;
-            }
-            window.__zeehoApplyPaint = function(hex, fin){
-              pending = { color: hex || '', finish: fin || 'gloss' };
+            var report = function(value){
               try {
-                if (!mv || !mv.model || !mv.model.materials) return;
-                var mats = mv.model.materials;
-                if (!orig) {
-                  orig = mats.map(function(m){
-                    var p = m.pbrMetallicRoughness;
-                    return { base: p && p.baseColorFactor ? p.baseColorFactor.slice() : [1,1,1,1], met: p ? p.metallicFactor : 0, rough: p ? p.roughnessFactor : 0.5, body: isBody(m, p && p.baseColorFactor) };
-                  });
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.$msgName) {
+                  window.webkit.messageHandlers.$msgName.postMessage(String(value));
                 }
-                var rgba = parseHex(pending.color);
-                var met = pending.finish === 'metallic' ? 0.72 : (pending.finish === 'matte' ? 0.12 : 0.28);
-                var rough = pending.finish === 'matte' ? 0.68 : (pending.finish === 'metallic' ? 0.24 : 0.18);
-                for (var i = 0; i < mats.length; i++) {
-                  var o = orig[i], p = mats[i].pbrMetallicRoughness;
-                  if (!p || !o.body) continue;
-                  if (!rgba) { p.setBaseColorFactor(o.base); p.setMetallicFactor(o.met); p.setRoughnessFactor(o.rough); }
-                  else { p.setBaseColorFactor(rgba); p.setMetallicFactor(met); p.setRoughnessFactor(rough); }
-                }
-              } catch(e){}
+              } catch(e) {}
             };
-            mv.addEventListener('load', function(){
-              if (pending.color) window.__zeehoApplyPaint(pending.color, pending.finish);
-            });
+            var settled = false, booted = false;
+            var finish = function(value){ if (settled) return; settled = true; report(value); };
+            setTimeout(function(){ finish('error:timeout'); }, 25000);
+            window.__zeehoRendererFailed = function(){ finish('renderer'); };
+            window.__zeehoBoot = function(){
+              if (booted || settled) return;
+              booted = true;
+              try {
+                var Viewer = window.customElements && window.customElements.get('model-viewer');
+                if (!Viewer) { finish('noscript'); return; }
+                // 全部指向同源离线目录，零外网 CDN 依赖，零 CORS 拦截
+                Viewer.dracoDecoderLocation = '$origin/vehicle-viewer/draco/1.5.6/';
+                Viewer.ktx2TranscoderLocation = '$origin/vehicle-viewer/basis/2021-04-15-ba1c3e4/';
+                Viewer.meshoptDecoderLocation = '$origin/vehicle-viewer/meshopt/0.18.1/meshopt_decoder.js';
+                var probe = document.createElement('canvas');
+                if (!window.WebGLRenderingContext || !(probe.getContext('webgl') || probe.getContext('experimental-webgl'))) {
+                  finish('nowebgl'); return;
+                }
+                var mv = document.createElement('model-viewer');
+                mv.id = 'mv';
+                var attrs = {
+                  alt: '', 'camera-controls': '', 'touch-action': 'none', 'interaction-prompt': 'none',
+                  'shadow-intensity': '0', exposure: '1', 'camera-orbit': '0deg 90deg 2.6m',
+                  'camera-target': '0m auto auto', 'min-camera-orbit': '-90deg 0deg auto',
+                  'max-camera-orbit': '90deg 180deg auto', 'interpolation-decay': '200',
+                  'disable-tap': '', 'disable-zoom': '', 'disable-pan': '', loading: 'eager', reveal: 'auto'
+                };
+                Object.keys(attrs).forEach(function(k){ mv.setAttribute(k, attrs[k]); });
+                var fit = function(){
+                  var w = document.documentElement.clientWidth || window.innerWidth || 1;
+                  var h = document.documentElement.clientHeight || window.innerHeight || 1;
+                  mv.style.width = w + 'px';
+                  mv.style.height = h + 'px';
+                };
+                fit(); window.addEventListener('resize', fit); setTimeout(fit, 180);
+
+                var pending = { color: '$initColor', finish: '$initFinish' };
+                var orig = null;
+                function parseHex(h){
+                  var s = (h || '').trim().replace(/^#/, '');
+                  if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
+                  function lin(c){ var v = c / 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
+                  return [lin(parseInt(s.slice(0,2),16)), lin(parseInt(s.slice(2,4),16)), lin(parseInt(s.slice(4,6),16)), 1];
+                }
+                function isBody(m, base){
+                  var n = ((m && m.name) || '').toLowerCase();
+                  if (/tire|tyre|wheel|rim|glass|window|lamp|light|led|chrome|seat|saddle|rubber|brake|disc|screen|dash|meter|logo|badge|bolt|screw|spring|shock|mirror|chain|belt|cable|hose|wire|stand|pedal|grip|handle|black|dark|carbon/.test(n)) return false;
+                  if (/body|paint|shell|fairing|carpaint|panel|cover|fender|hood|tank|side|front|rear|main|color|coat/.test(n)) return true;
+                  if (m.alphaMode === 'BLEND' || (base && base[3] < 0.95)) return false;
+                  if (base && base[0] < 0.04 && base[1] < 0.04 && base[2] < 0.04) return false;
+                  return true;
+                }
+                window.__zeehoApplyPaint = function(hex, fin){
+                  pending = { color: hex || '', finish: fin || 'gloss' };
+                  try {
+                    if (!mv || !mv.model || !mv.model.materials) return;
+                    var mats = mv.model.materials;
+                    if (!orig) {
+                      orig = mats.map(function(m){
+                        var p = m.pbrMetallicRoughness;
+                        return { base: p && p.baseColorFactor ? p.baseColorFactor.slice() : [1,1,1,1], met: p ? p.metallicFactor : 0, rough: p ? p.roughnessFactor : 0.5, body: isBody(m, p && p.baseColorFactor) };
+                      });
+                    }
+                    var rgba = parseHex(pending.color);
+                    var met = pending.finish === 'metallic' ? 0.72 : (pending.finish === 'matte' ? 0.12 : 0.28);
+                    var rough = pending.finish === 'matte' ? 0.68 : (pending.finish === 'metallic' ? 0.24 : 0.18);
+                    for (var i = 0; i < mats.length; i++) {
+                      var o = orig[i], p = mats[i].pbrMetallicRoughness;
+                      if (!p || !o.body) continue;
+                      if (!rgba) { p.setBaseColorFactor(o.base); p.setMetallicFactor(o.met); p.setRoughnessFactor(o.rough); }
+                      else { p.setBaseColorFactor(rgba); p.setMetallicFactor(met); p.setRoughnessFactor(rough); }
+                    }
+                  } catch(e){}
+                };
+                window.__zeehoLoadModel = function(nextUrl, hex, fin){
+                  if (!nextUrl) return false;
+                  settled = false;
+                  orig = null;
+                  pending = { color: hex || '', finish: fin || 'gloss' };
+                  mv.setAttribute('src', nextUrl);
+                  return true;
+                };
+                mv.addEventListener('load', function(){
+                  fit();
+                  if (pending.color) window.__zeehoApplyPaint(pending.color, pending.finish);
+                  finish('ready');
+                });
+                mv.addEventListener('error', function(ev){
+                  var detail = (ev && ev.detail) || {};
+                  finish('error:' + (detail.type || mv.error || 'load'));
+                });
+                mv.setAttribute('src', '$src');
+                document.body.appendChild(mv);
+                if (!(mv instanceof Viewer)) finish('notupgraded');
+              } catch(e) {
+                finish('renderer');
+              }
+            };
           })();
         </script>
+        <script src="$origin/vehicle-viewer/model-viewer-umd.min.js" onload="window.__zeehoBoot()" onerror="window.__zeehoRendererFailed()"></script>
         </body></html>
     """.trimIndent()
 }

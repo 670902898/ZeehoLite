@@ -1,6 +1,7 @@
 import CryptoKit
 import SwiftUI
 import UIKit
+import WebKit
 import ZeehoCoui
 
 /// 使用普通根 UIViewController 同时托管：
@@ -125,7 +126,8 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
             return slot
         }
 
-        // 2. 先挂载桥接再创建 Compose 主控制器，确保首帧即启用原生 Liquid Glass 底部栏
+        // 2. 先挂载桥接再创建 Compose 主控制器，确保首帧即启用原生 Liquid Glass 底部栏与离线 3D 模型同源协议
+        IosModelViewerBridge.shared.attach(configurator: NativeModelViewerConfigurator.shared)
         let adapter = NativeTabBarBridgeAdapter(owner: self)
         tabDelegate = adapter
         IosNativeTabBarBridge.shared.attach(delegate: adapter)
@@ -198,6 +200,94 @@ private final class RootLiquidTabHostController: UIViewController, UITabBarContr
         let style: UIUserInterfaceStyle = dark ? .dark : .light
         overrideUserInterfaceStyle = style
         tabController.overrideUserInterfaceStyle = style
+    }
+}
+
+private final class NativeModelViewerSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let rootURL: URL
+
+    init(rootPath: String) {
+        self.rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
+        super.init()
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            return
+        }
+        let rel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !rel.isEmpty, !rel.contains("..") else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            return
+        }
+        let fileURL = rootURL.appendingPathComponent(rel).standardizedFileURL
+        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        guard fileURL.path.hasPrefix(rootPrefix),
+              let data = try? Data(contentsOf: fileURL) else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            return
+        }
+        let mime: String
+        switch fileURL.pathExtension.lowercased() {
+        case "html": mime = "text/html; charset=utf-8"
+        case "js": mime = "application/javascript; charset=utf-8"
+        case "wasm": mime = "application/wasm"
+        case "glb": mime = "model/gltf-binary"
+        case "gltf": mime = "model/gltf+json"
+        case "json": mime = "application/json; charset=utf-8"
+        default: mime = "application/octet-stream"
+        }
+        let headers: [String: String] = [
+            "Content-Type": mime,
+            "Content-Length": "\(data.count)",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+        ]
+        if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
+        } else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown))
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+}
+
+private final class NativeModelViewerMessageHandler: NSObject, WKScriptMessageHandler {
+    private let sink: IosModelViewerStatusSink
+
+    init(sink: IosModelViewerStatusSink) {
+        self.sink = sink
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let text = message.body as? String else { return }
+        DispatchQueue.main.async { [sink] in
+            sink.onStatus(status: text)
+        }
+    }
+}
+
+private final class NativeModelViewerConfigurator: IosModelViewerConfigurator {
+    static let shared = NativeModelViewerConfigurator()
+
+    override func configure(
+        configuration: WKWebViewConfiguration,
+        rootDirPath: String,
+        sink: IosModelViewerStatusSink
+    ) {
+        configuration.setURLSchemeHandler(
+            NativeModelViewerSchemeHandler(rootPath: rootDirPath),
+            forURLScheme: IosModelViewerBridge.shared.SCHEME
+        )
+        configuration.userContentController.add(
+            NativeModelViewerMessageHandler(sink: sink),
+            name: IosModelViewerBridge.shared.MESSAGE_NAME
+        )
     }
 }
 
