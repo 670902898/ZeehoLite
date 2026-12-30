@@ -22,7 +22,7 @@ enum ZeehoAPIError: LocalizedError {
 }
 
 /// 极核官方云端 API 纯 Swift 客户端（覆盖 V2 滑块验证码登录、多账号、4G 控车、整月行程、车辆设置、M1/M2 模式、OTA、消息与每日签到盲盒）
-final class ZeehoCloudClient {
+final class ZeehoCloudClient: @unchecked Sendable {
     static let shared = ZeehoCloudClient()
 
     static let appHost = "https://tapi.zeehoev.com"
@@ -69,9 +69,22 @@ final class ZeehoCloudClient {
         let sliderW = JSONValue.int(data["sliderImageWidth"]) ?? 110
         let sliderH = JSONValue.int(data["sliderImageHeight"]) ?? 360
 
-        async let bgBytesTask = downloadOrDecodeImage(bgRaw)
-        async let pieceBytesTask = downloadOrDecodeImage(pieceRaw)
-        let (bgData, pieceData) = try await (bgBytesTask, pieceBytesTask)
+        let bgBytesTask = Task<Data, Error> {
+            try await self.downloadOrDecodeImage(bgRaw)
+        }
+        let pieceBytesTask = Task<Data, Error> {
+            try await self.downloadOrDecodeImage(pieceRaw)
+        }
+        let bgData: Data
+        let pieceData: Data
+        do {
+            bgData = try await bgBytesTask.value
+            pieceData = try await pieceBytesTask.value
+        } catch {
+            bgBytesTask.cancel()
+            pieceBytesTask.cancel()
+            throw error
+        }
 
         guard let bgImg = UIImage(data: bgData),
               let pieceImg = UIImage(data: pieceData) else {
@@ -265,9 +278,22 @@ final class ZeehoCloudClient {
     }
 
     func fetchVehicleDetail(vin: String, token: String, userId: String?, ownerAccountId: String) async throws -> Vehicle? {
-        async let v1Task = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/vehicleHomePage/\(vin)", query: [:], body: nil, token: token, userId: userId)
-        async let v2Task = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/vehicleHomePageV2/\(vin)", query: [:], body: nil, token: token, userId: userId)
-        let (v1Res, v2Res) = await (v1Task, v2Task)
+        let v1Task = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/vehicleHomePage/\(vin)", query: [:], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let v2Task = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/vehicleHomePageV2/\(vin)", query: [:], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let v1Res = (await v1Task.value).value
+        let v2Res = (await v2Task.value).value
 
         var mergedJSON: [String: Any] = ["vinNo": vin]
         if let v1Data = Self.unwrapDict(v1Res?["data"]) {
@@ -665,12 +691,39 @@ final class ZeehoCloudClient {
         let dottedDay = Self.formatDate(Date(), "yyyy.MM.dd")
         let dottedMonth = Self.formatDate(monthDate, "yyyy.MM")
 
-        async let homeTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/homeRideInfo", query: ["vinNo": vin], body: nil, token: token, userId: userId)
-        async let dayTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideDayInfo", query: ["date": dottedDay, "vinNo": vin], body: nil, token: token, userId: userId)
-        async let monthDaysTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideMonthInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId)
-        async let monthTask = try? sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/myRideInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId)
+        let homeTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/homeRideInfo", query: ["vinNo": vin], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let dayTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideDayInfo", query: ["date": dottedDay, "vinNo": vin], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let monthDaysTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideMonthInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let monthTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/myRideInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
 
-        let (homeRes, dayRes, monthDaysRes, monthRes) = await (homeTask, dayTask, monthDaysTask, monthTask)
+        let homeRes = (await homeTask.value).value
+        let dayRes = (await dayTask.value).value
+        let monthDaysRes = (await monthDaysTask.value).value
+        let monthRes = (await monthTask.value).value
 
         if let home = Self.unwrapDict(homeRes?["data"]) {
             stats.todayMileageKm = JSONValue.double(home["rideMileageDay"]) ?? 0
@@ -744,38 +797,37 @@ final class ZeehoCloudClient {
 
         outerLoop: while pageStart <= maxPages {
             let pageEnd = min(pageStart + batchSize - 1, maxPages)
-            let batchResults: [(Int, [RideTrack])] = await withTaskGroup(of: (Int, [RideTrack]?).self) { group in
-                for page in pageStart...pageEnd {
-                    group.addTask {
-                        let query: [String: String] = [
-                            "endDateTime": endDateStr,
-                            "endTime": endMonthStr,
-                            "page": "\(page)",
-                            "pageSize": "\(pageSize)",
-                            "startDateTime": startDateStr,
-                            "startTime": startMonthStr,
-                            "vinNo": vin,
-                        ]
-                        guard let res = try? await self.sendApp(
-                            method: "GET",
-                            path: "/v1.0/app/cfmotoserverapp/ridetrack_v2",
-                            query: query,
-                            body: nil,
-                            token: token,
-                            userId: userId
-                        ) else {
-                            return (page, nil)
-                        }
-                        let code = Self.codeString(res["code"])
-                        guard code.isEmpty || code == "10000" else { return (page, nil) }
-                        return (page, Self.parseRideTracks(res["data"], defaultYear: year))
+            let pageTasks: [(Int, Task<[RideTrack], Never>)] = (pageStart...pageEnd).map { page in
+                let query: [String: String] = [
+                    "endDateTime": endDateStr,
+                    "endTime": endMonthStr,
+                    "page": "\(page)",
+                    "pageSize": "\(pageSize)",
+                    "startDateTime": startDateStr,
+                    "startTime": startMonthStr,
+                    "vinNo": vin,
+                ]
+                let task = Task<[RideTrack], Never> {
+                    guard let res = try? await self.sendApp(
+                        method: "GET",
+                        path: "/v1.0/app/cfmotoserverapp/ridetrack_v2",
+                        query: query,
+                        body: nil,
+                        token: token,
+                        userId: userId
+                    ) else {
+                        return []
                     }
+                    let code = Self.codeString(res["code"])
+                    guard code.isEmpty || code == "10000" else { return [] }
+                    return Self.parseRideTracks(res["data"], defaultYear: year)
                 }
-                var collected: [(Int, [RideTrack])] = []
-                for await (p, tracks) in group {
-                    collected.append((p, tracks ?? []))
-                }
-                return collected.sorted { $0.0 < $1.0 }
+                return (page, task)
+            }
+            var batchResults: [(Int, [RideTrack])] = []
+            for (page, task) in pageTasks {
+                let tracks = await task.value
+                batchResults.append((page, tracks))
             }
 
             for (_, batch) in batchResults {
@@ -848,13 +900,47 @@ final class ZeehoCloudClient {
         let today = SignInStatusInfo.todayString()
         let month = SignInStatusInfo.currentMonthString()
 
-        async let calendarTask = try? sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/info", query: ["server_name": "SMART", "month": month], token: token, userId: userId)
-        async let statusTask = try? sendH5(method: "GET", path: "/cfmotoservermine/H5/signin", query: ["server_name": "SMART"], token: token, userId: userId)
-        async let countTask = try? sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/signin/count", query: [:], body: nil, token: token, userId: userId)
-        async let totalTask = try? sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral", query: [:], body: nil, token: token, userId: userId)
-        async let detailTask = try? sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/detail", query: ["page": "1", "pageSize": "30"], body: nil, token: token, userId: userId)
+        let calendarTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendH5(method: "GET", path: "/cfmotoservermine/H5/signin/info", query: ["server_name": "SMART", "month": month], token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let statusTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendH5(method: "GET", path: "/cfmotoservermine/H5/signin", query: ["server_name": "SMART"], token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let countTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/signin/count", query: [:], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let totalTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral", query: [:], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let detailTask = Task<SendableJSONBox, Never> {
+            do {
+                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/mine/cfmotoservermine/integral/detail", query: ["page": "1", "pageSize": "30"], body: nil, token: token, userId: userId))
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
 
-        let (calRes, statusRes, countRes, totalRes, detailRes) = await (calendarTask, statusTask, countTask, totalTask, detailTask)
+        let calRes = (await calendarTask.value).value
+        let statusRes = (await statusTask.value).value
+        let countRes = (await countTask.value).value
+        let totalRes = (await totalTask.value).value
+        let detailRes = (await detailTask.value).value
 
         var signIn = SignInStatusInfo()
         if let calData = Self.unwrapDict(calRes?["data"]) {

@@ -174,6 +174,16 @@ public enum WidgetVehicleClient {
     private static let requestTimeout: TimeInterval = 10
     private static let resourceTimeout: TimeInterval = 18
 
+    /// 跨并发 Task 传递只读 JSON 响应的 Sendable 包装（满足 Task<Success: Sendable, Failure> 约束）
+    private struct WidgetJSONBox: @unchecked Sendable {
+        let result: Result<[String: Any], WidgetFetchError>
+    }
+
+    private struct WidgetAccountStats: Sendable {
+        let integral: Double?
+        let unread: Int?
+    }
+
     /// 取一次车况。任何一项失败都不影响已拿到的其它项：
     /// 第一波失败才整体失败（没有车况快照就没有意义的「部分成功」）。
     public static func fetch(_ credential: WidgetCredential, at date: Date = Date()) async -> Result<WidgetFetchedVehicle, WidgetFetchError> {
@@ -193,17 +203,30 @@ public enum WidgetVehicleClient {
         }
         let homeAt = nowMs()
 
-        // 第二波：电池 / 骑行 / 胎压并发。任何一个失败都只留空该组字段。
-        async let batteryTask = getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/batteryInfo/\(credential.vin)",
-                                        query: [], credential: credential)
-        async let rideTask = getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/homeRideInfo",
-                                     query: [("vinNo", credential.vin)], credential: credential)
-        async let tireTask = getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/app/vehicle/tire/monitoring",
-                                     query: [("sensorType", tireSensorType(home)), ("vinNo", credential.vin)],
-                                     credential: credential)
+        // 第二波：电池 / 骑行 / 胎压并发（使用独立堆分配 Task，避免 iOS 27 async let 栈释放异常）。任何一个失败都只留空该组字段。
+        let sensorType = tireSensorType(home)
+        let batteryTask = Task<WidgetJSONBox, Never> {
+            WidgetJSONBox(result: await getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/batteryInfo/\(credential.vin)",
+                                                query: [], credential: credential))
+        }
+        let rideTask = Task<WidgetJSONBox, Never> {
+            WidgetJSONBox(result: await getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/homeRideInfo",
+                                                query: [("vinNo", credential.vin)], credential: credential))
+        }
+        let tireTask = Task<WidgetJSONBox, Never> {
+            WidgetJSONBox(result: await getJSON(session: session, path: "/v1.0/app/cfmotoserverapp/app/vehicle/tire/monitoring",
+                                                query: [("sensorType", sensorType), ("vinNo", credential.vin)],
+                                                credential: credential))
+        }
         // 积分与未读要先用 token-only 的 myLikeInfo 拿内部 uid，拿不到就整组跳过。
-        async let accountTask = fetchAccountStats(session: session, credential: credential)
-        let (batteryResult, rideResult, tireResult, account) = await (batteryTask, rideTask, tireTask, accountTask)
+        let accountTask = Task<WidgetAccountStats?, Never> {
+            guard let pair = await fetchAccountStats(session: session, credential: credential) else { return nil }
+            return WidgetAccountStats(integral: pair.integral, unread: pair.unread)
+        }
+        let batteryResult = (await batteryTask.value).result
+        let rideResult = (await rideTask.value).result
+        let tireResult = (await tireTask.value).result
+        let account = await accountTask.value
         let statsAt = nowMs()
 
         let battery = value(batteryResult).flatMap { $0["data"] as? [String: Any] }
@@ -300,14 +323,19 @@ public enum WidgetVehicleClient {
         }
         guard let uid = uid else { return nil }
 
-        async let integralTask = getJSON(session: session,
-                                         path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral",
-                                         query: [("userId", uid)], credential: credential)
-        async let messageTask = getJSON(session: session,
-                                        path: "/v1.0/mine/cfmotoservermine/app/Message/list_v2",
-                                        query: [("messageKind", "3"), ("page", "1"), ("pageSize", "1"),
-                                                ("userId", uid)], credential: credential)
-        let (integralResult, messageResult) = await (integralTask, messageTask)
+        let integralTask = Task<WidgetJSONBox, Never> {
+            WidgetJSONBox(result: await getJSON(session: session,
+                                                path: "/v1.0/mine/cfmotoservermine/integral/totalIntegral",
+                                                query: [("userId", uid)], credential: credential))
+        }
+        let messageTask = Task<WidgetJSONBox, Never> {
+            WidgetJSONBox(result: await getJSON(session: session,
+                                                path: "/v1.0/mine/cfmotoservermine/app/Message/list_v2",
+                                                query: [("messageKind", "3"), ("page", "1"), ("pageSize", "1"),
+                                                        ("userId", uid)], credential: credential))
+        }
+        let integralResult = (await integralTask.value).result
+        let messageResult = (await messageTask.value).result
         let integral = value(integralResult).flatMap { $0["data"] as? [String: Any] }
         let messages = value(messageResult).flatMap { $0["data"] as? [String: Any] }
         // 未读取的是**总数** `noRead`，不是列表项里的 `unread`（那个是「1=已读」的反义字段）。

@@ -327,6 +327,7 @@ final class NativeAppState: ObservableObject {
         NativeAccountStore.shared.save(accountSnapshot)
         if let initialVehicles, !initialVehicles.isEmpty {
             vehicles = initialVehicles
+            preloadVehicleCaches(for: initialVehicles[0])
             selectVehicle(initialVehicles[0])
         }
         startForegroundLoops()
@@ -363,6 +364,7 @@ final class NativeAppState: ObservableObject {
     }
 
     func selectVehicle(_ vehicle: Vehicle) {
+        preloadVehicleCaches(for: vehicle)
         selectedVehicle = vehicle
         accountSnapshot.selectedVin = vehicle.vinNo
         accountSnapshot.selectedVehicleOwnerId = vehicle.ownerAccountId
@@ -413,6 +415,7 @@ final class NativeAppState: ObservableObject {
             if let sel = allVehicles.first(where: { $0.vinNo == accountSnapshot.selectedVin && $0.ownerAccountId == accountSnapshot.selectedVehicleOwnerId })
                 ?? allVehicles.first(where: { $0.vinNo == accountSnapshot.selectedVin })
                 ?? allVehicles.first {
+                preloadVehicleCaches(for: sel)
                 selectedVehicle = sel
                 accountSnapshot.selectedVin = sel.vinNo
                 accountSnapshot.selectedVehicleOwnerId = sel.ownerAccountId
@@ -427,17 +430,46 @@ final class NativeAppState: ObservableObject {
         guard let vehicle = selectedVehicle,
               let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
 
+        preloadVehicleCaches(for: vehicle)
+
         // 先导入小组件后台采样的历史点
         if let ownerObj = makeSystemOwner(for: vehicle, ownerAccount: ownerAcc) {
             BatteryAndRangeStore.shared.importWidgetAppGroupSamples(for: vehicle.vinNo, expectedOwnerID: ownerObj.ownerIdentifierString)
         }
 
-        async let detailTask = try? ZeehoCloudClient.shared.fetchVehicleDetail(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId, ownerAccountId: ownerAcc.id)
-        async let batteryTask = try? ZeehoCloudClient.shared.fetchBatteryInfo(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
-        async let tireTask = ZeehoCloudClient.shared.fetchTireStatus(vin: vehicle.vinNo, builtIn: vehicle.builtInTirePressure, token: ownerAcc.token, userId: ownerAcc.userId)
-        async let rideSummaryTask = ZeehoCloudClient.shared.fetchRideSummary(vin: vehicle.vinNo, monthDate: selectedRideMonth, token: ownerAcc.token, userId: ownerAcc.userId)
+        // 使用独立堆分配 Task 并发请求，彻底规避 Xcode 26.2 + iOS 27 async let 栈释放崩溃（_swift_task_dealloc_specific）
+        let vin = vehicle.vinNo
+        let builtInTire = vehicle.builtInTirePressure
+        let token = ownerAcc.token
+        let userId = ownerAcc.userId
+        let ownerId = ownerAcc.id
+        let rideMonth = selectedRideMonth
 
-        let (detail, bat, tire, rSum) = await (detailTask, batteryTask, tireTask, rideSummaryTask)
+        let detailTask = Task<Vehicle?, Never> {
+            do {
+                return try await ZeehoCloudClient.shared.fetchVehicleDetail(vin: vin, token: token, userId: userId, ownerAccountId: ownerId)
+            } catch {
+                return nil
+            }
+        }
+        let batteryTask = Task<BatteryStatus?, Never> {
+            do {
+                return try await ZeehoCloudClient.shared.fetchBatteryInfo(vin: vin, token: token, userId: userId)
+            } catch {
+                return nil
+            }
+        }
+        let tireTask = Task<TireStatus?, Never> {
+            await ZeehoCloudClient.shared.fetchTireStatus(vin: vin, builtIn: builtInTire, token: token, userId: userId)
+        }
+        let rideSummaryTask = Task<RideSummaryStats, Never> {
+            await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: rideMonth, token: token, userId: userId)
+        }
+
+        let detail = await detailTask.value
+        let bat = await batteryTask.value
+        let tire = await tireTask.value
+        let rSum = await rideSummaryTask.value
 
         var merged = vehicle
         if let detail {
@@ -469,9 +501,21 @@ final class NativeAppState: ObservableObject {
         selectedRideMonth = month
         guard let vehicle = selectedVehicle,
               let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
-        async let tracksTask = try? ZeehoCloudClient.shared.fetchRideTracks(vin: vehicle.vinNo, monthDate: month, token: ownerAcc.token, userId: ownerAcc.userId)
-        async let summaryTask = ZeehoCloudClient.shared.fetchRideSummary(vin: vehicle.vinNo, monthDate: month, token: ownerAcc.token, userId: ownerAcc.userId)
-        let (tracks, sum) = await (tracksTask, summaryTask)
+        let vin = vehicle.vinNo
+        let token = ownerAcc.token
+        let userId = ownerAcc.userId
+        let tracksTask = Task<[RideTrack]?, Never> {
+            do {
+                return try await ZeehoCloudClient.shared.fetchRideTracks(vin: vin, monthDate: month, token: token, userId: userId)
+            } catch {
+                return nil
+            }
+        }
+        let summaryTask = Task<RideSummaryStats, Never> {
+            await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: month, token: token, userId: userId)
+        }
+        let tracks = await tracksTask.value
+        let sum = await summaryTask.value
         if let tracks { monthRides = tracks }
         rideSummary = sum
     }
@@ -479,9 +523,22 @@ final class NativeAppState: ObservableObject {
     func reloadVehicleSettings() async {
         guard let vehicle = selectedVehicle,
               let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
-        async let mapTask = try? ZeehoCloudClient.shared.fetchVehicleSettings(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
-        async let modesTask = ZeehoCloudClient.shared.fetchCustomDrivingModes(vin: vehicle.vinNo, token: ownerAcc.token, userId: ownerAcc.userId)
-        let (map, modes) = await (mapTask, modesTask)
+        let vin = vehicle.vinNo
+        let token = ownerAcc.token
+        let userId = ownerAcc.userId
+        let mapTask = Task<SendableJSONBox, Never> {
+            do {
+                let dict = try await ZeehoCloudClient.shared.fetchVehicleSettings(vin: vin, token: token, userId: userId)
+                return SendableJSONBox(value: dict)
+            } catch {
+                return SendableJSONBox(value: nil)
+            }
+        }
+        let modesTask = Task<[CustomDrivingModeProfile], Never> {
+            await ZeehoCloudClient.shared.fetchCustomDrivingModes(vin: vin, token: token, userId: userId)
+        }
+        let map = (await mapTask.value).value
+        let modes = await modesTask.value
         if let map { vehicleSettingsMap = map }
         customModes = modes
     }
@@ -503,17 +560,33 @@ final class NativeAppState: ObservableObject {
 
     // MARK: - 3D 车模与涂装偏好管理
 
+    /// 纯只读读取 3D/2D 外观偏好（绝不在 SwiftUI View.body 渲染期写入 @Published）
     func artworkPreference(for vin: String) -> VehicleArtworkPreference {
         let key = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if let cached = artworkByVin[key] { return cached }
         if let data = UserDefaults.standard.data(forKey: artworkKeyPrefix + key),
            let decoded = try? JSONDecoder().decode(VehicleArtworkPreference.self, from: data) {
-            artworkByVin[key] = decoded
             return decoded
         }
-        let fresh = VehicleArtworkPreference()
-        artworkByVin[key] = fresh
-        return fresh
+        return VehicleArtworkPreference()
+    }
+
+    /// 在选中车辆或刷新前预热外观与电池缓存，避免 View.body 期间触发 @Published 变更
+    func preloadVehicleCaches(for vehicle: Vehicle) {
+        let key = vehicle.vinNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !key.isEmpty, artworkByVin[key] == nil {
+            if let data = UserDefaults.standard.data(forKey: artworkKeyPrefix + key),
+               let decoded = try? JSONDecoder().decode(VehicleArtworkPreference.self, from: data) {
+                artworkByVin[key] = decoded
+            } else {
+                artworkByVin[key] = VehicleArtworkPreference()
+            }
+        }
+        BatteryAndRangeStore.shared.preload(
+            for: vehicle.vinNo,
+            accountId: activeAccount?.id ?? "",
+            ownerAccountId: vehicle.ownerAccountId
+        )
     }
 
     func saveArtworkPreference(_ pref: VehicleArtworkPreference, for vin: String) {

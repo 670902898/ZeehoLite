@@ -52,8 +52,13 @@ enum JSONValue {
     }
 }
 
+/// 跨并发 Task 安全传递只读 JSON 字典的 Sendable 包装（确保满足 Task<Success: Sendable, Failure> 约束）
+struct SendableJSONBox: @unchecked Sendable {
+    let value: [String: Any]?
+}
+
 /// 车辆完整模型（涵盖车况、定位、3D/2D 车模地址、双蓝牙 MAC 与加密材料、热点 Wi-Fi 等）
-struct Vehicle: Identifiable, Equatable {
+struct Vehicle: Identifiable, Equatable, Sendable {
     let vinNo: String
     var ownerAccountId: String
     var name: String
@@ -247,7 +252,7 @@ struct Vehicle: Identifiable, Equatable {
 }
 
 /// 云端电池详情（来自 batteryInfo/{vin}）
-struct BatteryStatus: Equatable {
+struct BatteryStatus: Equatable, Sendable {
     var soc: Int?
     var voltage: Double?
     var current: Double?
@@ -302,7 +307,7 @@ struct BatteryStatus: Equatable {
 }
 
 /// 胎压监测数据
-struct TireStatus: Equatable {
+struct TireStatus: Equatable, Sendable {
     var frontBar: Double?
     var frontTempC: Double?
     var rearBar: Double?
@@ -487,7 +492,7 @@ struct VehicleSettingGroup: Identifiable {
 }
 
 /// 自定义驾驶模式（M1 / M2）参数
-struct CustomDrivingModeProfile: Identifiable, Codable, Equatable {
+struct CustomDrivingModeProfile: Identifiable, Codable, Equatable, Sendable {
     var id: Int // 1 = M1, 2 = M2
     var name: String
     var enabled: Bool
@@ -547,7 +552,7 @@ struct OtaVersionInfo: Equatable {
 }
 
 /// 轨迹坐标点
-struct RideCoordinate: Codable, Equatable, Hashable {
+struct RideCoordinate: Codable, Equatable, Hashable, Sendable {
     let latitude: Double
     let longitude: Double
     let speedKph: Double
@@ -559,7 +564,7 @@ struct RideCoordinate: Codable, Equatable, Hashable {
 }
 
 /// 单次骑行行程
-struct RideTrack: Identifiable, Equatable {
+struct RideTrack: Identifiable, Equatable, Sendable {
     let id: String
     let dayKey: String
     let startTimeText: String
@@ -661,7 +666,7 @@ struct RideTrack: Identifiable, Equatable {
 }
 
 /// 月度 / 单日骑行汇总
-struct RideSummaryStats: Equatable {
+struct RideSummaryStats: Equatable, Sendable {
     var todayMileageKm: Double = 0
     var todayMinutes: Int = 0
     var todayMaxSpeedKph: Double = 0

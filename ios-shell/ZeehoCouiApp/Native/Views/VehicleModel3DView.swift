@@ -391,6 +391,11 @@ private struct OfflineModelWebView: UIViewRepresentable {
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: Vehicle3DAssetManager.messageHandlerName)
+    }
 }
 
 /// 首页与设置页共用的 3D/2D 车辆展台视图（3D 加载完成前平滑垫底展示 2D 高清车图，绝不白屏）

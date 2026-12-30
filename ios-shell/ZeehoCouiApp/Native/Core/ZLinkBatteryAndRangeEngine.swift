@@ -561,9 +561,24 @@ final class BatteryAndRangeStore: ObservableObject {
         vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
 
-    func preferences(for vin: String, accountId: String = "", ownerAccountId: String = "") -> VehicleBatteryPreferences {
+    /// 显式预热某辆车的电池设置与台账缓存（在数据刷新或切车时调用，避免 View.body 期间修改 @Published）
+    func preload(for vin: String, accountId: String = "", ownerAccountId: String = "") {
         let key = norm(vin)
-        if let cached = preferencesByVin[key] { return cached }
+        guard !key.isEmpty else { return }
+        if preferencesByVin[key] == nil {
+            preferencesByVin[key] = loadPreferencesFromDisk(key: key, vin: vin, accountId: accountId, ownerAccountId: ownerAccountId)
+        }
+        if recordsByVin[key] == nil {
+            let (list, migratedLegacy) = loadRecordsFromDisk(key: key, vin: vin, accountId: accountId, ownerAccountId: ownerAccountId)
+            if migratedLegacy {
+                persistRecords(list, for: key)
+            } else {
+                recordsByVin[key] = list
+            }
+        }
+    }
+
+    private func loadPreferencesFromDisk(key: String, vin: String, accountId: String, ownerAccountId: String) -> VehicleBatteryPreferences {
         var loaded = VehicleBatteryPreferences()
         if let data = UserDefaults.standard.data(forKey: prefsPrefix + key),
            let decoded = try? JSONDecoder().decode(VehicleBatteryPreferences.self, from: data) {
@@ -587,8 +602,14 @@ final class BatteryAndRangeStore: ObservableObject {
                 if let sc = JSONValue.double(cObj["scale"]), (0.5...2.0).contains(sc) { loaded.chargeTimeScale = sc }
             }
         }
-        preferencesByVin[key] = loaded
         return loaded
+    }
+
+    /// 纯只读获取电池设置（绝不在 SwiftUI View.body 渲染期修改 @Published）
+    func preferences(for vin: String, accountId: String = "", ownerAccountId: String = "") -> VehicleBatteryPreferences {
+        let key = norm(vin)
+        if let cached = preferencesByVin[key] { return cached }
+        return loadPreferencesFromDisk(key: key, vin: vin, accountId: accountId, ownerAccountId: ownerAccountId)
     }
 
     func savePreferences(_ prefs: VehicleBatteryPreferences, for vin: String, currentEstimate: ZLinkRangeEstimateResult? = nil) {
@@ -644,38 +665,41 @@ final class BatteryAndRangeStore: ObservableObject {
         DiagnosticsStore.log("BMS", "已按保护板真实数据覆盖并持久化电池设置：\(cellCount)串(\(chemistryName)) · \(derivedNominalV)V × \(roundedAh)Ah", level: .ok)
     }
 
+    private func loadRecordsFromDisk(key: String, vin: String, accountId: String, ownerAccountId: String) -> ([NativeBatteryRecord], Bool) {
+        if let data = UserDefaults.standard.data(forKey: ledgerPrefix + key),
+           let decoded = try? JSONDecoder().decode([NativeBatteryRecord].self, from: data) {
+            return (decoded, false)
+        }
+        // 无缝迁移旧版 KMP zeehocoui.ios.ledger.v2.* 历史记录
+        var list: [NativeBatteryRecord] = []
+        let legacyScope = "[\"\(accountId)\",\"\(ownerAccountId.isEmpty ? accountId : ownerAccountId)\",\"\(vin)\"]"
+        if let raw = UserDefaults.standard.string(forKey: "zeehocoui.ios.ledger.v2.\(legacyScope)"),
+           let data = raw.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for row in arr {
+                guard let t = (row["t"] as? NSNumber)?.int64Value,
+                      let soc = JSONValue.double(row["soc"]) else { continue }
+                list.append(NativeBatteryRecord(
+                    t: t,
+                    v: JSONValue.double(row["v"]),
+                    a: JSONValue.double(row["a"]),
+                    w: JSONValue.double(row["w"]),
+                    soc: soc,
+                    temp: JSONValue.double(row["temp"]),
+                    chg: JSONValue.int(row["chg"]) ?? 0,
+                    odo: JSONValue.double(row["odo"]) ?? 0
+                ))
+            }
+            return (list, !list.isEmpty)
+        }
+        return (list, false)
+    }
+
+    /// 纯只读获取台账记录（绝不在 SwiftUI View.body 渲染期修改 @Published 或落盘）
     func records(for vin: String, accountId: String = "", ownerAccountId: String = "") -> [NativeBatteryRecord] {
         let key = norm(vin)
         if let cached = recordsByVin[key] { return cached }
-        var list: [NativeBatteryRecord] = []
-        if let data = UserDefaults.standard.data(forKey: ledgerPrefix + key),
-           let decoded = try? JSONDecoder().decode([NativeBatteryRecord].self, from: data) {
-            list = decoded
-        } else {
-            // 无缝迁移旧版 KMP zeehocoui.ios.ledger.v2.* 历史记录
-            let legacyScope = "[\"\(accountId)\",\"\(ownerAccountId.isEmpty ? accountId : ownerAccountId)\",\"\(vin)\"]"
-            if let raw = UserDefaults.standard.string(forKey: "zeehocoui.ios.ledger.v2.\(legacyScope)"),
-               let data = raw.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for row in arr {
-                    guard let t = (row["t"] as? NSNumber)?.int64Value,
-                          let soc = JSONValue.double(row["soc"]) else { continue }
-                    list.append(NativeBatteryRecord(
-                        t: t,
-                        v: JSONValue.double(row["v"]),
-                        a: JSONValue.double(row["a"]),
-                        w: JSONValue.double(row["w"]),
-                        soc: soc,
-                        temp: JSONValue.double(row["temp"]),
-                        chg: JSONValue.int(row["chg"]) ?? 0,
-                        odo: JSONValue.double(row["odo"]) ?? 0
-                    ))
-                }
-                persistRecords(list, for: key)
-            }
-        }
-        recordsByVin[key] = list
-        return list
+        return loadRecordsFromDisk(key: key, vin: vin, accountId: accountId, ownerAccountId: ownerAccountId).0
     }
 
     /// 导入旧版迁移遥测点
