@@ -94,6 +94,7 @@ public class IosHistoryHostPort(
     private fun chargeLedgerKey(scope: IosLedgerScope): String = "zeehocoui.ios.charge_ledger.v2." + scope.key
     private fun telemetryKey(scope: IosLedgerScope): String = "zeehocoui.ios.telemetry.v2." + scope.key
     private fun bmsProfileKey(scope: IosLedgerScope): String = "zeehocoui.ios.bms_profile.v1." + scope.key
+    private fun chargeTimeKey(scope: IosLedgerScope): String = "zeehocoui.ios.charge_time_pref.v1." + scope.key
 
     private fun importWidgetHistory(scope: IosLedgerScope, now: Long) {
         val defaults = widgetAppGroupIdentifier?.let { NSUserDefaults(suiteName = it) } ?: return
@@ -332,9 +333,167 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
 
     private fun chargeHistory(scope: IosLedgerScope, records: List<BatteryRecord>, now: Long): JsonObject? {
         val points = buildJsonArray { records.filter { it.state == 1 && it.valid(now) }.sortedBy { it.t }.forEach { add(it.point()) } }
-        return runCatching { chargeLog.hydrateJSON(loadChargeLedger(scope).toString(), points.toString(), now) }.getOrNull()?.let { raw ->
+        val base = runCatching { chargeLog.hydrateJSON(loadChargeLedger(scope).toString(), points.toString(), now) }.getOrNull()?.let { raw ->
             json.parseToJsonElement(raw) as? JsonObject
+        } ?: buildJsonObject {
+            put("sessions", JsonArray(emptyList()))
         }
+        return applyZLinkChargeEta(scope, records, base, now)
+    }
+
+    /** 用 Z-Link 充电时间自学习修正 + 用户倍率滑块覆写当前充电会话的 ETA（同时服务首页充电卡与充电详情页）。 */
+    private fun applyZLinkChargeEta(
+        scope: IosLedgerScope,
+        records: List<BatteryRecord>,
+        base: JsonObject,
+        now: Long,
+    ): JsonObject {
+        val pref = loadChargeTimePref(scope)
+        val st = repository.state.value
+        val home = st.responses["vehicle_home"]?.takeIf { it.ok }?.obj()
+        val battery = st.responses["battery_info"]?.takeIf { it.ok }?.obj()
+        val liveBms = externalBmsSnapshot()?.takeIf {
+            it.connected && !it.stale && it.lastDataAtMs > 0L && now - it.lastDataAtMs <= 15_000L
+        }
+        val isCharging = when (liveBms?.chargeState) {
+            "CHARGING" -> true
+            "DISCHARGING" -> false
+            else -> chargingOf(home) == 1
+        }
+        val existingCurrent = base["current"] as? JsonObject
+        val activeCurrent = existingCurrent?.takeIf { it.text("ended") == "false" }
+        if (activeCurrent == null && !isCharging) return base
+
+        val totalWh = resolveBatteryTotalWh(scope, liveBms)
+        val calibration = ZLinkChargeTimeLearner.calibrate(records, totalWh, now)
+        val soc = liveBms?.soc?.toDouble() ?: st.status?.soc
+        val livePowerW = liveBms?.power?.takeIf { it.isFinite() && kotlin.math.abs(it) >= 20.0 }?.let { kotlin.math.abs(it) }
+            ?: run {
+                val scale = if (loadBatterySpec(scope)?.dual == true) 2 else 1
+                val readings = batteryChargeReadings(home, battery, scale)
+                readings.powerW?.takeIf { it.isFinite() && kotlin.math.abs(it) >= 20.0 }?.let { kotlin.math.abs(it) }
+            }
+            ?: records.lastOrNull { it.state == 1 && now - it.t <= 10 * 60_000L && it.w.isFinite() && kotlin.math.abs(it.w) >= 20.0 }
+                ?.let { kotlin.math.abs(it.w) }
+
+        val existingEta = activeCurrent?.get("eta") as? JsonObject
+        val fallbackMinutes = existingEta?.num("minutes")
+        val zlinkEta = ZLinkChargeTimeLearner.estimateEta(
+            currentSoc = soc,
+            currentPowerW = livePowerW,
+            batteryTotalWh = totalWh,
+            calibration = calibration,
+            correctionEnabled = pref.enabled,
+            scale = pref.scale,
+            fallbackMinutes = fallbackMinutes,
+            nowMs = now,
+        ) ?: return base
+
+        val oldPts = (activeCurrent?.get("pts") as? JsonArray).orEmpty()
+        val latestPtTime = oldPts.filterIsInstance<JsonObject>().mapNotNull { it.num("t")?.toLong() }.maxOrNull() ?: 0L
+        val mergedPts = if (oldPts.isNotEmpty() && now - latestPtTime <= 4 * 60_000L) {
+            oldPts
+        } else {
+            val livePoint = buildJsonObject {
+                put("t", now)
+                soc?.let { put("soc", it) }
+                livePowerW?.let { put("w", it) }
+                liveBms?.voltage?.let { put("v", it) }
+                liveBms?.current?.let { put("a", kotlin.math.abs(it)) }
+            }
+            JsonArray(oldPts + livePoint)
+        }
+        val spanMinutes = existingEta?.num("spanMinutes") ?: calibration.sampleMinutes.coerceAtLeast(1.0)
+        val newEta = buildJsonObject {
+            put("minutes", kotlin.math.round(zlinkEta.remainingMinutes * 10.0) / 10.0)
+            put("at", zlinkEta.finishAtMs)
+            put("ratePerHour", kotlin.math.round(zlinkEta.ratePerHour * 10.0) / 10.0)
+            put("spanMinutes", kotlin.math.round(spanMinutes * 10.0) / 10.0)
+            put("samples", mergedPts.size)
+            put("stalled", false)
+            put("source", if (zlinkEta.usedCorrection) "zlink" else "scaled")
+        }
+        val updatedCurrent = buildJsonObject {
+            activeCurrent?.forEach { (k, v) -> if (k != "eta" && k != "pts") put(k, v) }
+            if (activeCurrent == null) {
+                put("id", "live-charge-$now")
+                put("from", now)
+                put("ended", false)
+            }
+            put("pts", mergedPts)
+            put("eta", newEta)
+        }
+        return buildJsonObject {
+            base.forEach { (k, v) -> if (k != "current") put(k, v) }
+            put("current", updatedCurrent)
+        }
+    }
+
+    private fun resolveBatteryTotalWh(scope: IosLedgerScope, liveBms: DeviceExternalSnapshot?): Double? {
+        val spec = loadBatterySpec(scope)
+        val specTotalWh = if (spec?.voltage != null && spec.ampHours != null) {
+            spec.voltage * spec.ampHours * (if (spec.dual) 2.0 else 1.0)
+        } else null
+        if (specTotalWh != null && specTotalWh in 300.0..20_000.0) return specTotalWh
+        val persistedBms = loadPersistedBmsProfile(scope)
+        val ah = liveBms?.totalAh?.takeIf { it in 5.0..500.0 } ?: persistedBms?.totalAh ?: return null
+        val cells = liveBms?.cellCount?.takeIf { it in 4..40 } ?: persistedBms?.cellCount
+        val chem = liveBms?.chemistry?.ifBlank { null } ?: persistedBms?.chemistry.orEmpty()
+        val nominalV = when {
+            cells != null && cells in 4..40 -> cells * when (chem) {
+                "磷酸铁锂" -> 3.2
+                "钛酸锂" -> 2.4
+                else -> 3.6
+            }
+            liveBms?.voltage != null && liveBms.voltage in 20.0..150.0 -> liveBms.voltage
+            else -> null
+        }
+        return nominalV?.let { it * ah }
+    }
+
+    private fun loadChargeTimePref(scope: IosLedgerScope): ChargeTimePreferences {
+        val raw = defaults.stringForKey(chargeTimeKey(scope)) ?: return ChargeTimePreferences()
+        val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return ChargeTimePreferences()
+        val enabled = (obj["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val scale = obj.num("scale")?.takeIf { it in 0.5..2.0 } ?: 1.0
+        return ChargeTimePreferences(enabled = enabled, scale = scale)
+    }
+
+    override suspend fun chargeTimeReadout(identity: AppFeatureIdentity): ChargeTimeReadout? {
+        if (!repository.featureIdentityCurrent(identity)) return null
+        val scope = scopeOf(identity) ?: return null
+        val now = nowMillis()
+        importWidgetHistory(scope, now)
+        val liveBms = externalBmsSnapshot()?.takeIf {
+            it.connected && !it.stale && it.lastDataAtMs > 0L && now - it.lastDataAtMs <= 15_000L
+        }
+        val totalWh = resolveBatteryTotalWh(scope, liveBms)
+        val ledger = loadLedger(scope)
+        val cal = ZLinkChargeTimeLearner.calibrate(ledger, totalWh, now)
+        val pref = loadChargeTimePref(scope)
+        return ChargeTimeReadout(
+            identity = identity,
+            preferences = pref,
+            ratedKwh = totalWh?.let { kotlin.math.round((it / 1000.0) * 100.0) / 100.0 },
+            calibratedSpanPct = cal.calibratedSpanPct,
+            efficiencyPct = cal.efficiencyPct,
+            hasCvCurve = cal.hasCvCurve,
+            sampleMinutes = cal.sampleMinutes,
+        )
+    }
+
+    override suspend fun saveChargeTimePreferences(identity: AppFeatureIdentity, preferences: ChargeTimePreferences): Boolean {
+        if (!preferences.valid || !repository.featureIdentityCurrent(identity)) return false
+        val scope = scopeOf(identity) ?: return false
+        val roundedScale = kotlin.math.round(preferences.scale * 20.0) / 20.0
+        val obj = buildJsonObject {
+            put("enabled", preferences.enabled)
+            put("scale", roundedScale.coerceIn(0.5, 2.0))
+        }
+        defaults.setObject(obj.toString(), forKey = chargeTimeKey(scope))
+        defaults.synchronize()
+        onRangePreferenceChanged?.invoke()
+        return true
     }
 
     /** Record a fresh vehicle observation into the local iOS ledger (foreground and background refreshes). */

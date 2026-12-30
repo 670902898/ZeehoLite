@@ -17,6 +17,25 @@ data class BatteryRangeReadout(val identity: AppFeatureIdentity, val preferences
     val fullKm: Double? = null, val learnedSegments: Int = 0, val learnedSocDrop: Double = 0.0,
     val learningTargetSocDrop: Double = 60.0, val standbyRatePctPerDay: Double = 0.0)
 
+/** Z-Link 同款充电时间修正与时间校准倍率配置（按单车持久化）。 */
+data class ChargeTimePreferences(
+    val enabled: Boolean = true,
+    val scale: Double = 1.0,
+) {
+    val valid: Boolean get() = scale.isFinite() && scale in 0.5..2.0
+}
+
+/** 充电时间自学习校准状态快照，供「电池设置」展示额定能量、已校准区间、充入效率与恒压段学习状态。 */
+data class ChargeTimeReadout(
+    val identity: AppFeatureIdentity,
+    val preferences: ChargeTimePreferences = ChargeTimePreferences(),
+    val ratedKwh: Double? = null,
+    val calibratedSpanPct: Int = 0,
+    val efficiencyPct: Int? = null,
+    val hasCvCurve: Boolean = false,
+    val sampleMinutes: Double = 0.0,
+)
+
 internal data class BatteryChargeEnergy(
     val kwh: Double?, val estimatedMinutes: Double?, val observedMinutes: Double?, val missingMinutes: Double?,
     val partial: Boolean = false,

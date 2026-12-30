@@ -147,6 +147,8 @@ interface HistoryHostPort {
     suspend fun saveBatterySpec(identity: AppFeatureIdentity, spec: HistoryBatterySpec): Boolean
     suspend fun batteryRange(identity: AppFeatureIdentity): BatteryRangeReadout? = null
     suspend fun saveBatteryRange(identity: AppFeatureIdentity, preferences: BatteryRangePreferences): Boolean = false
+    suspend fun chargeTimeReadout(identity: AppFeatureIdentity): ChargeTimeReadout? = null
+    suspend fun saveChargeTimePreferences(identity: AppFeatureIdentity, preferences: ChargeTimePreferences): Boolean = false
     fun navigate(identity: AppFeatureIdentity, latitude: Double, longitude: Double, address: String): Boolean
     fun navigate(identity: AppFeatureIdentity, latitude: Double, longitude: Double, address: String,
         provider: HistoryMapNavigationProvider, visit: ParkingMapVisit? = null): Boolean = navigate(identity, latitude, longitude, address)
