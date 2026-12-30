@@ -110,14 +110,23 @@ public class IosHistoryHostPort(
         val raw = data.toWidgetHistoryBytes()
         val rows = runCatching { json.parseToJsonElement(raw.decodeToString()).jsonArray }.getOrNull() ?: return
         val ledger = loadLedger(scope).toMutableList()
+        val telemetry = loadTelemetry(scope).toMutableList()
+        var telemetryDirty = false
         for (item in rows) {
             val obj = item.jsonObject
             if (obj.text("ownerID") != active) continue
             val t = (obj["sampledAt"] as? JsonPrimitive)?.longOrNull ?: continue
             if (t !in 1..now || t < now - LEDGER_RETENTION_MS) continue
-            val voltage = obj.number("voltage"); val current = iosHistoryCorrectedCurrent(voltage, obj.number("current"), obj.number("power"))
-            val soc = obj.number("socPercent")?.takeIf { it in 0.0..100.0 }?.roundToInt() ?: continue
-            val v = voltage?.takeIf { it in 1.0..160.0 } ?: continue
+            val voltage = obj.number("voltage")?.takeIf { it in 1.0..160.0 }
+            val current = iosHistoryCorrectedCurrent(voltage, obj.number("current"), obj.number("power"))
+            val socDouble = obj.number("socPercent")?.takeIf { it in 0.0..100.0 }
+            val tempC = obj.number("temperature")?.takeIf { it in -50.0..150.0 }
+            if ((socDouble != null || voltage != null) && telemetry.none { it.timeMs == t }) {
+                telemetry += IosTelemetry(t, socDouble, voltage, tempC)
+                telemetryDirty = true
+            }
+            val soc = socDouble?.roundToInt() ?: continue
+            val v = voltage ?: continue
             val a = current ?: continue
             val w = obj.number("power")?.takeIf { it.isFinite() && it != 0.0 } ?: (v * a)
             val chargeState = (obj["chargeState"] as? JsonPrimitive)?.doubleOrNull?.toInt() ?: -1
@@ -129,6 +138,7 @@ public class IosHistoryHostPort(
             if (previous == null || BatteryHistory.wanted(previous, record)) ledger.add(record)
         }
         if (ledger.isNotEmpty()) saveLedger(scope, trim(ledger.sortedBy { it.t }, now))
+        if (telemetryDirty) saveTelemetryRows(scope, telemetry.filter { it.timeMs in (now - LEDGER_RETENTION_MS)..now }.sortedBy { it.timeMs }.takeLast(MAX_RECORDS))
     }
 
     private fun scopeOf(state: AppState): Pair<AppFeatureIdentity, IosLedgerScope>? {
@@ -267,13 +277,7 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         }.sortedBy { it.timeMs }
     }
 
-    private fun saveTelemetry(scope: IosLedgerScope, value: IosObservation, now: Long) {
-        val telemetry = IosTelemetry(value.timeMs, value.soc?.toDouble(), value.voltage, value.temperatureC?.toDouble())
-        if (telemetry.soc == null && telemetry.voltage == null && telemetry.temperatureC == null) return
-        val existing = loadTelemetry(scope)
-        val previous = existing.lastOrNull()
-        if (previous != null && telemetry.timeMs <= previous.timeMs) return
-        val rows = (existing + telemetry).filter { it.timeMs >= now - LEDGER_RETENTION_MS }.takeLast(MAX_RECORDS)
+    private fun saveTelemetryRows(scope: IosLedgerScope, rows: List<IosTelemetry>) {
         defaults.setObject(buildJsonArray { rows.forEach { row ->
             add(buildJsonObject {
                 put("t", row.timeMs)
@@ -283,6 +287,16 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             })
         } }.toString(), forKey = telemetryKey(scope))
         defaults.synchronize()
+    }
+
+    private fun saveTelemetry(scope: IosLedgerScope, value: IosObservation, now: Long) {
+        val telemetry = IosTelemetry(value.timeMs, value.soc?.toDouble(), value.voltage, value.temperatureC?.toDouble())
+        if (telemetry.soc == null && telemetry.voltage == null && telemetry.temperatureC == null) return
+        val existing = loadTelemetry(scope)
+        val previous = existing.lastOrNull()
+        if (previous != null && telemetry.timeMs <= previous.timeMs) return
+        val rows = (existing + telemetry).filter { it.timeMs >= now - LEDGER_RETENTION_MS }.takeLast(MAX_RECORDS)
+        saveTelemetryRows(scope, rows)
     }
 
     private fun chargeOwner(scope: IosLedgerScope): JsonObject = buildJsonObject {
@@ -754,6 +768,7 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         if (!repository.featureIdentityCurrent(request.identity)) return null
         val scope = scopeOf(request.identity)
         val now = nowMillis()
+        scope?.let { importWidgetHistory(it, now) }
         val ledger = scope?.let { loadLedger(it) }.orEmpty()
         val records = if (ledger.isNotEmpty()) ledger else
             scope?.let { loadLegacyRecords(it.vin) }.orEmpty()

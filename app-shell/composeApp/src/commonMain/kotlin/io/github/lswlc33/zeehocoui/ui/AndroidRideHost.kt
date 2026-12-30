@@ -73,8 +73,11 @@ internal fun rememberAndroidRideLoad(
         else source.history + readout?.samples.orEmpty()).groupBy { it.timeMs }.map { (_, rows) ->
         // Merge only measurements from the same identity; missing temperature/voltage/SOC stay unknown.
         val scoped = rows.filter { it.accountId == source.currentAccountId && it.ownerAccountId == source.selectedVehicleAccountId && it.vin == source.selectedVin }
-        scoped.lastOrNull()?.copy(voltage = scoped.asReversed().firstNotNullOfOrNull { it.voltage },
-            temperatureC = scoped.asReversed().firstNotNullOfOrNull { it.temperatureC })
+        scoped.lastOrNull()?.copy(
+            voltage = scoped.asReversed().firstNotNullOfOrNull { it.voltage },
+            temperatureC = scoped.asReversed().firstNotNullOfOrNull { it.temperatureC },
+            soc = scoped.asReversed().firstNotNullOfOrNull { it.soc },
+        )
     }.filterNotNull().sortedBy { it.timeMs }
     return AndroidRideLoad(source.copy(responses = responses + charge, history = history), loading, failed, refresh = {
         if (repository != null && identity != null && repository.featureIdentityCurrent(identity) && !loading) generation++
