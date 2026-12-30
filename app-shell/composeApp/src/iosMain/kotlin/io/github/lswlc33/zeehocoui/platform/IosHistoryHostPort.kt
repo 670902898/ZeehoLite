@@ -389,9 +389,9 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             nowMs = now,
         ) ?: return base
 
-        val oldPts = (activeCurrent?.get("pts") as? JsonArray).orEmpty()
+        val oldPts: JsonArray = (activeCurrent?.get("pts") as? JsonArray) ?: JsonArray(emptyList())
         val latestPtTime = oldPts.filterIsInstance<JsonObject>().mapNotNull { it.num("t")?.toLong() }.maxOrNull() ?: 0L
-        val mergedPts = if (oldPts.isNotEmpty() && now - latestPtTime <= 4 * 60_000L) {
+        val mergedPts: JsonArray = if (oldPts.isNotEmpty() && now - latestPtTime <= 4 * 60_000L) {
             oldPts
         } else {
             val livePoint = buildJsonObject {
