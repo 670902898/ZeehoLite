@@ -171,7 +171,11 @@ enum ZLinkRangeAndChargeAlgorithms {
         }
         if let curOdo = currentOdometerKm, curOdo.isFinite, curOdo >= 0 {
             let scaled = curOdo * factor
-            if samples.last == nil || nowMs > samples.last!.timeMs {
+            if let lastSample = samples.last {
+                if nowMs > lastSample.timeMs {
+                    samples.append(Sample(timeMs: nowMs, odoKm: scaled, soc: soc, charging: isCharging))
+                }
+            } else {
                 samples.append(Sample(timeMs: nowMs, odoKm: scaled, soc: soc, charging: isCharging))
             }
         }

@@ -10,8 +10,6 @@ struct ParametersTabView: View {
 
     var body: some View {
         ScrollView {
-            RootScrollCollapseTracker()
-
             VStack(spacing: 16) {
                 // 搜索框
                 HStack(spacing: 8) {
@@ -50,9 +48,8 @@ struct ParametersTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
-            .padding(.bottom, 112)
+            .padding(.bottom, 36)
         }
-        .coordinateSpace(name: "rootTabScroll")
         .background(Color(.systemGroupedBackground))
         .navigationTitle("车辆参数")
         .onAppear {

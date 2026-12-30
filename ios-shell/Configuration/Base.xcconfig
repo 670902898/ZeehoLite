@@ -2,7 +2,7 @@
 PRODUCT_BUNDLE_IDENTIFIER = io.github.lswlc33.zeehocoui.ios
 PRODUCT_NAME = ZeehoCouiApp
 MARKETING_VERSION = 0.27.0
-CURRENT_PROJECT_VERSION = 92
+CURRENT_PROJECT_VERSION = 93
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 TARGETED_DEVICE_FAMILY = 1,2
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
@@ -26,4 +26,4 @@ CODE_SIGN_ENTITLEMENTS = Entitlements/App.entitlements
 #include? "Local.xcconfig"
 
 SWIFT_OBJC_BRIDGING_HEADER = $(SRCROOT)/ZeehoCouiApp/CarPlay/CarPlay-Bridging-Header.h
-OTHER_LDFLAGS = $(inherited) -framework Network -framework NetworkExtension -framework AVFoundation -framework Security -framework CryptoKit -framework CoreMedia -framework VideoToolbox -framework WebKit -framework MapKit -framework CoreBluetooth -framework CoreLocation -weak_framework ActivityKit -weak_framework AppIntents
+OTHER_LDFLAGS = $(inherited) -framework Network -framework AVFoundation -framework Security -framework CryptoKit -framework CoreMedia -framework VideoToolbox -weak_framework ActivityKit -weak_framework AppIntents

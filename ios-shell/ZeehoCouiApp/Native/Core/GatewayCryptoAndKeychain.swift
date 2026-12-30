@@ -252,8 +252,8 @@ enum LegacyCouiSnapshotMigrator {
         let expectedTag = Data(HMAC<SHA256>.authenticationCode(for: authenticated, using: SymmetricKey(data: manifest.hmacKey)))
         guard expectedTag == tag else { return nil }
 
-        let iv = Data(blob[4..<20])
-        let cipher = Data(blob[20..<(blob.count - 32)])
+        let iv = blob.subdata(in: 4..<20)
+        let cipher = blob.subdata(in: 20..<(blob.count - 32))
         guard let plain = GatewaySigner.aesCBCDecrypt(cipherData: cipher, keyData: manifest.aesKey, ivData: iv),
               let root = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
               let rows = root["accounts"] as? [[String: Any]] else {
@@ -267,11 +267,15 @@ enum LegacyCouiSnapshotMigrator {
             let uid = (row["userid"] as? String) ?? ""
             let name = (row["confirmedName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let fallbackName = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let resolvedName: String = {
+                if let n = name, !n.isEmpty { return n }
+                return fallbackName
+            }()
             accounts.append(NativeAccount(
                 id: id,
                 token: token,
                 userId: uid,
-                name: (name?.isEmpty == false ? name! : fallbackName),
+                name: resolvedName,
                 phone: nil
             ))
         }
@@ -337,9 +341,9 @@ enum LegacyCouiSnapshotMigrator {
                data.count == 84,
                data.prefix(4) == manifestMagic {
                 return Manifest(
-                    generation: Data(data[4..<20]),
-                    aesKey: Data(data[20..<52]),
-                    hmacKey: Data(data[52..<84])
+                    generation: data.subdata(in: 4..<20),
+                    aesKey: data.subdata(in: 20..<52),
+                    hmacKey: data.subdata(in: 52..<84)
                 )
             }
         }

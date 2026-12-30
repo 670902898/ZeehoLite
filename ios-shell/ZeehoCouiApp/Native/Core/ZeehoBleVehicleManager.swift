@@ -396,7 +396,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     private var hidCharacteristics: [CBCharacteristic] = []
 
     private let parser = BikeFrameCodec.StreamParser()
-    private let locationManager = CLLocationManager()
+    private var locationManager: CLLocationManager?
 
     // 异步挂起续体（用于串联连接、服务发现、帧应答与系统 0x1812 HID 配对弹窗）
     private var connectContinuation: CheckedContinuation<Bool, Never>?
@@ -412,8 +412,6 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        locationManager.delegate = self
-        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
     }
 
     /// 持久化的 8 字节本机身份（完全兼容旧版 zeehocoui.inductive.phone_id.v1，避免升级后车机已绑钥匙失效）
@@ -1042,12 +1040,18 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     private func updateGpsTrackingState(forceActive: Bool = false) {
         let shouldRun = (forceActive || isGaugeStreaming) && gpsSpeedMode != .off
         if shouldRun {
-            if locationManager.authorizationStatus == .notDetermined {
-                locationManager.requestWhenInUseAuthorization()
+            if locationManager == nil {
+                let mgr = CLLocationManager()
+                mgr.delegate = self
+                mgr.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+                locationManager = mgr
             }
-            locationManager.startUpdatingLocation()
+            if locationManager?.authorizationStatus == .notDetermined {
+                locationManager?.requestWhenInUseAuthorization()
+            }
+            locationManager?.startUpdatingLocation()
         } else {
-            locationManager.stopUpdatingLocation()
+            locationManager?.stopUpdatingLocation()
             gpsSpeedKph = 0
         }
     }

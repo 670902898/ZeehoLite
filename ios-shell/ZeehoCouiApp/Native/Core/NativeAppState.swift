@@ -45,7 +45,7 @@ struct SystemSurfacePreferences: Codable, Equatable {
     var liveVehicleActivity: Bool = true
     var liveChargingActivity: Bool = true
     var independentRefreshEnabled: Bool = true
-    var keepAliveMode: String = "charging"   // "off" | "charging" | "always"
+    var keepAliveMode: String = "off"        // 默认关闭后台定位保活，用户手动开启后生效
     var showVehicleName: Bool = true
     var showUpdateTime: Bool = true
 }
@@ -100,18 +100,16 @@ final class NativeAppState: ObservableObject {
     @Published var homeWallpaperFilename: String = UserDefaults.standard.string(forKey: "zeehocoui.native.home_wallpaper.v1") ?? ""
 
     // 交互反馈与弹窗确认
+    @Published var isBootstrapped = false
     @Published var isRefreshing = false
     @Published var isControlling = false
     @Published var toastMessage: String?
     @Published var errorBanner: String?
     @Published var pendingWidgetCommand: String?
 
-    /// Tab 导航收起态总线（供原生 Liquid Glass 底部胶囊与左下角液态玻璃圆球联动）
+    /// Tab 导航状态
     @Published var activeTabIndex: Int = 0
-    @Published var subpageDepthByTab: [Int: Int] = [0: 0, 1: 0, 2: 0, 3: 0]
-    @Published var homeScrolledDownCollapse: Bool = false
     @Published var isFullscreenOverlayPresented: Bool = false
-    @Published var popToRootTrigger: UUID = UUID()
 
     private var autoRefreshTask: Task<Void, Never>?
     private var mailboxPollTask: Task<Void, Never>?
@@ -129,6 +127,17 @@ final class NativeAppState: ObservableObject {
     }
 
     private init() {
+        self.accountSnapshot = NativeAccountSnapshot()
+    }
+
+    /// 首帧挂载完成后异步安全恢复 Keychain 账号、导入旧版快照并拉取车况（杜绝 init 期间跨单例重入与阻塞）
+    func bootstrapIfNeeded() async {
+        guard !isBootstrapped else { return }
+        if let crashText = UserDefaults.standard.string(forKey: "zeehocoui.last_crash_report.v1"), !crashText.isEmpty {
+            DiagnosticsStore.log("CRASH", "上次异常堆栈：\n\(crashText)", level: .error)
+            UserDefaults.standard.removeObject(forKey: "zeehocoui.last_crash_report.v1")
+        }
+
         let (loaded, migratedPoints) = NativeAccountStore.shared.loadOrMigrate()
         self.accountSnapshot = loaded
         ZeehoCloudClient.shared.gatewayConfig = loaded.gatewayConfig
@@ -137,7 +146,6 @@ final class NativeAppState: ObservableObject {
             BatteryAndRangeStore.shared.importMigratedPoints(migratedPoints)
         }
 
-        // 绑定外部蓝牙 BMS 自动覆盖并持久化电池设置 + 实时刷新灵动岛
         ExternalBmsManager.shared.onValidProfileReceived = { [weak self] bmsReading in
             guard let self, let vehicle = self.selectedVehicle else { return }
             BatteryAndRangeStore.shared.autoOverwriteFromLiveBmsIfNeeded(
@@ -151,12 +159,19 @@ final class NativeAppState: ObservableObject {
             self.synchronizeWidgetsAndLiveActivity()
         }
 
+        cancellables.removeAll()
         NotificationCenter.default.publisher(for: Notification.Name("ZeehoCouiWidgetConfirmationAvailable"))
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.consumeSystemSurfaceMailbox()
             }
             .store(in: &cancellables)
+
+        isBootstrapped = true
+        if isLoggedIn {
+            startForegroundLoops()
+            await refreshAll(silent: false)
+        }
     }
 
     // MARK: - 实时融合续航 / 电量 / 充电时间计算属性
@@ -259,6 +274,7 @@ final class NativeAppState: ObservableObject {
     }
 
     func onScenePhaseChanged(_ phase: ScenePhase) {
+        guard isBootstrapped else { return }
         switch phase {
         case .active:
             if isLoggedIn {
@@ -543,7 +559,11 @@ final class NativeAppState: ObservableObject {
         let power = liveBms.map { Double($0.powerW) } ?? batteryStatus?.powerW ?? vehicle.powerW
         let unreadCount = messages.filter { !$0.isRead }.count
 
-        let safeName = String(vehicle.name.filter { !CharacterSet.controlCharacters.contains($0.unicodeScalars.first!) }.prefix(36))
+        let safeName = String(
+            vehicle.name.filter { ch in
+                !ch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            }.prefix(36)
+        )
         let suffixRaw = String(vehicle.vinSuffix.filter { $0.isLetter || $0.isNumber }.suffix(6))
         let validSuffix: String? = (4...6).contains(suffixRaw.count) ? suffixRaw : nil
 

@@ -156,7 +156,7 @@ struct BmsHubAndDetailView: View {
                     .font(.headline.bold())
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)
-                Text(eta != nil ? "预计 \(eta!.formattedFinishClock) 满" : "未在充电")
+                Text(eta.map { "预计 \($0.formattedFinishClock) 满" } ?? "未在充电")
                     .font(.caption2).foregroundStyle(Color.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

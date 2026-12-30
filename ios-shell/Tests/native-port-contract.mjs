@@ -69,8 +69,8 @@ assert.equal(consume(tick('keepalive-foreign','other-owner','epoch-a',3_000,63_0
 assert.equal(consume(tick('keepalive-expired','anon-owner','epoch-a',-200_000,-140_000),4_000),false);
 assert.equal(consume(tick('keepalive-1','anon-owner','epoch-a',1000,61_000),4_000),false);
 assert.equal(refreshes,2,'each valid tick must trigger exactly one refresh');
-has(read('ZeehoCouiApp/ComposeView.swift'),'UIHostingController(rootView: NativeRootView())');
-has(read('ZeehoCouiApp/ComposeView.swift'),'CollapsedGlassCircleButton');
+has(read('ZeehoCouiApp/ComposeView.swift'),'NativeRootView()');
+has(read('ZeehoCouiApp/Native/Views/NativeRootView.swift'),'tabBarMinimizeBehavior(.onScrollDown)');
 // iOS rejects a second provider at packaging time ("Only 1 'AppIntents.AppShortcutsProvider'
 // conformance is allowed per app"), after the whole 40-minute build; keep that check instant here.
 const swiftUnder=dir=>readdirSync(resolve(root,dir),{recursive:true}).map(String).filter(x=>x.endsWith('.swift')).map(x=>dir+'/'+x);

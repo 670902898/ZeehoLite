@@ -22,8 +22,6 @@ struct HomeTabView: View {
 
     var body: some View {
         ScrollView {
-            RootScrollCollapseTracker()
-
             VStack(spacing: 16) {
                 topHeaderBar
 
@@ -69,9 +67,8 @@ struct HomeTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 112)
+        .padding(.bottom, 32)
         }
-        .coordinateSpace(name: "rootTabScroll")
         .background(homeBackgroundLayer)
         .navigationBarHidden(true)
         .refreshable {
@@ -554,21 +551,28 @@ struct HomeTabView: View {
 
     // MARK: - 车辆位置 & 我的位置地图卡（仅展示已安装地图应用，直达高德/百度/Apple 地图）
 
+    private static func validCoordinate(lat: Double?, lon: Double?) -> CLLocationCoordinate2D? {
+        guard let lat, let lon,
+              lat.isFinite, lon.isFinite,
+              (-85.0...85.0).contains(lat),
+              (-180.0...180.0).contains(lon),
+              (abs(lat) > 0.001 || abs(lon) > 0.001) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
     private var selectedNavigationCoordinate: CLLocationCoordinate2D? {
         switch mapFocusTarget {
         case .vehicle:
-            guard let v = appState.selectedVehicle, let lat = v.latitude, let lon = v.longitude, abs(lat) > 0.001 else { return nil }
-            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            return Self.validCoordinate(lat: appState.selectedVehicle?.latitude, lon: appState.selectedVehicle?.longitude)
         case .me:
-            return userLoc.coordinate
+            return Self.validCoordinate(lat: userLoc.coordinate?.latitude, lon: userLoc.coordinate?.longitude)
         }
     }
 
     private func parkingMapCard(_ vehicle: Vehicle) -> some View {
-        let vCoord: CLLocationCoordinate2D? = {
-            guard let lat = vehicle.latitude, let lon = vehicle.longitude, abs(lat) > 0.001 else { return nil }
-            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
-        }()
+        let vCoord = Self.validCoordinate(lat: vehicle.latitude, lon: vehicle.longitude)
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -652,19 +656,19 @@ struct HomeTabView: View {
 @MainActor
 private final class SingleShotLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var coordinate: CLLocationCoordinate2D?
-    private let manager = CLLocationManager()
-
-    override init() {
-        super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-    }
+    private var manager: CLLocationManager?
 
     func requestOnce() {
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+        if manager == nil {
+            let mgr = CLLocationManager()
+            mgr.delegate = self
+            mgr.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            manager = mgr
         }
-        manager.requestLocation()
+        if manager?.authorizationStatus == .notDetermined {
+            manager?.requestWhenInUseAuthorization()
+        }
+        manager?.requestLocation()
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {

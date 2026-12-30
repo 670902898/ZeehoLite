@@ -254,7 +254,11 @@ struct OffscreenNavCastView: View {
     }
 
     private var vehicleFallbackCoord: CLLocationCoordinate2D? {
-        guard let v = appState.selectedVehicle, let lat = v.latitude, let lon = v.longitude, abs(lat) > 0.001 else { return nil }
+        guard let v = appState.selectedVehicle,
+              let lat = v.latitude, let lon = v.longitude,
+              lat.isFinite, lon.isFinite,
+              (-85.0...85.0).contains(lat), (-180.0...180.0).contains(lon),
+              (abs(lat) > 0.001 || abs(lon) > 0.001) else { return nil }
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
 
@@ -848,19 +852,19 @@ private final class AutoSizingHostView: UIView {
 @MainActor
 private final class NavOriginLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var coordinate: CLLocationCoordinate2D?
-    private let manager = CLLocationManager()
-
-    override init() {
-        super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
-    }
+    private var manager: CLLocationManager?
 
     func requestLocation() {
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+        if manager == nil {
+            let mgr = CLLocationManager()
+            mgr.delegate = self
+            mgr.desiredAccuracy = kCLLocationAccuracyBest
+            manager = mgr
         }
-        manager.requestLocation()
+        if manager?.authorizationStatus == .notDetermined {
+            manager?.requestWhenInUseAuthorization()
+        }
+        manager?.requestLocation()
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {

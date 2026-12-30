@@ -500,7 +500,6 @@ fileprivate final class IosLocationKeepAliveManager: NSObject, CLLocationManager
         mgr.desiredAccuracy = kCLLocationAccuracyThreeKilometers
         mgr.distanceFilter = CLLocationDistanceMax
         mgr.pausesLocationUpdatesAutomatically = false
-        mgr.allowsBackgroundLocationUpdates = true
         if #available(iOS 11.0, *) {
             mgr.showsBackgroundLocationIndicator = false
         }
@@ -561,6 +560,11 @@ fileprivate final class IosLocationKeepAliveManager: NSObject, CLLocationManager
     }
 
     private func startOnMain(mgr: CLLocationManager, intervalSeconds: Int) {
+        let hasBgLocMode = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("location") == true
+        guard hasBgLocMode else {
+            stopOnMain(status: "system_error")
+            return
+        }
         mgr.allowsBackgroundLocationUpdates = true
         mgr.pausesLocationUpdatesAutomatically = false
         lock.lock()

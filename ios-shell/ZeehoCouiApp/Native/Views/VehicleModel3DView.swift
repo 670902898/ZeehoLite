@@ -232,27 +232,49 @@ enum Vehicle3DAssetManager {
 /// 同源 zeeho-model:// WKURLSchemeHandler（支持 Range 分段读取，完全离线无 CORS）
 private final class NativeSchemeHandler: NSObject, WKURLSchemeHandler {
     private let rootURL: URL
+    private let taskLock = NSLock()
+    private var activeTaskIDs = Set<ObjectIdentifier>()
 
     init(rootURL: URL) {
         self.rootURL = rootURL.standardizedFileURL
         super.init()
     }
 
+    private func beginTask(_ task: WKURLSchemeTask) {
+        taskLock.lock()
+        activeTaskIDs.insert(ObjectIdentifier(task))
+        taskLock.unlock()
+    }
+
+    private func consumeActiveTask(_ task: WKURLSchemeTask) -> Bool {
+        taskLock.lock()
+        let active = activeTaskIDs.remove(ObjectIdentifier(task)) != nil
+        taskLock.unlock()
+        return active
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        beginTask(urlSchemeTask)
         guard let url = urlSchemeTask.request.url else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            if consumeActiveTask(urlSchemeTask) {
+                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            }
             return
         }
         let rel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !rel.isEmpty, !rel.contains("..") else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            if consumeActiveTask(urlSchemeTask) {
+                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            }
             return
         }
         let fileURL = rootURL.appendingPathComponent(rel).standardizedFileURL
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         guard fileURL.path.hasPrefix(rootPrefix),
               let data = try? Data(contentsOf: fileURL) else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            if consumeActiveTask(urlSchemeTask) {
+                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            }
             return
         }
 
@@ -291,6 +313,7 @@ private final class NativeSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         headers["Content-Length"] = "\(payload.count)"
 
+        guard consumeActiveTask(urlSchemeTask) else { return }
         if let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) {
             urlSchemeTask.didReceive(response)
             urlSchemeTask.didReceive(payload)
@@ -300,7 +323,9 @@ private final class NativeSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        _ = consumeActiveTask(urlSchemeTask)
+    }
 }
 
 private struct OfflineModelWebView: UIViewRepresentable {
@@ -337,7 +362,9 @@ private struct OfflineModelWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.setURLSchemeHandler(NativeSchemeHandler(rootURL: rootURL), forURLScheme: Vehicle3DAssetManager.customScheme)
+        if !WKWebView.handlesURLScheme(Vehicle3DAssetManager.customScheme) {
+            cfg.setURLSchemeHandler(NativeSchemeHandler(rootURL: rootURL), forURLScheme: Vehicle3DAssetManager.customScheme)
+        }
         cfg.userContentController.add(context.coordinator, name: Vehicle3DAssetManager.messageHandlerName)
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.isOpaque = false

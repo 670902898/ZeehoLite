@@ -11,8 +11,6 @@ struct SettingsTabView: View {
 
     var body: some View {
         ScrollView {
-            RootScrollCollapseTracker()
-
             VStack(spacing: 16) {
                 accountSummaryHeader
 
@@ -60,9 +58,8 @@ struct SettingsTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
-            .padding(.bottom, 112)
+            .padding(.bottom, 36)
         }
-        .coordinateSpace(name: "rootTabScroll")
         .background(Color(.systemGroupedBackground))
         .navigationTitle("设置")
     }

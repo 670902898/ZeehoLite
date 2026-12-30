@@ -59,10 +59,6 @@ struct TodayAndRidesTabView: View {
 
     var body: some View {
         ScrollView {
-            if !initialShowAllMonth {
-                RootScrollCollapseTracker()
-            }
-
             VStack(spacing: 16) {
                 headerAndScopeBar
                 summaryHeroCard
@@ -120,9 +116,8 @@ struct TodayAndRidesTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
-            .padding(.bottom, initialShowAllMonth ? 40 : 112)
+            .padding(.bottom, 36)
         }
-        .coordinateSpace(name: "rootTabScroll")
         .background(Color(.systemGroupedBackground))
         .navigationTitle(initialShowAllMonth ? "历史骑行轨迹" : "今日行程")
         .navigationBarTitleDisplayMode(initialShowAllMonth ? .inline : .large)
@@ -338,7 +333,13 @@ private struct RideTrackRowCard: View {
                 .foregroundStyle(Color.secondary)
 
                 if let sAddr = track.startAddress ?? track.endAddress {
-                    Text("\(sAddr)\(track.endAddress != nil && track.endAddress != sAddr ? " → \(track.endAddress!)" : "")")
+                    let tailText: String = {
+                        if let endAddr = track.endAddress, endAddr != sAddr {
+                            return " → \(endAddr)"
+                        }
+                        return ""
+                    }()
+                    Text("\(sAddr)\(tailText)")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                         .lineLimit(1)
@@ -502,20 +503,26 @@ struct RideTrackDetailView: View {
                         .buttonStyle(.plain)
 
                         if expandMap {
-                            Map {
-                                MapPolyline(coordinates: track.points.map(\.clCoordinate))
-                                    .stroke(.blue, lineWidth: 4)
-                                if let first = track.points.first {
-                                    Marker("起点", systemImage: "flag.fill", coordinate: first.clCoordinate)
-                                        .tint(.green)
-                                }
-                                if let last = track.points.last {
-                                    Marker("终点", systemImage: "flag.checkered", coordinate: last.clCoordinate)
-                                        .tint(.red)
-                                }
+                            let safeCoords = track.points.map(\.clCoordinate).filter {
+                                $0.latitude.isFinite && $0.longitude.isFinite &&
+                                (-85.0...85.0).contains($0.latitude) && (-180.0...180.0).contains($0.longitude)
                             }
-                            .frame(height: 240)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            if safeCoords.count >= 2 {
+                                Map {
+                                    MapPolyline(coordinates: safeCoords)
+                                        .stroke(.blue, lineWidth: 4)
+                                    if let first = safeCoords.first {
+                                        Marker("起点", systemImage: "flag.fill", coordinate: first)
+                                            .tint(.green)
+                                    }
+                                    if let last = safeCoords.last {
+                                        Marker("终点", systemImage: "flag.checkered", coordinate: last)
+                                            .tint(.red)
+                                    }
+                                }
+                                .frame(height: 240)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            }
 
                             if track.startAddress != nil || track.endAddress != nil {
                                 VStack(alignment: .leading, spacing: 4) {
