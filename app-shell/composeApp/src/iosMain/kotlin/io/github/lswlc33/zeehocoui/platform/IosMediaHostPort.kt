@@ -1396,7 +1396,7 @@ private suspend fun prepareIosOfflineModelViewer(
     localModelPath: String?,
     remoteModelUrl: String,
     vin: String,
-    revision: Int,
+    revision: Long,
 ): Pair<String, String>? {
     val fm = NSFileManager.defaultManager
     val rootUrl = iosModelViewerCacheDir() ?: return null
