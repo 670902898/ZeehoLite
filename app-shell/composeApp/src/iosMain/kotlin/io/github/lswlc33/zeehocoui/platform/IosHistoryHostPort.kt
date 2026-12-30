@@ -66,6 +66,7 @@ public class IosHistoryHostPort(
     private val chargeLog = SharedChargeLog()
     private var lastBmsLedgerAtMs: Long = 0L
     private var lastBmsLedgerSoc: Int? = null
+    internal var onRangePreferenceChanged: (() -> Unit)? = null
 
     /** One local ledger per verified account, vehicle membership owner and VIN. Legacy VIN-only rows never migrate. */
     private data class IosLedgerScope(val accountId: String, val ownerAccountId: String, val vin: String) {
@@ -431,6 +432,7 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         }
         defaults.setObject(obj.toString(), forKey = specKey(scope))
         defaults.synchronize()
+        onRangePreferenceChanged?.invoke()
         return true
     }
 
@@ -495,6 +497,7 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
                 }
                 defaults.setObject(obj.toString(), forKey = specKey(scope))
                 defaults.synchronize()
+                onRangePreferenceChanged?.invoke()
                 IosAppLog.event(
                     "ant-bms",
                     "电池设置同步",
@@ -542,10 +545,12 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         val power = bms.power?.takeIf { it.isFinite() } ?: (voltage * current)
         val home = state.responses["vehicle_home"]?.takeIf { it.ok }?.obj()
         val soc = bms.soc?.takeIf { it in 0..100 } ?: state.status?.soc?.let { kotlin.math.round(it).toInt() }?.takeIf { it in 0..100 } ?: return
-        // 节流：每 30 秒写一条，或 SOC 发生变动时立即记录
+        // 节流：每 30 秒写一条，或 SOC 发生变动时立即记录并通知灵动岛/小组件同步最新软件估算续航
+        val socChanged = lastBmsLedgerSoc != null && lastBmsLedgerSoc != soc
         if (now - lastBmsLedgerAtMs < 30_000L && lastBmsLedgerSoc == soc) return
         lastBmsLedgerAtMs = now
         lastBmsLedgerSoc = soc
+        if (socChanged) onRangePreferenceChanged?.invoke()
         val mileageKm = home?.num("totalRideMile", "totalMileage", "mileage") ?: state.status?.mileageKm
         val odo = mileageKm?.takeIf { it >= 0.0 && it <= Int.MAX_VALUE / 1000.0 }
             ?.let { kotlin.math.round(it * 1000.0).toInt() } ?: -1
@@ -596,16 +601,25 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         val specTotalWh = if (spec?.voltage != null && spec.ampHours != null) {
             spec.voltage * spec.ampHours * (if (spec.dual) 2.0 else 1.0)
         } else null
-        // 若未手填电池铭牌，但蚂蚁 BMS 实时报出了物理容量 Ah 与串数，则自动推算真实总能量 Wh
-        val bmsTotalWh = if (liveBms?.totalAh != null && liveBms.totalAh in 5.0..500.0) {
-            val nominalV = when {
-                liveBms.cellCount != null && liveBms.cellCount in 4..40 ->
-                    liveBms.cellCount * (if (liveBms.chemistry == "磷酸铁锂") 3.2 else 3.6)
-                liveBms.voltage != null && liveBms.voltage in 20.0..150.0 -> liveBms.voltage
-                else -> null
-            }
-            nominalV?.let { it * liveBms.totalAh }
-        } else null
+        val persistedBms = loadPersistedBmsProfile(scope)
+        // 若未手填电池铭牌，则优先用蚂蚁 BMS 实时或已持久化的物理容量 Ah 与串数推算真实总能量 Wh
+        val bmsTotalWh = run {
+            val ah = liveBms?.totalAh?.takeIf { it in 5.0..500.0 } ?: persistedBms?.totalAh
+            if (ah != null && ah in 5.0..500.0) {
+                val cells = liveBms?.cellCount?.takeIf { it in 4..40 } ?: persistedBms?.cellCount
+                val chem = liveBms?.chemistry?.ifBlank { null } ?: persistedBms?.chemistry.orEmpty()
+                val nominalV = when {
+                    cells != null && cells in 4..40 -> cells * when (chem) {
+                        "磷酸铁锂" -> 3.2
+                        "钛酸锂" -> 2.4
+                        else -> 3.6
+                    }
+                    liveBms?.voltage != null && liveBms.voltage in 20.0..150.0 -> liveBms.voltage
+                    else -> null
+                }
+                nominalV?.let { it * ah }
+            } else null
+        }
         val totalWh = specTotalWh ?: bmsTotalWh
 
         val ledger = loadLedger(scope)
@@ -618,6 +632,13 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             batteryTotalWh = totalWh,
             nowMs = now,
         )
+
+        val effectiveFullKm = when (pref.mode) {
+            "custom" -> pref.fullKm
+            "estimated" -> zlink.fullKm
+            else -> null
+        }
+        syncWidgetRangePref(scope, pref.mode, effectiveFullKm)
 
         return when (pref.mode) {
             "estimated" -> BatteryRangeReadout(
@@ -635,7 +656,8 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
             )
             "custom" -> {
                 val customRemaining = if (soc != null && pref.fullKm != null) {
-                    kotlin.math.floor((soc / 100.0) * pref.fullKm * 10.0 + 0.5) / 10.0
+                    val usable = ZLinkRangeLearner.usableSoc(soc)
+                    kotlin.math.floor((usable / 100.0) * pref.fullKm * 10.0 + 0.5) / 10.0
                 } else reportedRemaining
                 BatteryRangeReadout(
                     identity = identity,
@@ -663,6 +685,28 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         }
     }
 
+    /** 将主页面的「续航来源」偏好与满电基准同步给 App Group，供灵动岛与桌面小组件后台独立刷新保持一致。 */
+    private fun syncWidgetRangePref(scope: IosLedgerScope, mode: String, fullKm: Double?) {
+        val groupDefaults = widgetAppGroupIdentifier?.let { NSUserDefaults(suiteName = it) } ?: return
+        val obj = buildJsonObject {
+            put("vin", normVin(scope.vin))
+            put("mode", mode)
+            fullKm?.takeIf { it.isFinite() && it in 10.0..2000.0 }?.let { put("fullKm", it) }
+        }
+        groupDefaults.setObject(obj.toString(), forKey = "zeehocoui.ios.widget-range-pref.v1")
+        groupDefaults.synchronize()
+    }
+
+    /** 供灵动岛与桌面小组件前台快照同步调用：当用户开启软件估算/自定义续航时，返回与首页一致的续航里程。 */
+    public suspend fun preferredSurfaceRangeKm(state: AppState): Double? {
+        val identity = state.historyIdentity() ?: return null
+        val readout = batteryRange(identity) ?: return null
+        return when (readout.preferences.mode) {
+            "estimated", "custom" -> readout.remainingKm?.takeIf { it.isFinite() && it in 0.0..2000.0 }
+            else -> null
+        }
+    }
+
     private fun JsonObject.num(vararg keys: String): Double? {
         for (key in keys) (this[key] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }?.let { return it }
         return null
@@ -677,6 +721,8 @@ internal fun iosHistoryChargedMinutes(text: String?): Int? {
         }
         defaults.setObject(obj.toString(), forKey = rangeKey(scope))
         defaults.synchronize()
+        syncWidgetRangePref(scope, preferences.mode, preferences.fullKm)
+        onRangePreferenceChanged?.invoke()
         return true
     }
 

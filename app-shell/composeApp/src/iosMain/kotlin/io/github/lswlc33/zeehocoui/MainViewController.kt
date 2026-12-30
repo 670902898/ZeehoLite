@@ -98,10 +98,22 @@ private fun createMainViewController(
         }
         val phoneLoginPort = remember(repository, client) { IosPhoneLoginHostPort(repository, client) }
         val scope = rememberCoroutineScope()
-        val surfaces = remember(repository, delegate) { delegate?.let {
-            SystemSurfacesController(repository, IosPlatformSystemSurfaces(it), platform, generatedProtocolCredentials(),
-                syncWidgetsByDefault = true)
+        val surfaces = remember(repository, delegate, historyPort) { delegate?.let {
+            SystemSurfacesController(
+                repository = repository,
+                platform = IosPlatformSystemSurfaces(it),
+                appPlatform = platform,
+                credentials = generatedProtocolCredentials(),
+                syncWidgetsByDefault = true,
+                rangeKmProvider = { st -> historyPort.preferredSurfaceRangeKm(st) },
+            )
         } }
+        DisposableEffect(historyPort, surfaces, scope) {
+            historyPort.onRangePreferenceChanged = {
+                scope.launch { surfaces?.synchronize() }
+            }
+            onDispose { historyPort.onRangePreferenceChanged = null }
+        }
         LaunchedEffect(repository, historyPort) {
             repository.state.collect { state ->
                 // Ledger parsing and NSUserDefaults.synchronize() are synchronous; keep them

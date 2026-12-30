@@ -36,15 +36,15 @@ private fun AndroidDeviceExternalActionButton(text: String, enabled: Boolean = t
     Button(
         onClick = onClick,
         enabled = enabled,
-        minWidth = 0.dp,
+        minWidth = 48.dp,
         minHeight = 32.dp,
         cornerRadius = 16.dp,
-        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         colors = ButtonDefaults.buttonColors(
             color = COUITheme.colorScheme.secondaryButton,
             contentColor = COUITheme.colorScheme.labelPrimary,
         ),
-    ) { Text(text, style = COUITheme.textStyles.bodyS, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    ) { Text(text, style = COUITheme.textStyles.bodyS, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible) }
 }
 
 private fun externalFamilyLabel(family: AndroidDeviceExternalFamily): StringResource = when (family) {

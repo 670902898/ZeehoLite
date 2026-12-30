@@ -20,7 +20,12 @@ internal object SurfaceSnapshotSanitizer {
         return candidate
     }
 
-    fun vehicle(s: AppState, at: Long, now: Long = at): JsonObject = buildJsonObject {
+    fun vehicle(
+        s: AppState,
+        at: Long,
+        now: Long = at,
+        overrideRangeKm: Double? = null,
+    ): JsonObject = buildJsonObject {
         fun source(id: String): Source? = s.responses[id]?.takeIf {
             it.ok && it.receivedAt in 946_684_800_000L..minOf(at,now+30_000) && now-it.receivedAt<900_000
         }?.let { Source(it.obj(),it.receivedAt) }
@@ -69,7 +74,13 @@ internal object SurfaceSnapshotSanitizer {
         scalar("lastMileKm",number(ride,"lastRideMileage","lastMileage","lastMile"),ride,0.0,10000.0)
         scalar("lastRideMinutes",number(ride,"lastRidingTimeUnitMinute","lastRideMinutes"),ride,0.0,10000.0)
         scalar("totalMileKm",number(home,"totalRideMile","totalMileage","mileage"),home,0.0,2000000.0)
-        scalar("rangeKm",number(home,"hmiRidableMile","remainingMileage","range","rangeKm"),home,0.0,2000.0)
+        val effectiveRange = overrideRangeKm?.takeIf { it.isFinite() && it in 0.0..2000.0 }
+        if (effectiveRange != null) {
+            put("rangeKm", effectiveRange)
+            statsTimes += (home?.time ?: cell?.time ?: at)
+        } else {
+            scalar("rangeKm", number(home, "hmiRidableMile", "remainingMileage", "range", "rangeKm"), home, 0.0, 2000.0)
+        }
         val integral=source("integral_total");val user=source("user_info")
         scalar("integral",number(integral,"totalIntegral","integral"),integral,0.0,100000000.0)
         number(user,"unread","unreadCount")?.takeIf { it in 0.0..100000.0 && it%1.0==0.0 }?.let { put("unread",it.toInt());statsTimes+=user!!.time }

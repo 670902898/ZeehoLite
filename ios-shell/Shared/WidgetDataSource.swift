@@ -198,6 +198,11 @@ public enum WidgetDataSource {
         guard owner.isValid, owner.ownerIdentifierString == credential.ownerID else { return nil }
         let suffix = credential.vin.utf8.count > 6 ? String(credential.vin.suffix(4)) : nil
         let statsAt = vehicle.statsUpdatedAt
+        let preferredRangeKm = resolvedWidgetRangeKm(
+            vin: credential.vin,
+            socPercent: vehicle.socPercent,
+            fallbackRangeKm: vehicle.rangeKm
+        )
         let value = SystemVehicleSnapshot(
             name: vehicle.name, vinDisplaySuffix: suffix,
             socPercent: vehicle.socPercent, socUpdatedAt: vehicle.socPercent == nil ? nil : vehicle.sampledAt,
@@ -209,7 +214,7 @@ public enum WidgetDataSource {
             lockState: vehicle.lockState, seatState: vehicle.seatState, online: vehicle.online,
             todayMileKm: vehicle.todayMileKm, lastMileKm: vehicle.lastMileKm,
             lastRideMinutes: vehicle.lastRideMinutes, totalMileKm: vehicle.totalMileKm,
-            rangeKm: vehicle.rangeKm, integral: vehicle.integral, unread: vehicle.unread,
+            rangeKm: preferredRangeKm, integral: vehicle.integral, unread: vehicle.unread,
             tireFrontBar: vehicle.tireFrontBar, tireRearBar: vehicle.tireRearBar,
             tireFrontTemp: vehicle.tireFrontTemp, tireRearTemp: vehicle.tireRearTemp,
             statsUpdatedAt: statsAt,
@@ -221,5 +226,27 @@ public enum WidgetDataSource {
                                       expiresAt: captured + SystemSnapshot.maxLifetimeMs,
                                       vehicle: value)
         return (try? snapshot.validated(expectedOwner: owner, now: date)) == nil ? nil : snapshot
+    }
+
+    /// 跟随主页面「续航来源」设置（软件估算续航 / 自定义满电续航）：
+    /// 后台扩展独立刷新时直接复用主 App 写入 App Group 的基准满电里程并扣除 5% 预留底电，
+    /// 保证灵动岛与小组件始终与主页面显示口径完全一致，不再跳回车机原值。
+    private static func resolvedWidgetRangeKm(vin: String, socPercent: Double?, fallbackRangeKm: Double?) -> Double? {
+        guard let soc = socPercent, soc.isFinite, soc >= 0, soc <= 100,
+              let defaults = UserDefaults(suiteName: AppGroup.current()),
+              let raw = defaults.string(forKey: "zeehocoui.ios.widget-range-pref.v1"),
+              let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let mode = obj["mode"] as? String,
+              mode == "estimated" || mode == "custom",
+              let savedVin = obj["vin"] as? String,
+              savedVin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ==
+                vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              let fullKm = (obj["fullKm"] as? NSNumber)?.doubleValue,
+              fullKm.isFinite, fullKm >= 10, fullKm <= 2000 else {
+            return fallbackRangeKm
+        }
+        let usable = max(soc - 5.0, 0.0)
+        return floor(fullKm * (usable / 100.0) * 10.0 + 0.5) / 10.0
     }
 }

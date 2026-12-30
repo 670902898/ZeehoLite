@@ -51,6 +51,7 @@ public class SystemSurfacesController(
     private val appPlatform: AppPlatform,
     private val credentials: AppProtocolCredentials? = null,
     private val syncWidgetsByDefault: Boolean = false,
+    private val rangeKmProvider: (suspend (AppState) -> Double?)? = null,
 ) {
     private val mutex = Mutex()
     private val actionMutex = Mutex()
@@ -308,7 +309,11 @@ public class SystemSurfacesController(
             if (artUrl != null) put("vehicleArtURL", artUrl)
             if (desired.enabled) {
                 val captured=f ?: failure("NO_VEHICLE")
-                put("snapshot",snapshot(captured))
+                val preferredRange = try {
+                    rangeKmProvider?.invoke(repository.state.value)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+                put("snapshot",snapshot(captured, preferredRange))
                 if (approved) {
                     val material=credentials ?: failure("SURFACE_CREDENTIAL_UNAVAILABLE")
                     put("credentialApproved",true)
@@ -335,13 +340,13 @@ public class SystemSurfacesController(
             put("compactLeading",s.compactLeading); put("compactTrailing",s.compactTrailing)
         })
     }
-    private fun snapshot(f: Frame): JsonObject {
+    private fun snapshot(f: Frame, overrideRangeKm: Double? = null): JsonObject {
         val s=repository.state.value; val status=s.status ?: failure("NO_SURFACE_DATA")
         val now=appPlatform.nowMillis(); val at=status.observedAt
         if (!current(f) || at<946_684_800_000L || at>now+30_000 || now-at>=900_000) failure("SURFACE_DATA_EXPIRED")
         return buildJsonObject {
             put("version",1); put("owner",owner(f)); put("capturedAt",at); put("expiresAt",at+900_000)
-            put("vehicle",SurfaceSnapshotSanitizer.vehicle(s,at,now))
+            put("vehicle",SurfaceSnapshotSanitizer.vehicle(s,at,now,overrideRangeKm))
         }
     }
     /** Mailbox only prepares a one-use repository ticket. Only the application's confirmation UI may send it. */

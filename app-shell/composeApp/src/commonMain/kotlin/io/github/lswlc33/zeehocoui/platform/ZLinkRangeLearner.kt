@@ -31,17 +31,22 @@ public data class ZLinkRangeEstimate(
 )
 
 public object ZLinkRangeLearner {
-    private const val MIN_SEGMENT_KM = 0.5
-    private const val MIN_SEGMENT_DSOC = 2.0
+    private const val RESERVE_SOC = 5.0
+    private const val MIN_SEGMENT_KM = 2.5
+    private const val MIN_SEGMENT_DSOC = 5.0
     private const val MAX_SEGMENT_GAP_MS = 48L * 3_600_000L
     private const val MAX_REALISTIC_SPEED_KPH = 135.0
-    private const val MIN_FULL_RANGE_KM = 15.0
-    private const val MAX_FULL_RANGE_KM = 500.0
+    private const val MIN_FULL_RANGE_KM = 20.0
+    private const val MAX_FULL_RANGE_KM = 320.0
     private const val HALF_LIFE_DAYS = 14.0
-    private const val COLD_START_FULL_WEIGHT_DSOC = 30.0
-    private const val DEFAULT_WH_PER_KM = 32.0
+    private const val COLD_START_FULL_WEIGHT_DSOC = 60.0
+    // 极核电摩（如 AE3 Pro 72V）城市实跑基准能耗约 42 Wh/km（72V70Ah ≈ 120 km 满电），避免偏低的 32 Wh/km 虚高
+    private const val DEFAULT_WH_PER_KM = 42.0
     private const val MIN_STANDBY_HOURS = 4.0
     private const val MAX_STANDBY_PCT_PER_DAY = 5.0
+
+    /** 统一扣除 5% 预留底电（与「预留 5% 底电，请及时充电」及 CouiRangePolicy.usable 严格一致）。 */
+    public fun usableSoc(soc: Double): Double = max(soc - RESERVE_SOC, 0.0)
 
     internal data class Sample(
         val timeMs: Long,
@@ -187,8 +192,8 @@ public object ZLinkRangeLearner {
             segLast = s
             val accKm = s.odometerKm - (segStart?.odometerKm ?: s.odometerKm)
             val accSoc = (segStart?.soc ?: s.soc) - s.soc
-            // 累计满 8% 掉电且 ≥ 2 km 即落盘一个独立学习段，保持最近路况灵敏度
-            if (accSoc >= 8.0 && accKm >= 2.0) {
+            // 累计满 10% 掉电且 ≥ 4 km 即落盘一个独立学习段，兼顾整数 SOC 精度与近期路况灵敏度
+            if (accSoc >= 10.0 && accKm >= 4.0) {
                 flushSegment()
                 segStart = s
                 segLast = s
@@ -220,8 +225,8 @@ public object ZLinkRangeLearner {
 
         val learnedFullKm: Double? = if (weightedFullRanges.isNotEmpty()) {
             val center = weightedMedian(weightedFullRanges)
-            val lo = center * 0.55
-            val hi = center * 1.45
+            val lo = center * 0.65
+            val hi = center * 1.35
             var wSum = 0.0
             var vSum = 0.0
             for ((v, w) in weightedFullRanges) {
@@ -231,19 +236,20 @@ public object ZLinkRangeLearner {
             if (wSum > 0.0) (vSum / wSum).takeIf { it.isFinite() && it in MIN_FULL_RANGE_KM..MAX_FULL_RANGE_KM } else null
         } else null
 
-        // 5. 冷启动参考满电续航（铭牌 Wh / 32 Wh/km 优先，其次车机上报值反推）
+        // 5. 冷启动参考满电续航（铭牌/BMS 真实总能量 Wh / 42 Wh/km 优先，其次车机上报值按可用 SOC 反推）
+        val usable = usableSoc(soc)
         val simpleAnchorKm: Double? = when {
             batteryTotalWh != null && batteryTotalWh.isFinite() && batteryTotalWh in 300.0..20_000.0 ->
                 (batteryTotalWh / DEFAULT_WH_PER_KM).coerceIn(MIN_FULL_RANGE_KM, MAX_FULL_RANGE_KM)
-            apiReportedRangeKm != null && apiReportedRangeKm.isFinite() && apiReportedRangeKm > 0.0 && soc >= 15.0 ->
-                (apiReportedRangeKm / (soc / 100.0)).coerceIn(MIN_FULL_RANGE_KM, MAX_FULL_RANGE_KM)
+            apiReportedRangeKm != null && apiReportedRangeKm.isFinite() && apiReportedRangeKm > 0.0 && usable >= 10.0 ->
+                (apiReportedRangeKm / (usable / 100.0)).coerceIn(MIN_FULL_RANGE_KM, MAX_FULL_RANGE_KM)
             else -> null
         }
 
-        // 6. 冷启动平滑融合：累计学满 30% 掉电后 100% 采用实跑自学习结果
+        // 6. 冷启动平滑融合：累计学满 60% 真实掉电后 100% 采用实跑自学习结果；前期按实跑深度平滑收敛
         val finalFullKm: Double? = when {
             learnedFullKm != null && simpleAnchorKm != null && totalLearnedDSoc < COLD_START_FULL_WEIGHT_DSOC -> {
-                val alpha = (totalLearnedDSoc / COLD_START_FULL_WEIGHT_DSOC).coerceIn(0.15, 1.0)
+                val alpha = (totalLearnedDSoc / COLD_START_FULL_WEIGHT_DSOC).coerceIn(0.10, 1.0)
                 learnedFullKm * alpha + simpleAnchorKm * (1.0 - alpha)
             }
             learnedFullKm != null -> learnedFullKm
@@ -277,7 +283,7 @@ public object ZLinkRangeLearner {
             )
         }
 
-        val remainingKm = round1(finalFullKm * soc / 100.0)
+        val remainingKm = round1(finalFullKm * usable / 100.0)
         return ZLinkRangeEstimate(
             fullKm = round1(finalFullKm),
             remainingKm = remainingKm,

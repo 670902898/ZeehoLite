@@ -431,31 +431,43 @@ private class AntBmsProtocol : ExternalBmsProtocol {
             mosTemp?.let { add(it) }
             balTemp?.let { add(it) }
         }
-        val chargeMos = when (data.u8(4)) {
-            1 -> true
-            0 -> false
+        // 按 ANT 0x7E 0xA1 0x11 实测固件帧布局（syssi/esphome-ant-bms 与 maibms 同源）：
+        // offset+12=disMosState(u8), offset+13=chMosState(u8), offset+14=balancerState(u8),
+        // offset+16=totalAh(u32/1e6), offset+20=remainingAh(u32/1e6), offset+24=cycleAh(u32/1e3),
+        // offset+28=power(i32), offset+48=hwDelta(u16/1000), offset+60=batteryType(u16: 0xFAF1..0xFAF6)
+        val disMosRaw = data.u8(offset + 12)
+        val chMosRaw = data.u8(offset + 13)
+        val balRaw = data.u8(offset + 14)
+        val dischargeMos = when {
+            disMosRaw == 1 -> true
+            disMosRaw in 0..25 -> false
             else -> null
         }
-        val dischargeMos = when (data.u8(5)) {
-            1 -> true
-            0 -> false
+        val chargeMos = when {
+            chMosRaw == 1 -> true
+            chMosRaw in 0..25 -> false
             else -> null
         }
-        val balanceActive = when (data.u8(6)) {
-            0 -> false
-            1, 2 -> true
-            else -> null
-        }
-        val charge = when (data.u8(1)) {
-            1, 3 -> ExternalBmsChargeState.IDLE
-            2 -> ExternalBmsChargeState.CHARGING
-            4 -> ExternalBmsChargeState.DISCHARGING
+        val balanceActive = when {
+            balRaw == 0 -> false
+            balRaw in 1..10 -> true
             else -> null
         }
         val hwDelta = data.le16(offset + 48).takeIf { it in 1..6000 }?.div(1000.0)
         val rawVoltage = data.le16(offset + 4) / 100.0
         var currentA = data.le16(offset + 6).toShort() / 10.0
         var powerW = data.le32(offset + 28).toDouble()
+        val rawState = data.u8(1)
+        val charge = when (rawState) {
+            1 -> ExternalBmsChargeState.IDLE
+            2 -> ExternalBmsChargeState.CHARGING
+            3, 4 -> when {
+                currentA < -0.3 -> ExternalBmsChargeState.CHARGING
+                currentA > 0.3 -> ExternalBmsChargeState.DISCHARGING
+                else -> ExternalBmsChargeState.IDLE
+            }
+            else -> null
+        }
         // Z-Link 同款电流与功率方向自检（约定：充电为负，放电为正；以板子自报充放电态与 P=U×I 互验）
         if (charge == ExternalBmsChargeState.CHARGING && currentA > 0.2) {
             currentA = -currentA
@@ -469,17 +481,20 @@ private class AntBmsProtocol : ExternalBmsProtocol {
         val rawSoc = data.le16(offset + 8)
         val soc = rawSoc.takeIf { it in 1..100 || (it == 0 && rawVoltage in 1.0..50.0) }
         val soh = data.le16(offset + 10).takeIf { it in 1..100 }
-        val totalAh = data.ule32(offset + 12).takeIf { it in 5_000_000L..500_000_000L }?.let { it / 1_000_000.0 }
-        val remainingAh = data.ule32(offset + 16).takeIf { it in 0L..500_000_000L }?.let { it / 1_000_000.0 }
-        val cycleAh = data.ule32(offset + 20).takeIf { it in 0L..4_000_000_000L }?.let { it / 1_000_000.0 }
+        val totalAh = data.ule32(offset + 16).takeIf { it in 5_000_000L..500_000_000L }?.let { it / 1_000_000.0 }
+        val remainingAh = data.ule32(offset + 20).takeIf { it in 0L..500_000_000L }?.let { it / 1_000_000.0 }
+        // 累计循环容量单位为 mAh（×0.001 得 Ah），除以总容量即得循环次数（例如 2030 Ah / 70 Ah ≈ 29 次）
+        val cycleAh = data.ule32(offset + 24).takeIf { it in 0L..4_000_000_000L }?.let { it / 1_000.0 }
         val cycleCount = if (cycleAh != null && totalAh != null && totalAh >= 5.0) {
             kotlin.math.round(cycleAh / totalAh).toInt().takeIf { it in 0..20_000 }
         } else null
         val maxCellV = cellVolts.maxOrNull()
-        val chemistry = when (data.u8(0)) {
-            1 -> "三元锂"
-            2 -> "磷酸铁锂"
-            3 -> "钛酸锂"
+        val rawBatteryType = if (data.size >= offset + 62) data.le16(offset + 60) else 0
+        val chemistry = when (rawBatteryType) {
+            0xFAF1 -> "三元锂"
+            0xFAF2 -> "磷酸铁锂"
+            0xFAF3 -> "钛酸锂"
+            0xFAF6 -> "钠离子"
             else -> when {
                 maxCellV != null && maxCellV > 3.68 -> "三元锂"
                 else -> null
