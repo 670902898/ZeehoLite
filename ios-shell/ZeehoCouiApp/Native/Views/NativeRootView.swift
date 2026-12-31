@@ -73,6 +73,13 @@ struct NativeRootView: View {
             }
         }
         .environmentObject(appState)
+        .preferredColorScheme(appState.appearanceMode.colorScheme)
+        .onAppear {
+            appState.applyAppearanceModeToWindows()
+        }
+        .onChange(of: appState.appearanceMode) { _, _ in
+            appState.applyAppearanceModeToWindows()
+        }
         .task {
             await appState.bootstrapIfNeeded()
         }

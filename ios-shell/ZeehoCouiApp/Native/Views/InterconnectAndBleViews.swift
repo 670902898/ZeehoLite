@@ -788,7 +788,10 @@ struct BluetoothTwinGaugeView: View {
         }
         .navigationTitle("蓝牙孪生仪表")
         .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, .dark)
         .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .background(FixedDarkInterfaceStyleAnchor())
         .onDisappear {
             appState.isFullscreenOverlayPresented = false
             bleManager.stopTwinGaugeSession()
@@ -1153,4 +1156,71 @@ private final class NavOriginLocationHelper: NSObject, ObservableObject, CLLocat
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}
+
+/// 蓝牙孪生仪表专属深色界面锁：将当前宿主 VC 与导航栏临时固定为 .dark，不受全局浅色/跟随系统设置影响，退出时自动恢复全局外观。
+private struct FixedDarkInterfaceStyleAnchor: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> DarkLockViewController {
+        DarkLockViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: DarkLockViewController, context: Context) {
+        uiViewController.applyDarkLock()
+    }
+
+    final class DarkLockViewController: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            applyDarkLock()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            applyDarkLock()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if let coordinator = transitionCoordinator {
+                coordinator.notifyWhenInteractionChanges { [weak self] context in
+                    if context.isCancelled {
+                        self?.applyDarkLock()
+                    } else {
+                        self?.restoreNavBarStyle()
+                    }
+                }
+            } else {
+                restoreNavBarStyle()
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            restoreNavBarStyle()
+        }
+
+        func applyDarkLock() {
+            overrideUserInterfaceStyle = .dark
+            var cursor = parent
+            while let vc = cursor {
+                if let nav = vc.navigationController, nav.viewControllers.last === vc || nav.viewControllers.contains(vc) {
+                    vc.overrideUserInterfaceStyle = .dark
+                    nav.navigationBar.overrideUserInterfaceStyle = .dark
+                    break
+                }
+                cursor = vc.parent
+            }
+        }
+
+        func restoreNavBarStyle() {
+            var cursor = parent
+            while let vc = cursor {
+                if let nav = vc.navigationController {
+                    nav.navigationBar.overrideUserInterfaceStyle = .unspecified
+                    break
+                }
+                cursor = vc.parent
+            }
+        }
+    }
 }

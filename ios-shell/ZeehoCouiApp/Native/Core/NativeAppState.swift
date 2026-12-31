@@ -2,7 +2,58 @@ import Combine
 import CoreLocation
 import Foundation
 import SwiftUI
+import UIKit
 import ZeehoSystemShared
+
+/// 应用外观主题模式（跟随系统 / 浅色模式 / 深色模式；蓝牙孪生仪表独立固定深色 HUD，不受此项影响）
+enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色模式"
+        case .dark: return "深色模式"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var uiInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .system: return .unspecified
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    /// 对齐小组件外观约定：-1 = 跟随系统，0 = 浅色，1 = 深色
+    var widgetDarkModeCode: Int {
+        switch self {
+        case .system: return -1
+        case .light: return 0
+        case .dark: return 1
+        }
+    }
+}
 
 /// 车辆 3D/2D 外观与车漆涂装偏好（支持官方 3D、zeeho-3d-models 在线预设库、本地 .glb/图片与实时车漆改色）
 struct VehicleArtworkPreference: Codable, Equatable {
@@ -85,6 +136,20 @@ final class NativeAppState: ObservableObject {
     @Published private(set) var cachedChargeEta: ZLinkChargeEtaResult?
 
     // 外观、胎径与系统能力
+    @Published var appearanceMode: AppAppearanceMode = {
+        if let raw = UserDefaults.standard.string(forKey: "zeehocoui.native.appearance_mode.v1"),
+           let mode = AppAppearanceMode(rawValue: raw) {
+            return mode
+        }
+        return .system
+    }() {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: "zeehocoui.native.appearance_mode.v1")
+            applyAppearanceModeToWindows()
+            synchronizeWidgetsAndLiveActivity()
+        }
+    }
+
     @Published var rearTireSpec: RearTireSpecOption = {
         let raw = UserDefaults.standard.string(forKey: "zeehocoui.native.rear_tire.v1") ?? RearTireSpecOption.stock90_90_10.rawValue
         return RearTireSpecOption(rawValue: raw) ?? .stock90_90_10
@@ -150,6 +215,7 @@ final class NativeAppState: ObservableObject {
 
     /// 首帧挂载完成后异步安全恢复 Keychain 账号、导入旧版快照并拉取车况（杜绝 init 期间跨单例重入与阻塞）
     func bootstrapIfNeeded() async {
+        applyAppearanceModeToWindows()
         guard !isBootstrapped else { return }
         if let crashText = UserDefaults.standard.string(forKey: "zeehocoui.last_crash_report.v1"), !crashText.isEmpty {
             DiagnosticsStore.log("CRASH", "上次异常堆栈：\n\(crashText)", level: .error)
@@ -207,6 +273,19 @@ final class NativeAppState: ObservableObject {
         if isLoggedIn {
             startForegroundLoops()
             await refreshAll(silent: false)
+        }
+    }
+
+    /// 将外观模式同步至 UIKit Window 层，确保原生 TabBar、导航栏、Alert 与系统弹窗一并跟随切换
+    func applyAppearanceModeToWindows() {
+        let style = appearanceMode.uiInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+            }
         }
     }
 
@@ -838,7 +917,7 @@ final class NativeAppState: ObservableObject {
                 settings: OutgoingAppearance(
                     showName: surfacePrefs.showVehicleName,
                     showTime: surfacePrefs.showUpdateTime,
-                    darkMode: -1,
+                    darkMode: appearanceMode.widgetDarkModeCode,
                     statsHidden: false
                 ),
                 liveVehicle: surfacePrefs.liveVehicleActivity,
