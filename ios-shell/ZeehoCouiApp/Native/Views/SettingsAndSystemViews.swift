@@ -46,6 +46,10 @@ struct SettingsTabView: View {
                 Text("外观与深色模式")
             }
 
+            Section("每日签到与积分") {
+                settingsNavRow("每日签到、积分任务与成长等级", subtitle: "一键完成签到/分享/点赞/发帖 · 积分流水与盲盒", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
+            }
+
             Section("车机互联与蓝牙硬件") {
                 settingsNavRow("离屏地图投屏导航", subtitle: "锁屏后台持续推流 H.264 导航画面", icon: "map.fill", tint: .blue, route: .offscreenNavCast)
                 settingsNavRow("蓝牙孪生仪表", subtitle: "实时功率 · 极光 HUD · GPS 真实车速", icon: "gauge.with.dots.needle.67percent", tint: .purple, route: .bluetoothGauge)
@@ -66,9 +70,8 @@ struct SettingsTabView: View {
                 settingsNavRow("车机 OTA 固件与升级记录", subtitle: "版本检查、更新说明与历史 OTA 记录", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
             }
 
-            Section("系统能力、积分与诊断") {
+            Section("系统能力与诊断") {
                 settingsNavRow("桌面小组件、灵动岛与后台保活", subtitle: "单实例防重实时活动 · 充电定位保活", icon: "platter.filled.top.iphone", tint: .blue, route: .systemSurfaces)
-                settingsNavRow("每日签到、积分任务与成长等级", subtitle: "一键完成签到/分享/点赞/发帖 · 积分流水与盲盒", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
                 settingsNavRow("车辆消息通知中心", subtitle: "多分类消息 · 单条已读与滑动删除", icon: "bell.badge.fill", tint: .yellow, route: .messages)
                 settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、4G 服务到期与绑车", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
                 settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行、控车与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
