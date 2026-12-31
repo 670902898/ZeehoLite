@@ -13,8 +13,8 @@ xcconfig_out="$ios_root/Configuration/AMapSDK.xcconfig"
 FOUNDATION_URL="https://a.amap.com/lbs/static/zip/AMap_iOS_Foundation_NO_IDFA_Lib_V1.9.5.zip"
 FOUNDATION_SHA="6800a9d47225e3be49fcc2efec7f343acd529fa10a4a05945d04ca3638dd5835"
 
-NAVI_URL="https://a.amap.com/lbs/static/zip/AMap_iOS_Navi_Lib_V9.8.1.zip"
-NAVI_SHA="4e48ef32590bb828a95e1f2d6a0d425a5d0496296aab96e1d953edbf0bae7f0f"
+NAVI_URL="https://a.amap.com/lbs/static/zip/AMap_iOS_Navi_Lib_V11.3.300.zip"
+NAVI_SHA="819f734826cf8b37686cd594919fa7abf5ca7a457d86eb0a532b22253c90db97"
 
 SEARCH_URL="https://a.amap.com/lbs/static/zip/AMap_iOS_Search_Lib_V9.8.1.zip"
 SEARCH_SHA="d11e0b418319c74abf5228611f678b58130eac791e267d6d6e3e7ec9f41b2007"
@@ -67,7 +67,7 @@ cat > "$xcconfig_out" <<'EOF'
 // Enables native AMap 3D Map + Navi + Search SDKs ONLY for ZeehoCouiApp host target.
 AMAP_FRAMEWORK_SEARCH_PATHS = "$(SRCROOT)/Vendor/AMap"
 AMAP_SWIFT_CONDITIONS = AMAP_NATIVE_SDK
-AMAP_OTHER_LDFLAGS = -ObjC -framework AMapFoundationKit -framework AMapNaviKit -framework AMapSearchKit -framework SystemConfiguration -framework CoreTelephony -framework CFNetwork -framework OpenGLES -framework GLKit -framework Metal -framework MetalKit -framework ModelIO -framework IOSurface -framework CoreImage -framework CoreVideo -framework AudioToolbox -framework JavaScriptCore -framework Accelerate -framework ImageIO -framework CoreMotion -framework QuartzCore -framework CoreText -framework CoreLocation -framework CoreGraphics -lz -lc++ -liconv
+AMAP_OTHER_LDFLAGS = -ObjC -framework AMapFoundationKit -framework AMapNaviKit -framework AMapSearchKit -framework SystemConfiguration -framework CoreTelephony -framework CFNetwork -framework CoreServices -framework WebKit -framework UserNotifications -framework FileProvider -framework OpenGLES -framework GLKit -framework Metal -framework MetalKit -framework ModelIO -framework IOSurface -framework CoreImage -framework CoreVideo -framework AudioToolbox -framework JavaScriptCore -framework Accelerate -framework ImageIO -framework CoreMotion -framework QuartzCore -framework CoreText -framework CoreLocation -framework CoreGraphics -weak_framework Symbols -lz -lc++ -liconv
 EOF
 
 printf '[amap-sdk] generated %s\n' "$xcconfig_out"

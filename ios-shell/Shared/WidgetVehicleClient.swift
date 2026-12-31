@@ -166,7 +166,7 @@ public enum WidgetFetchError: Error, Equatable, Sendable {
 
 /// 扩展进程里的取数器。
 ///
-/// 只做两波请求：第一波 `vehicleHomePageV2`（车况/锁/坐垫/在线/总里程/车名/续航），
+/// 只做两波请求：第一波 `vehicleHomePageV2`（车况/锁/座垫/在线/总里程/车名/续航），
 /// 第二波并发 `batteryInfo` + `homeRideInfo` + `tire/monitoring`。积分与未读数需要
 /// 额外的 uid 探测接口，小组件**不拉**——那是账号页才关心的慢变量，用它换两次请求
 /// 不划算（Android 小组件走的是快照，不受影响）。
@@ -247,7 +247,7 @@ public enum WidgetVehicleClient {
         // 「小组件突然空白」，而真正的原因只是车名太长。
         out.name = safeName(text(home["vehicleType"]))
         out.lockState = state(home["headLockState"])
-        // 坐垫三态：字段缺失是「未知」而不是「未锁」，与 model.js 的 seatLock 一致。
+        // 座垫三态：字段缺失是「未知」而不是「未锁」，与 model.js 的 seatLock 一致。
         out.seatState = home["seatLockState"] == nil ? nil : state(home["seatLockState"])
         out.online = state(home["onlineStatus"])
         out.signalLevel = parseSignalBars(home)

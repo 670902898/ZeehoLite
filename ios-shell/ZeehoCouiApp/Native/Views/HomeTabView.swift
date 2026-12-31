@@ -169,7 +169,7 @@ struct HomeTabView: View {
         VStack(spacing: 8) {
             HomeHeroStatusPillsView(vehicle: vehicle)
 
-            // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，坐垫实时联动 55° 开合，切离自动暂停省电）
+            // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，座垫实时联动 55° 开合，切离自动暂停省电）
             VehicleHeroStageView(
                 vehicle: vehicle,
                 preference: appState.artworkPreference(for: vehicle.vinNo),
@@ -300,12 +300,12 @@ struct HomeTabView: View {
         return HStack(spacing: 10) {
             controlButton(
                 title: vehicle.isLocked ? "远程开锁" : "远程关锁",
-                icon: vehicle.isLocked ? "lock.open.fill" : "lock.fill",
+                icon: vehicle.isLocked ? "lock.fill" : "lock.open.fill",
                 tint: vehicle.isLocked ? .blue : .orange,
                 controlAction: lockAction
             )
 
-            controlButton(title: "开坐垫", icon: "archivebox.fill", tint: .indigo, controlAction: .openSeat)
+            controlButton(title: "开座垫", icon: "archivebox.fill", tint: .indigo, controlAction: .openSeat)
 
             controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan, controlAction: .findFlash)
 
@@ -649,9 +649,9 @@ private struct HomeHeroStatusPillsView: View {
             pill(isCharging ? "充电中" : "未充电", tint: isCharging ? .green : .secondary)
             Spacer()
             if let seatClosed = vehicle.isSeatClosed {
-                pill(seatClosed ? "坐垫已锁" : "坐垫已开", tint: seatClosed ? .secondary : .orange)
+                pill(seatClosed ? "座垫已锁" : "座垫未锁", tint: seatClosed ? .green : .red)
             }
-            pill(vehicle.isLocked ? "已关锁" : "已开锁", tint: vehicle.isLocked ? .blue : .orange)
+            pill(vehicle.isLocked ? "已关锁" : "未关锁", tint: vehicle.isLocked ? .green : .red)
         }
     }
 

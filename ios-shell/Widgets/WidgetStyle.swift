@@ -40,10 +40,10 @@ enum WidgetPalette {
         let good: Color          // 已充满
         let warn: Color          // 离线
         // drawable 实色
-        let pillBg: Color        // 锁车/坐垫胶囊
+        let pillBg: Color        // 锁车/座垫胶囊
         let btnPrimaryBg: Color  // 解锁主按钮底
         let btnPrimaryText: Color// 解锁主按钮文字（不是通用 text）
-        let btnSoftBg: Color     // 锁车/鸣笛/坐垫按钮底
+        let btnSoftBg: Color     // 锁车/鸣笛/座垫按钮底
         let dot: Color           // 在线圆点
         let refreshBg: Color     // 刷新按钮底
     }

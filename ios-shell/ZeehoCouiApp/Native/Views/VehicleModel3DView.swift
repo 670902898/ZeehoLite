@@ -365,7 +365,7 @@ private final class ZLinkThreeBundleStore {
 
     /// 1:1 复刻 Z-Link (ZEENO-1.0.33) Three.js 影棚渲染器：
     /// ACESFilmic 电影级色调映射 + RoomEnvironment 金属漆反射 + 26° 黄金长焦镜头 + 3x 视网膜高清 + 按需渲染 0% 空闲耗电
-    /// 支持实时坐垫开合动画 (jhSetSeat)、深色大灯/尾灯/光锥联动 (jhSetLights)、车身改色 (jhApplyPaint)、双击平滑复位 (jhResetOrbit)
+    /// 支持实时座垫开合动画 (jhSetSeat)、深色大灯/尾灯/光锥联动 (jhSetLights)、车身改色 (jhApplyPaint)、双击平滑复位 (jhResetOrbit)
     static func studioHTML(
         interactive: Bool,
         autoRotate: Bool,
@@ -470,7 +470,7 @@ private final class ZLinkThreeBundleStore {
         if (window.ResizeObserver) new ResizeObserver(resize).observe(host);
         resize();
 
-        // ---------- 坐垫铰链动画（0.6s 缓动开合 55°） ----------
+        // ---------- 座垫铰链动画（0.6s 缓动开合 55°） ----------
         const OPEN_ANGLE = 55 * D2R;
         let pivot = null;
         let seatAnim = null;
@@ -711,7 +711,7 @@ private final class ZLinkThreeBundleStore {
           }
         };
 
-        // ---------- 车身烤漆改色（严格锁定 K-Paint / A-Paint 车身烤漆材质，绝不误染坐垫/装饰条，并在暂停态立刻补渲一帧） ----------
+        // ---------- 车身烤漆改色（严格锁定 K-Paint / A-Paint 车身烤漆材质，绝不误染座垫/装饰条，并在暂停态立刻补渲一帧） ----------
         let pendingPaint = { color: '\(escapedHex)', finish: '\(escapedFin)' };
         let bodyMaterials = [];
 
@@ -1045,7 +1045,7 @@ private struct ZLinkThreeModelWebView: UIViewRepresentable {
             bindHandlers(on: pooled.webView, coordinator: coord)
             if !pooled.stale, pooled.webView.url != nil, pooled.file == glbFile {
                 coord.loadedFile = glbFile
-                // 复用池化 WebView 时必须主动同步暂停态与当前涂装/坐垫/灯光，避免沿用切离前的 paused=true 导致改色不刷新
+                // 复用池化 WebView 时必须主动同步暂停态与当前涂装/座垫/灯光，避免沿用切离前的 paused=true 导致改色不刷新
                 pooled.webView.evaluateJavaScript(
                     "window.jhSetPaused && window.jhSetPaused(\(active ? "false" : "true"))",
                     completionHandler: nil
@@ -1457,7 +1457,7 @@ struct VehicleArtworkSettingsView: View {
                 if draft.mode == .model3D {
                     Section("Z-Link 实时交互试玩") {
                         Toggle("点亮全车 LED 灯光与近远光束", isOn: $previewLightsOn)
-                        Toggle("展开 3D 坐垫动画（55° 缓动开合）", isOn: $previewSeatOpen)
+                        Toggle("展开 3D 座垫动画（55° 缓动开合）", isOn: $previewSeatOpen)
                         Button {
                             resetToken += 1
                         } label: {

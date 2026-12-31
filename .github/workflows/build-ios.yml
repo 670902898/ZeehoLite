@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios-shell/Vendor/AMap
-          key: amap-ios-sdk-v1.9.5-v9.8.1-${{ hashFiles('tools/fetch-amap-ios-sdk.sh') }}
+          key: amap-ios-sdk-v1.9.5-v11.3.300-${{ hashFiles('tools/fetch-amap-ios-sdk.sh') }}
 
       - name: Fetch and verify official AMap iOS SDKs
         run: bash tools/fetch-amap-ios-sdk.sh
@@ -107,7 +107,11 @@ jobs:
             echo "xcodebuild log is missing: $log" >&2
             exit 1
           fi
-          grep -n -m 40 -E 'error:|BUILD FAILED|The following build commands failed|failed with a nonzero exit code' "$log" || tail -n 200 "$log"
+          grep -n -m 80 -E 'error:|ld:|Undefined symbols|duplicate symbol|referenced from:|not found|pointer not aligned|unaligned|BUILD FAILED|The following build commands failed|failed with a nonzero exit code' "$log" || true
+          if grep -q 'linker command failed' "$log"; then
+            echo "=== Linker context ==="
+            grep -n -B 35 -A 5 -m 1 'linker command failed' "$log" || true
+          fi
 
       - name: Upload Xcode build log
         if: failure() && steps.build.outcome == 'failure'

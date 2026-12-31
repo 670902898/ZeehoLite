@@ -144,7 +144,7 @@ public struct SystemVehicleSnapshot: Codable, Equatable, Hashable, Sendable {
     /// 前后胎压都没有时（无胎压车型），展示层让位给总里程 —— 与 Android 判据完全一致：
     /// 只有「两个传感器都没上报」才让位，只缺一侧仍显示「—」。
     public var hasTirePressure: Bool { tireFrontBar != nil || tireRearBar != nil }
-    // 状态类字段（锁车/坐垫/在线）默认用与车况标量相同的 180 秒窗口：
+    // 状态类字段（锁车/座垫/在线）默认用与车况标量相同的 180 秒窗口：
     // 它们是「当前状态」，过期后就不该再宣称已锁车/在线。
     // 桌面小组件传 30 分钟窗口（系统刷新节奏决定的），见 WidgetStatusText。
     /// 锁车状态：1 = 已锁、0 = 未锁、nil = 未知。

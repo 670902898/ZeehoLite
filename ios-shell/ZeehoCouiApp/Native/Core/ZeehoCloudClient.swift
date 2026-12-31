@@ -446,7 +446,7 @@ final class ZeehoCloudClient: @unchecked Sendable {
     enum RemoteControlAction: String, Identifiable {
         case unlock = "远程开锁"
         case lock = "远程关锁"
-        case openSeat = "打开坐垫"
+        case openSeat = "打开座垫"
         case findFlash = "闪灯寻车"
         case findHorn = "鸣笛寻车"
 
@@ -556,9 +556,9 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 userId: userId,
                 timeout: 25
             )
-            try requireOK(res, fallback: "开坐垫失败")
-            DiagnosticsStore.log("CTRL", "开坐垫指令已确认 (VIN=\(vin.suffix(6)))", level: .ok)
-            return "坐垫解锁指令已确认送达"
+            try requireOK(res, fallback: "开座垫失败")
+            DiagnosticsStore.log("CTRL", "开座垫指令已确认 (VIN=\(vin.suffix(6)))", level: .ok)
+            return "座垫解锁指令已确认送达"
 
         case .findFlash:
             // 步骤 1：先发前置 dbpoint/send (LOUDLY_SEARCH_CAR / LOW)
