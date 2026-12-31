@@ -1663,8 +1663,24 @@ final class ZeehoCloudClient: @unchecked Sendable {
                 default: return "消息通知"
                 }
             }()
+            func firstText(_ dict: [String: Any], keys: [String]) -> String? {
+                for k in keys {
+                    if let s = JSONValue.string(dict[k]), !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return s
+                    }
+                }
+                return nil
+            }
+            func firstRaw(_ dict: [String: Any], keys: [String]) -> Any? {
+                for k in keys {
+                    if let v = dict[k], !(v is NSNull) {
+                        return v
+                    }
+                }
+                return nil
+            }
             return rows.enumerated().map { idx, row in
-                let id = JSONValue.string(row["messageId"] ?? row["id"] ?? row["msgId"]) ?? "msg-\(kind)-\(page)-\(idx)"
+                let id = firstText(row, keys: ["messageId", "id", "msgId"]) ?? "msg-\(kind)-\(page)-\(idx)"
                 // extra 可能是 JSON 对象或序列化后的 JSON 字符串（对齐 CouiMessageChannel.kt）
                 let extraDict: [String: Any] = {
                     if let d = row["extra"] as? [String: Any] { return d }
@@ -1675,15 +1691,14 @@ final class ZeehoCloudClient: @unchecked Sendable {
                     }
                     return [:]
                 }()
-                let rawTitle = JSONValue.string(row["title"] ?? row["msgTitle"] ?? row["messageTitle"] ?? row["content"]) ?? catFallback
-                let rawBody = JSONValue.string(
-                    extraDict["detail"] ?? extraDict["content"] ?? extraDict["messageInfo"] ?? extraDict["comment"] ?? extraDict["topicContent"]
-                        ?? row["detail"] ?? row["content"] ?? row["msgContent"] ?? row["messageContent"] ?? row["body"] ?? row["describe"]
-                ) ?? ""
+                let rawTitle = firstText(row, keys: ["title", "msgTitle", "messageTitle", "content"]) ?? catFallback
+                let rawBody = firstText(extraDict, keys: ["detail", "content", "messageInfo", "comment", "topicContent"])
+                    ?? firstText(row, keys: ["detail", "content", "msgContent", "messageContent", "body", "describe"])
+                    ?? ""
                 let displayBody = (rawBody == rawTitle) ? "" : rawBody
 
                 let timeStr: String = {
-                    let rawVal = row["time"] ?? row["timeShort"] ?? row["messageTime"] ?? row["createDate"] ?? row["createTime"] ?? row["sendTime"]
+                    let rawVal = firstRaw(row, keys: ["time", "timeShort", "messageTime", "createDate", "createTime", "sendTime"])
                     if let num = JSONValue.double(rawVal), num > 1_000_000_000 {
                         let sec = num > 1e12 ? (num / 1000.0) : num
                         return Self.formatDate(Date(timeIntervalSince1970: sec), "yyyy-MM-dd HH:mm")
@@ -1697,14 +1712,14 @@ final class ZeehoCloudClient: @unchecked Sendable {
                         if let b = unreadRaw as? Bool { return !b }
                         if let i = JSONValue.int(unreadRaw) { return i != 0 }
                     }
-                    if let rs = JSONValue.int(row["readStatus"] ?? row["isRead"] ?? row["readFlag"]) {
+                    if let rs = JSONValue.int(firstRaw(row, keys: ["readStatus", "isRead", "readFlag"])) {
                         return rs != 0
                     }
                     if let b = JSONValue.bool(row["isRead"]) { return b }
                     return false
                 }()
 
-                let cat = JSONValue.string(row["typeName"] ?? row["category"] ?? extraDict["vinNo"]) ?? catFallback
+                let cat = firstText(row, keys: ["typeName", "category"]) ?? firstText(extraDict, keys: ["vinNo"]) ?? catFallback
                 return MessageItem(
                     id: id,
                     title: rawTitle,
