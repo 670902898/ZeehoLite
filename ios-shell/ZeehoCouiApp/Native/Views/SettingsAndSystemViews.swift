@@ -74,12 +74,14 @@ struct SettingsTabView: View {
             }
 
             Section("车机互联与蓝牙硬件") {
-                settingsNavRow("离屏地图投屏导航", subtitle: "锁屏后台持续推流 H.264 导航画面", icon: "map.fill", tint: .blue, route: .offscreenNavCast)
+                settingsNavRow("投屏", subtitle: "CarPlay · 手机镜像统一入口与热点连接", icon: "airplayvideo", tint: .blue, route: .unifiedProjection)
+                SettingsCarPlayNavRow()
+                SettingsProjectionQualityNavRow()
+                settingsNavRow("离屏地图投屏导航", subtitle: "高帧率地图与锁屏后台持续推流", icon: "map.fill", tint: .teal, route: .offscreenNavCast)
+                SettingsNavLandscapeToggleRow()
                 settingsNavRow("蓝牙孪生仪表", subtitle: "实时功率 · 极光 HUD · GPS 真实车速", icon: "gauge.with.dots.needle.67percent", tint: .purple, route: .bluetoothGauge)
                 settingsNavRow("感应解锁 3.0 双蓝牙向导", subtitle: "ZEEHOK1 + ZEEHOK2 系统级 HID 配对", icon: "wave.3.forward.circle.fill", tint: .green, route: .inductiveUnlock3)
                 SettingsBmsNavRow()
-                settingsNavRow("ReplayKit 屏幕镜像", subtitle: "将高德或全屏画面投射至 6.2 寸仪表", icon: "airplayvideo", tint: .cyan, route: .screenMirrorCast)
-                settingsNavRow("Apple CarPlay 桥接", subtitle: "自动识别车机 Wi-Fi 密码 · MFi 虚拟配件会话", icon: "car.circle.fill", tint: .indigo, route: .carPlayHost)
             }
 
             Section("电池、胎压与仪表个性化") {
@@ -88,7 +90,7 @@ struct SettingsTabView: View {
                 settingsNavRow("胎压曲线与云端报警阈值", subtitle: "24h / 7d 胎压胎温走势与安全区间设置", icon: "tirepressure", tint: .cyan, route: .tireDetail)
                 settingsNavRow("AE3 Pro 3D 车模与涂装", subtitle: "影棚级 3D 渲染、车灯座垫联动与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
                 settingsNavRow("仪表壁纸库与上传", subtitle: "相册裁切上传云端 · 一键下发车机仪表", icon: "photo.on.rectangle.angled", tint: .purple, route: .meterWallpapers)
-                settingsNavRow("官方仪表主题商城", subtitle: "浏览官方仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
+                settingsNavRow("仪表主题商城", subtitle: "浏览车机仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
                 settingsNavRow("自定义音效（4 槽位 / 市场 / BLE2）", subtitle: "云端槽位绑定、上传删除、试听与 BLE2 传输", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
                 settingsNavRow("车机 OTA 固件与升级记录", subtitle: "版本检查、更新说明与历史 OTA 记录", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
             }
@@ -163,6 +165,86 @@ private struct SettingsBmsNavRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("蓝牙电池 BMS").font(.body).foregroundStyle(Color.primary)
                     Text(bmsManager.isConnected ? "已连接 \(bmsManager.connectedDeviceName ?? "保护板")" : "20S 单体压差监控与容量自动同步")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct SettingsCarPlayNavRow: View {
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+
+    var body: some View {
+        NavigationLink(value: NativeRoute.carPlaySettings) {
+            HStack(spacing: 12) {
+                Image(systemName: "car.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.indigo, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CarPlay 设置").font(.body).foregroundStyle(Color.primary)
+                    Text("自动投屏 · AE3 Pro 车把按键 · 画面缓冲自适应")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(settings.adaptiveBufferEnabled ? "自适应 \(settings.adaptedBufferDepth)帧" : "\(settings.adaptedBufferDepth)帧")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct SettingsProjectionQualityNavRow: View {
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+
+    var body: some View {
+        NavigationLink(value: NativeRoute.projectionQuality) {
+            HStack(spacing: 12) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.cyan, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("画质").font(.body).foregroundStyle(Color.primary)
+                    Text("投屏和导航共用这一档")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text("\(settings.qualitySummaryText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct SettingsNavLandscapeToggleRow: View {
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+
+    var body: some View {
+        Toggle(isOn: $settings.navDefaultLandscape) {
+            HStack(spacing: 12) {
+                Image(systemName: "rectangle.portrait.rotate")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("导航默认横屏").font(.body).foregroundStyle(Color.primary)
+                    Text("进入导航时优先切横屏仪表，页面内可随时切换")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                         .lineLimit(1)
@@ -676,7 +758,7 @@ struct OtaFirmwareInfoView: View {
                 }
 
                 if !info.availablePackages.isEmpty {
-                    Section("待升级 / 官方固件列表（\(info.availablePackages.count) 项）") {
+                    Section("待升级 / 可用固件列表（\(info.availablePackages.count) 项）") {
                         ForEach(info.availablePackages) { pkg in
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack {

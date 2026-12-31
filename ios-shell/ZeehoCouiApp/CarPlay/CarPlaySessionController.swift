@@ -44,6 +44,11 @@ final class CarPlaySessionController {
     private var identity: AccessoryIdentity?
     private var airPlayCredentials: AirPlayCredentials?
     private var previewReady = false
+    private(set) var currentPhase: Phase = .idle
+    private(set) var currentStatusDetail: String = "还没开始"
+    var isRunning: Bool {
+        currentPhase == .starting || currentPhase == .connected || currentPhase == .streaming
+    }
     private init() {
         previewView.onLog = { [weak self] in self?.log($0) }
         previewView.onDisplayState = { [weak self] ready in
@@ -93,7 +98,7 @@ final class CarPlaySessionController {
         let height = Int(options["height"] ?? "600") ?? 600
         let cfgName = options["name"] ?? "Zeeho CarPlay"
         let cfgPort = UInt16(options["port"] ?? "7000") ?? 7000
-        let cfgFps = Int(options["fps"] ?? "30") ?? 30
+        let cfgFps = max(30, Int(options["fps"] ?? "30") ?? 30)
         let cfgChannel = UInt8(options["channel"] ?? "36") ?? 36
         let cfgDeviceID = options["deviceID"] ?? ReceiverConfiguration.persistentDeviceID()
         let config = ReceiverConfiguration(
@@ -485,6 +490,8 @@ final class CarPlaySessionController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if let run, !self.isCurrent(run) { return }
+            self.currentPhase = phase
+            self.currentStatusDetail = message
             self.onState?(phase, message)
         }
     }

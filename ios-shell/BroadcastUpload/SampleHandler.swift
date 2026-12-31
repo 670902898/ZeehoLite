@@ -17,6 +17,7 @@ private enum ScreenCastShared {
     private static let commandKey = "zeehocoui.screen-cast.command.v1"
     private static let logKey = "zeehocoui.screen-cast.log.v1"
     private static let previewSeqKey = "zeehocoui.screen-cast.preview-seq.v1"
+    private static let qualityConfigKey = "zeehocoui.projection.quality.v1"
     private static let previewFileName = "screen-cast-preview.jpg"
     private static let logLock = NSLock()
     private static var previewSeq: Int64 = 0
@@ -155,6 +156,18 @@ private enum ScreenCastShared {
         defaults?.removeObject(forKey: commandKey)
         defaults?.synchronize()
     }
+
+    static func qualitySettings() -> (bitrateBps: Int, fpsCap: Int, bufferDepth: Int) {
+        guard let defaults,
+              let text = defaults.string(forKey: qualityConfigKey),
+              let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            return (1_750_000, 30, 12)
+        }
+        let bps = max(800_000, min(6_000_000, (obj["bitrateBps"] as? NSNumber)?.intValue ?? 1_750_000))
+        let fps = max(15, min(60, (obj["fpsCap"] as? NSNumber)?.intValue ?? 30))
+        let depth = max(6, min(24, (obj["bufferDepth"] as? NSNumber)?.intValue ?? 12))
+        return (bps, fps, depth)
+    }
 }
 
 final class SampleHandler: RPBroadcastSampleHandler {
@@ -255,7 +268,7 @@ private final class ReplayCastServer {
     private var lastOrientation: CGImagePropertyOrientation = .up
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
-    /// 严格 IDR 门控的 FIFO 编码帧队列（彻底根治 P 帧被覆盖/重复发送导致的 H.264 参考帧损坏与彩虹马赛克）
+    /// 严格 IDR 门控的 FIFO 编码帧队列（默认 12 帧缓冲，避免车机 Wi-Fi 抖动触发频繁清队与拖影）
     private var frameQueue: [(data: Data, isKey: Bool)] = []
     private var waitingForIDR = true
     private var forceNextKeyFrame = true
@@ -265,6 +278,10 @@ private final class ReplayCastServer {
     private var previewSent = false
     private var lastPreviewAt: CFAbsoluteTime = 0
     private var lastEncodedAt: CFAbsoluteTime = 0
+    private var lastAcceptedSampleAt: CFAbsoluteTime = 0
+    private var targetFps: Int = 30
+    private var targetBitrateBps: Int = 1_750_000
+    private var maxQueueDepth: Int = 12
     private var frameIndex: Int32 = 0
     private var paused = false
     private var started = false
@@ -332,6 +349,13 @@ private final class ReplayCastServer {
             // preview card renders live screen content even before a vehicle connects.
             self.publishPreviewIfNeeded(image, orientation: orientation)
             let needKey = self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil
+            let now = CFAbsoluteTimeGetCurrent()
+            let minInterval = 1.0 / Double(max(15, self.targetFps))
+            // 严格按用户画质设定的帧率上限节流（防止 120Hz 高刷屏直接灌爆车机编码器产生拖影）
+            if !needKey && (now - self.lastAcceptedSampleAt) < (minInterval * 0.90) {
+                return
+            }
+            self.lastAcceptedSampleAt = now
             if needKey { self.forceNextKeyFrame = false }
             self.encodeBuffer(image, orientation: orientation, pts: CMSampleBufferGetPresentationTimeStamp(sample), forceKeyFrame: needKey)
         }
@@ -439,17 +463,23 @@ private final class ReplayCastServer {
             logger.error("VideoToolbox H.264 session creation failed: \(status)")
             return
         }
-        let fps = max(15, min(60, Int(config.fps)))
-        let bitrateBps = max(3_000_000, min(6_000_000, Int(config.bitrate)))
-        let bytesPerSecLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
+        let quality = ScreenCastShared.qualitySettings()
+        let fps = max(15, min(60, quality.fpsCap))
+        let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
+        self.targetFps = fps
+        self.targetBitrateBps = bitrateBps
+        self.maxQueueDepth = quality.bufferDepth
+        // 收紧 1.25× 峰值上限 + 2 秒关键帧间隔 + 零编码帧延迟，根治车机解码拥塞与运动拖影
+        let bytesPerSecLimit = max(150_000, (bitrateBps / 8) * 5 / 4)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -669,14 +699,9 @@ private final class ReplayCastServer {
             let parsed = try CastWire.CaptureConfig.parse(request.body)
             let effW = (parsed.width / 2) * 2
             let effH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : ((parsed.height / 2) * 2)
-            let effFps = parsed.fps > 0 ? min(60, max(15, parsed.fps)) : 30
-            // 兼容车机以 kbps 上报的码率（<= 20000 视为 kbps 自动 ×1000），并钳位在 3~6 Mbps，杜绝低码率马赛克
-            let effBitrate: Int32 = {
-                let raw = Int(parsed.bitrate)
-                if raw <= 0 { return 4_000_000 }
-                let bps = raw <= 20_000 ? raw * 1000 : raw
-                return Int32(min(6_000_000, max(3_000_000, bps)))
-            }()
+            let quality = ScreenCastShared.qualitySettings()
+            let effFps = Int32(max(15, min(60, quality.fpsCap)))
+            let effBitrate = Int32(max(800_000, min(6_000_000, quality.bitrateBps)))
             let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
             let next = CastWire.CaptureConfig(width: max(64, effW), height: max(64, effH), fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             if let encoder { VTCompressionSessionInvalidate(encoder); self.encoder = nil }
@@ -798,8 +823,8 @@ private final class ReplayCastServer {
                 self.forceNextKeyFrame = true
                 return
             }
-            // FIFO 队列积压保护：一旦超 4 帧，整队清空并等待下一枚干净 IDR，绝不跳 P 帧导致花屏马赛克
-            if self.frameQueue.count >= 4 {
+            // FIFO 队列积压保护：按共享缓冲深度（默认 12 帧）控制，避免车机热点小抖动就清队产生拖影
+            if self.frameQueue.count >= self.maxQueueDepth {
                 self.frameQueue.removeAll(keepingCapacity: true)
                 if isKey {
                     self.frameQueue.append((data: output, isKey: true))

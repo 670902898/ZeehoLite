@@ -13,6 +13,9 @@ enum NativeRoute: Hashable {
     case meterWallpapers
     case meterThemes
     case offscreenNavCast
+    case unifiedProjection
+    case projectionQuality
+    case carPlaySettings
     case screenMirrorCast
     case carPlayHost
     case bluetoothGauge
@@ -426,10 +429,16 @@ private struct NativeRouteDestinationView: View {
             MeterThemeShopView()
         case .offscreenNavCast:
             OffscreenNavCastView()
+        case .unifiedProjection:
+            UnifiedProjectionHubView(initialMode: nil)
+        case .projectionQuality:
+            ProjectionQualitySettingsView()
+        case .carPlaySettings:
+            CarPlayAdvancedSettingsView()
         case .screenMirrorCast:
-            ScreenMirrorCastView()
+            UnifiedProjectionHubView(initialMode: .screenMirror)
         case .carPlayHost:
-            CarPlayHostView()
+            UnifiedProjectionHubView(initialMode: .carPlay)
         case .bluetoothGauge:
             BluetoothTwinGaugeView()
         case .inductiveUnlock3:

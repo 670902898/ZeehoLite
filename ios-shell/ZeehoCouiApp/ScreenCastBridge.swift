@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import CoreImage
 import CoreLocation
@@ -306,7 +307,7 @@ private final class ScreenCastPickerControl: UIView {
         label.numberOfLines = 1
         label.isUserInteractionEnabled = false
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-        let title = chinese ? "点击开启屏幕镜像投屏" : "Start Broadcast"
+        let title = chinese ? "开始镜像投屏" : "Start Mirror Cast"
         label.text = title
 
         stack.axis = .horizontal
@@ -513,6 +514,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var lastSnapshotOrigin: CLLocationCoordinate2D?
     private var lastSnapshotHeading: Double = 0
     private var lastSnapshotAt: CFAbsoluteTime = 0
+    private var lastPumpKeepaliveAt: CFAbsoluteTime = 0
+    private var maxQueueDepth: Int = 12
     private var lastPixelBuffer: CVPixelBuffer?
     private var pixelPool: CVPixelBufferPool?
     private var poolWidth = 0
@@ -1035,7 +1038,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         guard !isAppInBackground, renderStyle != "vector" else { return }
         guard let origin = originGcj else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        if !force && now - lastSnapshotAt < 1.2 { return }
+        let minSnapGap: CFTimeInterval = (mapEngine == "amap") ? 0.25 : 0.55
+        if !force && now - lastSnapshotAt < minSnapGap { return }
         lastSnapshotAt = now
 
         snapshotRequestId &+= 1
@@ -2185,23 +2189,29 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private func startFramePumpLocked() {
         framePumpTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        // 125ms (8 Hz) 顺滑刷新节拍：移动与 HUD 变动即时重绘推流，静止时 500ms 保活，彻底消除 1 秒一跳的卡顿感
+        timer.schedule(deadline: .now() + .milliseconds(125), repeating: .milliseconds(125))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
+            let now = CFAbsoluteTimeGetCurrent()
             let df = DateFormatter()
             df.dateFormat = "HH:mm"
             let nowClock = df.string(from: Date())
             if self.frameDirty || nowClock != self.lastClockText || self.lastPixelBuffer == nil {
+                self.lastPumpKeepaliveAt = now
                 self.drawAndPushFrameLocked(forceKeyFrame: self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil)
-            } else if self.mediaStarted && self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
-                if let key = self.lastKeyframe {
-                    self.frameQueue.append((data: key, isKey: true))
-                    self.flushPendingDataPullLocked()
-                } else if let buf = self.lastPixelBuffer {
-                    self.encodePixelBufferLocked(buf, forceKeyFrame: true)
+            } else if now - self.lastPumpKeepaliveAt >= 0.55 {
+                self.lastPumpKeepaliveAt = now
+                if self.mediaStarted && self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
+                    if let key = self.lastKeyframe {
+                        self.frameQueue.append((data: key, isKey: true))
+                        self.flushPendingDataPullLocked()
+                    } else if let buf = self.lastPixelBuffer {
+                        self.encodePixelBufferLocked(buf, forceKeyFrame: true)
+                    }
+                } else if !self.isAppInBackground && self.renderStyle != "vector" && self.mapEngine == "amap" {
+                    self.requestMapSnapshotLocked(force: false)
                 }
-            } else if let buf = self.lastPixelBuffer, self.mediaStarted {
-                self.encodePixelBufferLocked(buf, forceKeyFrame: self.forceNextKeyFrame || self.waitingForIDR)
             }
         }
         timer.resume()
@@ -2261,17 +2271,20 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             appendLog("H.264 编码器初始化失败 (\(status))")
             return
         }
-        let fps = max(15, min(60, Int(config.fps)))
-        let bitrateBps = max(3_000_000, min(6_000_000, Int(config.bitrate)))
-        let bytesPerSecLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
+        let quality = ProjectionSettingsStore.currentQualitySnapshot()
+        let fps = max(15, min(60, quality.fpsCap))
+        let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
+        maxQueueDepth = max(6, min(24, quality.bufferDepth))
+        let bytesPerSecLimit = max(150_000, (bitrateBps / 8) * 5 / 4)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -2357,7 +2370,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 self.forceNextKeyFrame = true
                 return
             }
-            if self.frameQueue.count >= 4 {
+            if self.frameQueue.count >= self.maxQueueDepth {
                 self.frameQueue.removeAll(keepingCapacity: true)
                 if isKey {
                     self.frameQueue.append((data: output, isKey: true))
@@ -2598,13 +2611,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             let effW = max(64, min(3840, (parsed.width / 2) * 2))
             let rawH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : parsed.height
             let effH = max(64, min(2160, (rawH / 2) * 2))
-            let effFps = parsed.fps > 0 ? min(60, max(15, parsed.fps)) : 30
-            let effBitrate: Int32 = {
-                let raw = Int(parsed.bitrate)
-                if raw <= 0 { return 4_000_000 }
-                let bps = raw <= 20_000 ? raw * 1000 : raw
-                return Int32(min(6_000_000, max(3_000_000, bps)))
-            }()
+            let qualitySnap = ProjectionSettingsStore.currentQualitySnapshot()
+            let effFps = Int32(max(15, min(60, qualitySnap.fpsCap)))
+            let effBitrate = Int32(max(800_000, min(6_000_000, qualitySnap.bitrateBps)))
             let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
             let next = CastWire.CaptureConfig(width: effW, height: effH, fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             config = next
@@ -3072,6 +3081,18 @@ final class ZeehoCarPlayInstrumentBridge {
     private var hasReceivedCarPlayVideo = false
     private var outputWidth = 1024
     private var outputHeight = 600
+    private var configuredBitrateBps = 1_750_000
+    private var configuredFpsCap = 30
+    private var configuredRoute = "auto" // "auto" | "passthrough" | "reencode"
+    private var currentBufferDepth = 12
+    private var adaptiveBufferEnabled = true
+    private var handlebarMode = "carPlay" // "carPlay" | "music"
+    private var isAppInBackground = false
+    private var fallbackToPassthrough = false
+    private var sessionStartedAt: CFAbsoluteTime = 0
+    private var sessionHadJump = false
+    private var lastAcceptedFrameAt: CFAbsoluteTime = 0
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private var decoderSession: VTDecompressionSession?
     private var decoderFormat: CMVideoFormatDescription?
     private var encoderSession: VTCompressionSession?
@@ -3115,6 +3136,17 @@ final class ZeehoCarPlayInstrumentBridge {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopLocked()
+            let quality = ProjectionSettingsStore.currentQualitySnapshot()
+            self.configuredBitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
+            self.configuredFpsCap = max(15, min(60, quality.fpsCap))
+            self.configuredRoute = quality.route
+            self.currentBufferDepth = max(6, min(24, quality.bufferDepth))
+            self.adaptiveBufferEnabled = quality.adaptive
+            self.handlebarMode = quality.handlebarMode
+            self.fallbackToPassthrough = false
+            self.sessionStartedAt = CFAbsoluteTimeGetCurrent()
+            self.sessionHadJump = false
+            self.lastAcceptedFrameAt = 0
             self.targetWidth = max(320, (width / 2) * 2)
             self.targetHeight = max(240, (height / 2) * 2)
             self.targetIPOverride = targetIPOverride
@@ -3123,9 +3155,23 @@ final class ZeehoCarPlayInstrumentBridge {
             self.onKeyframeRequested = onKeyframeRequested
             self.keyTranslator = ZeehoHandlebarKeyTranslator(
                 keyMap: ZeehoHandlebarKeyMap.load(),
-                onControl: onControl,
+                onControl: { [weak self] control in
+                    guard let self else { return }
+                    if self.handlebarMode == "music" {
+                        switch control {
+                        case .knobPrevious, .previous: onControl(.previous)
+                        case .knobNext, .next: onControl(.next)
+                        case .select, .playPause: onControl(.playPause)
+                        case .hookSwitch: onControl(.hookSwitch)
+                        default: break
+                        }
+                    } else {
+                        onControl(control)
+                    }
+                },
                 onLog: onLog
             )
+            self.installLifecycleObservers()
             self.ensureSessionKeyPair()
             self.startListenersLocked()
             self.startAnnouncementProbeLocked()
@@ -3134,8 +3180,76 @@ final class ZeehoCarPlayInstrumentBridge {
             self.stateLock.unlock()
             let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: targetIPOverride)
             let targetDesc = targets.first ?? CastWire.fallbackGoIP
-            onLog("极核 CarPlay 仪表桥接已就绪（10922/10711/10710），正在向 \(targetDesc):10930 发起握手…")
+            let routeLabel = self.configuredRoute == "passthrough" ? "直通" : (self.configuredRoute == "reencode" ? "重编码" : "自动")
+            onLog("极核 CarPlay 仪表桥接已就绪（路线:\(routeLabel) · \(String(format: "%.2f", Double(self.configuredBitrateBps) / 1_000_000.0))Mbps/\(self.configuredFpsCap)fps · 缓冲\(self.currentBufferDepth)帧），探测 \(targetDesc):10930…")
             onConnectionState(false, "正在探测极核仪表 \(targetDesc):10930（请在车机切到投屏界面）")
+        }
+    }
+
+    private func installLifecycleObservers() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.removeLifecycleObserversOnMain()
+            let inBg = UIApplication.shared.applicationState == .background
+            self.queue.async { [weak self] in self?.isAppInBackground = inBg }
+            let nc = NotificationCenter.default
+            self.lifecycleObservers = [
+                nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.queue.async {
+                        guard let self else { return }
+                        self.isAppInBackground = true
+                        if self.configuredRoute == "auto" {
+                            self.onLog?("进入后台/锁屏：CarPlay 自动切换直通路线保持不断流")
+                            self.waitingForIDR = true
+                            self.onKeyframeRequested?()
+                        }
+                    }
+                },
+                nc.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.queue.async {
+                        guard let self else { return }
+                        self.isAppInBackground = true
+                        if self.configuredRoute == "auto" {
+                            self.waitingForIDR = true
+                            self.onKeyframeRequested?()
+                        }
+                    }
+                },
+                nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.queue.async {
+                        guard let self else { return }
+                        self.isAppInBackground = false
+                        self.fallbackToPassthrough = false
+                        if self.configuredRoute == "auto" {
+                            self.waitingForIDR = true
+                            self.forceNextKeyFrame = true
+                            self.onKeyframeRequested?()
+                        }
+                    }
+                },
+            ]
+        }
+    }
+
+    private func removeLifecycleObserversOnMain() {
+        lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        lifecycleObservers.removeAll()
+    }
+
+    func updateHandlebarMode(_ mode: String) {
+        queue.async { [weak self] in
+            self?.handlebarMode = mode
+        }
+    }
+
+    func updateRoute(_ route: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.configuredRoute = route
+            self.fallbackToPassthrough = false
+            self.waitingForIDR = true
+            self.forceNextKeyFrame = true
+            self.onKeyframeRequested?()
         }
     }
 
@@ -3152,8 +3266,10 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     /// 接收 CarPlay 原生硬件编码的 H.264 Annex-B 访问单元：
-    /// 先经 VideoToolbox 解码再按极核 6.2 寸仪表 100% 兼容的 1024×600 Baseline 无 B 帧重编码（同 ZEENO-1.0.33），
-    /// 彻底解决车机硬解挑食导致黑屏/花屏/无画面的问题。
+    /// 支持三条路线：
+    /// - 自动（推荐）：前台按设定画质（默认 1.75 Mbps）重编码；锁屏、切后台或系统回收编码器时瞬间无缝切直通；
+    /// - 直通：直接转发 iPhone 原生 Annex-B 码流（每枚 IDR 自动补全 SPS+PPS），锁屏稳、零 CPU 开销；
+    /// - 重编码：始终经 VideoToolbox 解码再按设定画质 Baseline 无 B 帧重编码。
     func enqueueH264(accessUnit: Data, isKeyFrame: Bool) {
         guard !accessUnit.isEmpty else { return }
         queue.async { [weak self] in
@@ -3166,6 +3282,7 @@ final class ZeehoCarPlayInstrumentBridge {
             let units = (try? AnnexB.units(in: accessUnit)) ?? []
             var paramChanged = false
             var pictureUnits: [Data] = []
+            var hasIDR = false
             for unit in units {
                 guard let first = unit.first else { continue }
                 let nalType = first & 0x1F
@@ -3173,11 +3290,39 @@ final class ZeehoCarPlayInstrumentBridge {
                     if self.cachedSps != unit { self.cachedSps = unit; paramChanged = true }
                 } else if nalType == 8 {
                     if self.cachedPps != unit { self.cachedPps = unit; paramChanged = true }
-                } else if nalType == 5 || nalType == 1 {
+                } else if nalType == 5 {
+                    hasIDR = true
+                    pictureUnits.append(unit)
+                } else if nalType == 1 {
                     pictureUnits.append(unit)
                 }
             }
             guard !pictureUnits.isEmpty else { return }
+
+            let effectiveIsKey = isKeyFrame || hasIDR
+            let usePassthrough: Bool = {
+                switch self.configuredRoute {
+                case "passthrough":
+                    return true
+                case "reencode":
+                    return false
+                default: // "auto"
+                    return self.isAppInBackground || self.fallbackToPassthrough
+                }
+            }()
+
+            if usePassthrough {
+                self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
+                return
+            }
+
+            // 按设定帧率上限节流（仅作用于重编码路径，避免超载车机）
+            let now = CFAbsoluteTimeGetCurrent()
+            let minInterval = 1.0 / Double(max(15, self.configuredFpsCap))
+            if !effectiveIsKey && !self.waitingForIDR && (now - self.lastAcceptedFrameAt) < (minInterval * 0.88) {
+                return
+            }
+            self.lastAcceptedFrameAt = now
 
             if paramChanged || self.decoderSession == nil {
                 guard let sps = self.cachedSps, let pps = self.cachedPps else {
@@ -3185,6 +3330,11 @@ final class ZeehoCarPlayInstrumentBridge {
                     return
                 }
                 if !self.recreateDecoderLocked(sps: sps, pps: pps) {
+                    if self.configuredRoute == "auto" {
+                        self.fallbackToPassthrough = true
+                        self.onLog?("系统解码器不可用，自动切入直通路线")
+                        self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
+                    }
                     return
                 }
             }
@@ -3235,9 +3385,73 @@ final class ZeehoCarPlayInstrumentBridge {
             let decStatus = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: &infoFlags)
             if decStatus != noErr {
                 self.invalidateDecoderLocked()
+                if self.configuredRoute == "auto" {
+                    self.fallbackToPassthrough = true
+                    self.onLog?("系统解码中断 (\(decStatus))，自动切入直通路线")
+                    self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
+                }
                 self.onKeyframeRequested?()
             }
         }
+    }
+
+    private func enqueuePassthroughLocked(pictureUnits: [Data], isKey: Bool) {
+        var packet = Data()
+        if isKey {
+            guard let sps = cachedSps, let pps = cachedPps else {
+                onKeyframeRequested?()
+                return
+            }
+            packet.append(contentsOf: [0, 0, 0, 1])
+            packet.append(sps)
+            packet.append(contentsOf: [0, 0, 0, 1])
+            packet.append(pps)
+        }
+        for unit in pictureUnits {
+            packet.append(contentsOf: [0, 0, 0, 1])
+            packet.append(unit)
+        }
+        guard !packet.isEmpty else { return }
+        let isFirst = !hasReceivedCarPlayVideo
+        hasReceivedCarPlayVideo = true
+        if isFirst {
+            onLog?("已收到 CarPlay 画面，正在直通推送至极核仪表")
+            onConnectionState?(true, "极核仪表正在显示 CarPlay（直通）")
+        }
+        pushEncodedFrameToQueueLocked(packet, isKey: isKey)
+    }
+
+    private func pushEncodedFrameToQueueLocked(_ output: Data, isKey: Bool) {
+        if isKey {
+            waitingForIDR = false
+            lastEncodedKeyframe = output
+        } else if waitingForIDR {
+            forceNextKeyFrame = true
+            return
+        }
+        if frameQueue.count >= currentBufferDepth {
+            frameQueue.removeAll(keepingCapacity: true)
+            sessionHadJump = true
+            if adaptiveBufferEnabled && currentBufferDepth < 24 {
+                currentBufferDepth = min(24, currentBufferDepth + 2)
+                let newDepth = currentBufferDepth
+                onLog?("检测到画面缓冲跳帧，已自适应加深至 \(newDepth) 帧")
+                Task { @MainActor in
+                    _ = ProjectionSettingsStore.shared.recordAdaptiveJump()
+                }
+            }
+            if isKey {
+                frameQueue.append((data: output, isKey: true))
+            } else {
+                waitingForIDR = true
+                forceNextKeyFrame = true
+                onKeyframeRequested?()
+                return
+            }
+        } else {
+            frameQueue.append((data: output, isKey: isKey))
+        }
+        flushPendingDataPullLocked()
     }
 
     private func recreateDecoderLocked(sps: Data, pps: Data) -> Bool {
@@ -3316,14 +3530,16 @@ final class ZeehoCarPlayInstrumentBridge {
             onLog?("极核 CarPlay H.264 编码器初始化失败 (\(status))")
             return
         }
+        let bytesPerSecLimit = max(150_000, (configuredBitrateBps / 8) * 5 / 4)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 4_000_000))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: 750_000), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 30))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: configuredFpsCap))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: configuredBitrateBps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: configuredFpsCap * 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -3461,6 +3677,13 @@ final class ZeehoCarPlayInstrumentBridge {
         let props: CFDictionary? = needKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
         let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: scaled, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
         if status != noErr {
+            if configuredRoute == "auto" {
+                fallbackToPassthrough = true
+                onLog?("编码器被系统回收 (\(status))，已自动切换直通路线")
+                waitingForIDR = true
+                onKeyframeRequested?()
+                return
+            }
             let now = CFAbsoluteTimeGetCurrent()
             if allowRetry, now - lastEncoderRebuildAt >= 0.8 {
                 lastEncoderRebuildAt = now
@@ -3533,26 +3756,7 @@ final class ZeehoCarPlayInstrumentBridge {
                     output = ps + output
                 }
             }
-            if isKey {
-                self.waitingForIDR = false
-                self.lastEncodedKeyframe = output
-            } else if self.waitingForIDR {
-                self.forceNextKeyFrame = true
-                return
-            }
-            if self.frameQueue.count >= 4 {
-                self.frameQueue.removeAll(keepingCapacity: true)
-                if isKey {
-                    self.frameQueue.append((data: output, isKey: true))
-                } else {
-                    self.waitingForIDR = true
-                    self.forceNextKeyFrame = true
-                    return
-                }
-            } else {
-                self.frameQueue.append((data: output, isKey: isKey))
-            }
-            self.flushPendingDataPullLocked()
+            self.pushEncodedFrameToQueueLocked(output, isKey: isKey)
         }
     }
 
@@ -3972,6 +4176,16 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     private func stopLocked() {
+        let shouldRecordAdaptive = hasReceivedCarPlayVideo && adaptiveBufferEnabled && (CFAbsoluteTimeGetCurrent() - sessionStartedAt) >= 20.0
+        let hadJump = sessionHadJump
+        if shouldRecordAdaptive {
+            Task { @MainActor in
+                ProjectionSettingsStore.shared.recordAdaptiveSessionComplete(hadJumps: hadJump)
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.removeLifecycleObserversOnMain()
+        }
         framePumpTimer?.cancel()
         framePumpTimer = nil
         announcementTimer?.cancel()
@@ -4024,12 +4238,320 @@ private let carPlayBridgeDecodeOutput: VTDecompressionOutputCallback = { refcon,
 }
 
 private let carPlayBridgeEncodeOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-    guard status == noErr, let refcon, let sampleBuffer else { return }
+    guard let refcon else { return }
     let bridge = Unmanaged<ZeehoCarPlayInstrumentBridge>.fromOpaque(refcon).takeUnretainedValue()
+    guard status == noErr, let sampleBuffer else {
+        if status != noErr {
+            bridge.handleEncoderCallbackError(status)
+        }
+        return
+    }
     bridge.handleEncodedCarPlayFrame(sampleBuffer)
 }
 
-private enum ZeehoCastNetHelper {
+extension ZeehoCarPlayInstrumentBridge {
+    fileprivate func handleEncoderCallbackError(_ status: OSStatus) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.configuredRoute == "auto" {
+                self.fallbackToPassthrough = true
+                self.waitingForIDR = true
+                self.onLog?("编码回调异常 (\(status))，已自动切直通路线")
+                self.onKeyframeRequested?()
+            }
+        }
+    }
+}
+
+/// 统一投屏、画质与 CarPlay 画面缓冲自适应配置中心（主 App 与镜像扩展共享 App Group 同步生效）
+@MainActor
+final class ProjectionSettingsStore: ObservableObject {
+    static let shared = ProjectionSettingsStore()
+
+    enum ProjectionMode: String, CaseIterable, Identifiable {
+        case carPlay = "carPlay"
+        case screenMirror = "screenMirror"
+        var id: String { rawValue }
+        var title: String { self == .carPlay ? "CarPlay" : "手机镜像" }
+    }
+
+    enum CarPlayVideoRoute: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case passthrough = "passthrough"
+        case reencode = "reencode"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .auto: return "自动"
+            case .passthrough: return "直通"
+            case .reencode: return "重编码"
+            }
+        }
+        var summary: String {
+            switch self {
+            case .auto:
+                return "前台按设定画质重编码；锁屏、切到别的 App 或编码器被系统回收时，自动改发 iPhone 原生直通画面。多数车用这一档。"
+            case .passthrough:
+                return "始终直接转发 iPhone 原生 CarPlay H.264 画面，零重编码开销、锁屏不断流；此时画质码率滑块对它无效。"
+            case .reencode:
+                return "始终按当前画质（码率与帧率上限）重新编码为车机兼容 Baseline H.264 流，适合对码流挑剔的仪表固件。"
+            }
+        }
+    }
+
+    enum BitrateTier: Int, CaseIterable, Identifiable {
+        case smooth = 0
+        case standard = 1
+        case clear = 2
+        case ultra = 3
+        case extreme = 4
+
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .smooth: return "流畅"
+            case .standard: return "标准"
+            case .clear: return "清晰"
+            case .ultra: return "超清"
+            case .extreme: return "极致"
+            }
+        }
+        var bps: Int {
+            switch self {
+            case .smooth: return 1_000_000
+            case .standard: return 1_750_000
+            case .clear: return 2_500_000
+            case .ultra: return 3_500_000
+            case .extreme: return 5_000_000
+            }
+        }
+        var mbpsText: String {
+            switch self {
+            case .smooth: return "1.00"
+            case .standard: return "1.75"
+            case .clear: return "2.50"
+            case .ultra: return "3.50"
+            case .extreme: return "5.00"
+            }
+        }
+        var note: String {
+            switch self {
+            case .smooth: return "低带宽省电档，热点拥挤或远距稳定优先"
+            case .standard: return "车机实测稳态码率，车机确定吃得下"
+            case .clear: return "文字更锐利，多数热点环境流畅运行"
+            case .ultra: return "高清晰度细节，若卡顿或拖影请退回一档"
+            case .extreme: return "最高码率测试档，仅建议极佳信号下尝试"
+            }
+        }
+    }
+
+    enum CarPlayHandlebarMode: String, CaseIterable, Identifiable {
+        case music = "music"
+        case carPlay = "carPlay"
+        var id: String { rawValue }
+        var title: String { self == .music ? "控制音乐" : "控制 CarPlay" }
+        var summary: String {
+            self == .music
+                ? "车把方向键与 OK 键仅控制切歌和播放/暂停，不干扰 CarPlay 界面焦点。"
+                : "车把 OK / BACK / 四向方向键直接控制 CarPlay 光标、确认、返回、主页与 Siri。"
+        }
+    }
+
+    static let supportedFpsCaps: [Int] = [20, 25, 30, 40, 50, 60]
+
+    private static let modeKey = "zeehocoui.proj.mode.v1"
+    private static let routeKey = "zeehocoui.proj.route.v1"
+    private static let bitrateTierKey = "zeehocoui.proj.bitrate_tier.v1"
+    private static let fpsCapKey = "zeehocoui.proj.fps_cap.v1"
+    private static let adaptiveKey = "zeehocoui.proj.adaptive_buf.v1"
+    private static let depthKey = "zeehocoui.proj.adapted_depth.v1"
+    private static let sessionsKey = "zeehocoui.proj.learned_sessions.v1"
+    private static let autoStartKey = "zeehocoui.proj.autostart.v1"
+    private static let handlebarModeKey = "zeehocoui.proj.handlebar_mode.v1"
+    private static let localPreviewKey = "zeehocoui.proj.local_preview.v1"
+    private static let navLandscapeKey = "zeehocoui.proj.nav_landscape.v1"
+    private static let sharedQualityKey = "zeehocoui.projection.quality.v1"
+
+    @Published var mode: ProjectionMode { didSet { save() } }
+    @Published var carPlayRoute: CarPlayVideoRoute {
+        didSet {
+            save()
+            ZeehoCarPlayInstrumentBridge.shared.updateRoute(carPlayRoute.rawValue)
+        }
+    }
+    @Published var bitrateTier: BitrateTier { didSet { save() } }
+    @Published var fpsCap: Int { didSet { save() } }
+    @Published var adaptiveBufferEnabled: Bool { didSet { save() } }
+    @Published var adaptedBufferDepth: Int { didSet { save() } }
+    @Published var learnedSessions: Int { didSet { save() } }
+    @Published var autoStartOnVehicleWifi: Bool { didSet { save() } }
+    @Published var handlebarMode: CarPlayHandlebarMode {
+        didSet {
+            save()
+            ZeehoCarPlayInstrumentBridge.shared.updateHandlebarMode(handlebarMode.rawValue)
+        }
+    }
+    @Published var localPreviewOnly: Bool { didSet { save() } }
+    @Published var navDefaultLandscape: Bool { didSet { save() } }
+
+    private init() {
+        let d = UserDefaults.standard
+        mode = ProjectionMode(rawValue: d.string(forKey: Self.modeKey) ?? "") ?? .carPlay
+        carPlayRoute = CarPlayVideoRoute(rawValue: d.string(forKey: Self.routeKey) ?? "") ?? .auto
+        if d.object(forKey: Self.bitrateTierKey) != nil,
+           let tier = BitrateTier(rawValue: d.integer(forKey: Self.bitrateTierKey)) {
+            bitrateTier = tier
+        } else {
+            bitrateTier = .standard
+        }
+        let savedFps = d.integer(forKey: Self.fpsCapKey)
+        fpsCap = Self.supportedFpsCaps.contains(savedFps) ? savedFps : 30
+        adaptiveBufferEnabled = d.object(forKey: Self.adaptiveKey) == nil ? true : d.bool(forKey: Self.adaptiveKey)
+        let savedDepth = d.integer(forKey: Self.depthKey)
+        adaptedBufferDepth = (6...24).contains(savedDepth) ? savedDepth : 12
+        learnedSessions = max(0, d.integer(forKey: Self.sessionsKey))
+        autoStartOnVehicleWifi = d.bool(forKey: Self.autoStartKey)
+        handlebarMode = CarPlayHandlebarMode(rawValue: d.string(forKey: Self.handlebarModeKey) ?? "") ?? .carPlay
+        localPreviewOnly = d.bool(forKey: Self.localPreviewKey)
+        navDefaultLandscape = d.bool(forKey: Self.navLandscapeKey)
+        syncToAppGroup()
+    }
+
+    var bitsPerPixelPerFrame: Double {
+        let pixelsPerSec = 1024.0 * 600.0 * Double(max(15, fpsCap))
+        return Double(bitrateTier.bps) / pixelsPerSec
+    }
+
+    var relativeToBaseline: Double {
+        Double(bitrateTier.bps) / 1_750_000.0
+    }
+
+    var qualitySummaryText: String {
+        "\(bitrateTier.title) · \(bitrateTier.mbpsText) Mbps"
+    }
+
+    @discardableResult
+    func recordAdaptiveJump() -> Int {
+        guard adaptiveBufferEnabled else { return adaptedBufferDepth }
+        if adaptedBufferDepth < 24 {
+            adaptedBufferDepth = min(24, adaptedBufferDepth + 2)
+        }
+        return adaptedBufferDepth
+    }
+
+    func recordAdaptiveSessionComplete(hadJumps: Bool) {
+        guard adaptiveBufferEnabled else { return }
+        learnedSessions += 1
+        if !hadJumps && adaptedBufferDepth > 8 {
+            adaptedBufferDepth -= 1
+        }
+    }
+
+    func resetAdaptiveBuffer() {
+        adaptedBufferDepth = 12
+        learnedSessions = 0
+    }
+
+    private func save() {
+        let d = UserDefaults.standard
+        d.set(mode.rawValue, forKey: Self.modeKey)
+        d.set(carPlayRoute.rawValue, forKey: Self.routeKey)
+        d.set(bitrateTier.rawValue, forKey: Self.bitrateTierKey)
+        d.set(fpsCap, forKey: Self.fpsCapKey)
+        d.set(adaptiveBufferEnabled, forKey: Self.adaptiveKey)
+        d.set(adaptedBufferDepth, forKey: Self.depthKey)
+        d.set(learnedSessions, forKey: Self.sessionsKey)
+        d.set(autoStartOnVehicleWifi, forKey: Self.autoStartKey)
+        d.set(handlebarMode.rawValue, forKey: Self.handlebarModeKey)
+        d.set(localPreviewOnly, forKey: Self.localPreviewKey)
+        d.set(navDefaultLandscape, forKey: Self.navLandscapeKey)
+        syncToAppGroup()
+    }
+
+    private func syncToAppGroup() {
+        let payload: [String: Any] = [
+            "bitrateBps": bitrateTier.bps,
+            "fpsCap": fpsCap,
+            "bufferDepth": adaptedBufferDepth,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else { return }
+        if let groupDefaults = UserDefaults(suiteName: AppGroup.current()) {
+            groupDefaults.set(text, forKey: Self.sharedQualityKey)
+            groupDefaults.synchronize()
+        }
+    }
+
+    nonisolated static func currentQualitySnapshot() -> (bitrateBps: Int, fpsCap: Int, route: String, bufferDepth: Int, adaptive: Bool, handlebarMode: String) {
+        let d = UserDefaults.standard
+        let tierRaw = d.object(forKey: bitrateTierKey) != nil ? d.integer(forKey: bitrateTierKey) : 1
+        let bps: Int = {
+            switch tierRaw {
+            case 0: return 1_000_000
+            case 1: return 1_750_000
+            case 2: return 2_500_000
+            case 3: return 3_500_000
+            case 4: return 5_000_000
+            default: return 1_750_000
+            }
+        }()
+        let savedFps = d.integer(forKey: fpsCapKey)
+        let fps = (15...60).contains(savedFps) ? savedFps : 30
+        let route = d.string(forKey: routeKey) ?? "auto"
+        let savedDepth = d.integer(forKey: depthKey)
+        let depth = (6...24).contains(savedDepth) ? savedDepth : 12
+        let adaptive = d.object(forKey: adaptiveKey) == nil ? true : d.bool(forKey: adaptiveKey)
+        let hb = d.string(forKey: handlebarModeKey) ?? "carPlay"
+        return (bps, fps, route, depth, adaptive, hb)
+    }
+}
+
+enum ZeehoCastNetHelper {
+    /// 实时探测车机 10930 投屏端口连通状态（给统一投屏页「车机连接 · 重新检测」使用）
+    static func probeDashboardPort10930(overrideIP: String?) async -> (reachable: Bool, host: String, detail: String) {
+        let candidates = candidateGatewayIPs(override: overrideIP)
+        let host = candidates.first ?? CastWire.fallbackGoIP
+        guard let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else {
+            return (false, host, "端口参数无效")
+        }
+        return await withCheckedContinuation { cont in
+            let lock = NSLock()
+            var finished = false
+            let finish: (Bool, String) -> Void = { ok, msg in
+                lock.lock()
+                if finished { lock.unlock(); return }
+                finished = true
+                lock.unlock()
+                cont.resume(returning: (ok, host, msg))
+            }
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            let q = DispatchQueue(label: "io.github.Tam.zeehocoui.probe10930")
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.cancel()
+                    finish(true, "\(host) · 车机 10930 端口在线就绪，点「开始投屏」即可出画面")
+                case .failed(let err):
+                    conn.cancel()
+                    let msg = err.localizedDescription
+                    if msg.localizedCaseInsensitiveContains("refused") {
+                        finish(false, "\(host) · 车机在线，但 10930 未在监听。请在车机切到投屏页或重连车机热点后再点重新检测")
+                    } else {
+                        finish(false, "\(host) · 暂连不上车机。请先将手机 Wi-Fi 连到车机热点，再点重新检测")
+                    }
+                case .cancelled:
+                    break
+                default:
+                    break
+                }
+            }
+            conn.start(queue: q)
+            q.asyncAfter(deadline: .now() + 2.2) {
+                conn.cancel()
+                finish(false, "\(host) · 连接超时。请先将手机 Wi-Fi 连到车机热点，再点重新检测")
+            }
+        }
+    }
     /// 自动推导当前 Wi-Fi 网段网关 IP（如 192.168.0.1 / 192.168.43.1 / 192.168.49.1），用于向极核仪表 10930 端口主动发送投屏探针
     static func candidateGatewayIPs(override: String?) -> [String] {
         var ips: [String] = []

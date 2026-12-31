@@ -1007,7 +1007,7 @@ struct MeterThemeShopView: View {
         ScrollView {
             VStack(spacing: 16) {
                 Picker("分类", selection: $onlyPurchased) {
-                    Text("官方仪表主题商城").tag(false)
+                    Text("仪表主题商城").tag(false)
                     Text("我的已购主题").tag(true)
                 }
                 .pickerStyle(.segmented)
@@ -1023,7 +1023,7 @@ struct MeterThemeShopView: View {
                 }
 
                 if isLoading && themes.isEmpty {
-                    ProgressView("正在加载官方仪表主题…")
+                    ProgressView("正在加载仪表主题…")
                         .padding(.vertical, 40)
                 } else if themes.isEmpty {
                     ContentUnavailableView(

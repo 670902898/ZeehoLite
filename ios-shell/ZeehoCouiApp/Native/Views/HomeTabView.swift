@@ -320,7 +320,7 @@ struct HomeTabView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    // MARK: - 4G 远程控车四宫格
+    // MARK: - 4G 远程控车与导航四宫格（远程开锁/关锁 · 开座垫 · 寻车 · 导航）
 
     private func remoteControlGrid(_ vehicle: Vehicle) -> some View {
         let lockAction: ZeehoCloudClient.RemoteControlAction = vehicle.isLocked ? .unlock : .lock
@@ -331,14 +331,34 @@ struct HomeTabView: View {
                 tint: vehicle.isLocked ? .blue : .orange,
                 controlAction: lockAction
             )
+            .disabled(appState.isControlling)
 
             controlButton(title: "开座垫", icon: "archivebox.fill", tint: .indigo, controlAction: .openSeat)
+                .disabled(appState.isControlling)
 
-            controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan, controlAction: .findFlash)
+            controlButton(title: "寻车", icon: "speaker.wave.3.fill", tint: .teal, controlAction: .findHorn)
+                .disabled(appState.isControlling)
 
-            controlButton(title: "鸣笛寻车", icon: "speaker.wave.3.fill", tint: .teal, controlAction: .findHorn)
+            Button {
+                AppleHaptics.light()
+                path.append(.offscreenNavCast)
+            } label: {
+                VStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(Color.blue)
+                        .frame(width: 44, height: 44)
+                        .background(Color.blue.opacity(0.14), in: Circle())
+                    Text("导航")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.primary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
-        .disabled(appState.isControlling)
     }
 
     /// 将 confirmationDialog 直接绑定到对应控车按钮自身，使 iOS 26/27 液态玻璃二次确认气泡精准弹出在被点击按钮正下方
@@ -394,12 +414,13 @@ struct HomeTabView: View {
         }
     }
 
-    // MARK: - 车机快捷入口（投屏导航在左，蓝牙仪表紧邻在右，外加无感解锁 3.0 与电池校准）
+    // MARK: - 车机快捷入口（投屏在左，蓝牙仪表紧邻在右，外加无感解锁 3.0 与电池参数）
 
     private var quickInterconnectRow: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            quickEntryTile(title: "投屏导航", subtitle: "离屏高帧率地图推流", icon: "map.circle.fill", tint: .blue) {
-                path.append(.offscreenNavCast)
+            HomeProjectionQuickTile {
+                AppleHaptics.light()
+                path.append(.unifiedProjection)
             }
             quickEntryTile(title: "蓝牙仪表", subtitle: "实时功率与 GPS 车速", icon: "gauge.open.with.lines.needle.33percent", tint: .purple) {
                 path.append(.bluetoothGauge)
@@ -1049,5 +1070,61 @@ private struct HomeExternalBmsCardView: View {
             Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 首页「投屏」统一快捷磁贴（整合 CarPlay 与手机镜像，独立订阅投屏模式与实时连接态，零首页重绘波及）
+private struct HomeProjectionQuickTile: View {
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+    let action: () -> Void
+    @State private var isCarPlayRunning = NativeCarPlayDelegate.shared.isRunning
+    @State private var isCarPlayLinked = NativeCarPlayDelegate.shared.isDashboardLinked
+    @State private var isMirrorActive = ScreenCastBridge.shared.status() == .active
+
+    private var isLive: Bool {
+        isCarPlayLinked || isCarPlayRunning || isMirrorActive
+    }
+
+    private var subtitleText: String {
+        if isCarPlayLinked { return "CarPlay · 投屏中" }
+        if isCarPlayRunning { return "CarPlay · 连接中" }
+        if isMirrorActive { return "手机镜像 · 投屏中" }
+        return "\(settings.mode.title) · 未投屏"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: isLive ? "tv.fill" : "airplayvideo")
+                    .font(.title2)
+                    .foregroundStyle(isLive ? Color.green : Color.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("投屏")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                    Text(subtitleText)
+                        .font(.caption2)
+                        .foregroundStyle(isLive ? Color.green : Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onAppear { refreshLiveState() }
+        .task {
+            while !Task.isCancelled {
+                refreshLiveState()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func refreshLiveState() {
+        isCarPlayRunning = NativeCarPlayDelegate.shared.isRunning
+        isCarPlayLinked = NativeCarPlayDelegate.shared.isDashboardLinked
+        isMirrorActive = ScreenCastBridge.shared.status() == .active
     }
 }

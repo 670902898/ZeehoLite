@@ -217,7 +217,7 @@ enum Vehicle3DAssetManager {
 
     static let ae3ProOfficialEntry = RepoModelEntry(
         id: "ae3pro-zh1300dt-6",
-        name: "AE3 Pro 官方 3D 车模",
+        name: "AE3 Pro 3D 车模",
         file: "AE3-Pro-ZH1300DT-6.glb",
         origin: "https://oss-cfmoto.zeehoev.com/uploads/zeeho-client-pc/model3d/1787569458862.glb",
         note: "ZH1300DT-6 · 影棚实时光效"
@@ -1564,7 +1564,7 @@ struct VehicleArtworkSettingsView: View {
                                 draft.localImageFilename = ""
                                 commit(for: vehicle.vinNo)
                             } label: {
-                                Label("恢复 AE3 Pro 官方默认 2D 车图", systemImage: "arrow.counterclockwise")
+                                Label("恢复 AE3 Pro 默认 2D 车图", systemImage: "arrow.counterclockwise")
                             }
                         }
                     }

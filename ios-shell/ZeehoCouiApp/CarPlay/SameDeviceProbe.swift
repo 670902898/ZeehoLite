@@ -217,12 +217,12 @@ final class SameDeviceProbe {
         CarPlayRecoveryLedger.markAttached(deviceID: activeDeviceID, name: activeName, rotation: identityRotation)
 
         let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
-        // 四通道智能握手矩阵：
-        // 第 1 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP + Wi-Fi TLV（对齐原版 CarWithin 实测成功路径）
-        // 第 2 轮：Wi-Fi WirelessCarPlay(type=2) + 127.0.0.1 本机回环（免 Wi-Fi TLV，对齐 Z-Link 路径）
-        // 第 3 轮：虚拟直连通道(type=8) + 127.0.0.1 回环
-        // 第 4 轮：虚拟直连通道(type=8) + 真实局域网 IP
-        let transportType: UInt = (attemptIndex < 2) ? 2 : 8
+        // 四通道智能握手矩阵（优先 127.0.0.1 纯回环，绝不先发 Wi-Fi channel 36 干扰车机 2.4G 热点！）：
+        // 第 1 轮：Wi-Fi WirelessCarPlay(type=2) + 127.0.0.1 本机回环（免 Wi-Fi TLV，首连最快）
+        // 第 2 轮：虚拟直连通道(type=8) + 127.0.0.1 本机回环
+        // 第 3 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP（免 Wi-Fi TLV，不触发系统重切信道）
+        // 第 4 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP + Wi-Fi TLV（兜底旧系统路径）
+        let transportType: UInt = (attemptIndex == 1) ? 8 : 2
         let targetAddr = sessionAddress(configuration)
         let modeDesc = "T\(transportType)·\(targetAddr == "127.0.0.1" ? "127.0.0.1 回环" : targetAddr)"
         transport.onData = { [weak self] data in
@@ -333,9 +333,8 @@ final class SameDeviceProbe {
     private func sessionAddress(_ configuration: ReceiverConfiguration) -> String {
         guard expectsLocalControl else { return configuration.address }
         let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
-        // 第 1 轮 (0) 与第 4 轮 (3) 优先走真实 Wi-Fi IPv4 + Wi-Fi TLV；第 2 轮 (1) 与第 3 轮 (2) 走 127.0.0.1 回环
-        let preferRealWifi = (attemptIndex == 0 || attemptIndex == 3)
-        if preferRealWifi && hasRealWifi {
+        // 第 1/2 轮 (0, 1) 优先走 127.0.0.1 本机回环；第 3/4 轮 (2, 3) 再尝试真实 Wi-Fi IPv4
+        if attemptIndex >= 2 && hasRealWifi {
             return configuration.address
         }
         return "127.0.0.1"
@@ -345,10 +344,10 @@ final class SameDeviceProbe {
         let address = sessionAddress(configuration)
         let cleanSsid = configuration.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPwd = configuration.password.trimmingCharacters(in: .whitespacesAndNewlines)
-        // SSID 为空或密码不满足 WPA 要求时自动省略 Wi-Fi 组，避免抛出 malformed 直接终止 CarPlay
+        // 仅在第 4 轮兜底才携带 Wi-Fi TLV，前 3 轮省略 Wi-Fi 组以防 iOS 尝试按信道 36 重新关联车机 2.4G 热点导致断连
         let validPwd = cleanPwd.isEmpty || (8...63).contains(cleanPwd.utf8.count)
         let wifi: AccessoryMessages.WiFi?
-        if !cleanSsid.isEmpty && (1...32).contains(cleanSsid.utf8.count) && validPwd && address != "127.0.0.1" {
+        if attemptIndex == 3 && !cleanSsid.isEmpty && (1...32).contains(cleanSsid.utf8.count) && validPwd && address != "127.0.0.1" {
             wifi = try? AccessoryMessages.WiFi(ssid: cleanSsid, password: cleanPwd, channel: configuration.wifiChannel)
         } else {
             wifi = nil

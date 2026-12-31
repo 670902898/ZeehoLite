@@ -57,6 +57,18 @@ final class NativeCarPlayDelegate: NSObject, IosCarPlayDelegate {
         ZeehoCarPlayInstrumentBridge.shared.isVehicleConnected
     }
 
+    var isRunning: Bool {
+        controller.isRunning
+    }
+
+    var currentPhaseRaw: String {
+        controller.currentPhase.rawValue
+    }
+
+    var currentStatusDetail: String {
+        controller.currentStatusDetail
+    }
+
     func wifiPassword(ssid: String) -> String {
         guard let password = try? WiFiCredentials.password(for: ssid) else { return "" }
         return password ?? ""

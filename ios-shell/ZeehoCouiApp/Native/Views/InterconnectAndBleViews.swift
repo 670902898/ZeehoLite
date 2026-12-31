@@ -4,7 +4,7 @@ import NetworkExtension
 import SwiftUI
 import UIKit
 
-// MARK: - 1. Z-Link 风格实时导航与离屏仪表投屏页（高德电动车 + Apple 地图双引擎 + 锁屏后台纯 CPU 持续更新）
+// MARK: - 1. 实时导航与离屏仪表投屏页（高德电动车 + Apple 地图双引擎 + 锁屏后台纯 CPU 持续更新）
 
 struct OffscreenNavCastView: View {
     @EnvironmentObject private var appState: NativeAppState
@@ -66,6 +66,9 @@ struct OffscreenNavCastView: View {
             if let plan = navi.activePlan {
                 focusCamera(on: plan)
             }
+            if ProjectionSettingsStore.shared.navDefaultLandscape && navi.isNavigating {
+                dashboardMode = true
+            }
         }
         .onDisappear {
             navi.stopLocationUpdatesIfIdle()
@@ -103,7 +106,7 @@ struct OffscreenNavCastView: View {
         }
     }
 
-    // MARK: - 顶部搜索与出行方式栏（参考 Z-Link AmapNavigationView）
+    // MARK: - 顶部搜索与出行方式栏
 
     private var searchAndModeHeader: some View {
         VStack(spacing: 8) {
@@ -823,6 +826,18 @@ struct OffscreenNavCastView: View {
                     Toggle("深色夜间高对比底图", isOn: $navi.castDarkMap)
                     Toggle("路线全览视角", isOn: $navi.castOverviewMode)
                     Toggle("语音转弯播报", isOn: $navi.voiceEnabled)
+                    Toggle("导航默认横屏仪表", isOn: Binding(
+                        get: { ProjectionSettingsStore.shared.navDefaultLandscape },
+                        set: { ProjectionSettingsStore.shared.navDefaultLandscape = $0 }
+                    ))
+
+                    HStack {
+                        Text("当前投屏画质")
+                        Spacer()
+                        Text("\(ProjectionSettingsStore.shared.qualitySummaryText) · \(ProjectionSettingsStore.shared.fpsCap) fps")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
 
                     Picker("车头朝向模式", selection: $navi.castHeadingMode) {
                         Text("沿路线朝向").tag("Route")
@@ -950,7 +965,7 @@ struct OffscreenNavCastView: View {
     }
 }
 
-/// Z-Link 风格全屏手机数字仪表导航模式（固定纯黑 OLED 高对比，适合手机支架横屏骑行）
+/// 全屏手机数字仪表导航模式（固定纯黑 OLED 高对比，适合手机支架横屏骑行）
 private struct ZLinkPhoneDashboardOverlay: View {
     @EnvironmentObject private var appState: NativeAppState
     @ObservedObject private var navi = NativeNavigationManager.shared
@@ -1076,242 +1091,323 @@ private struct ZLinkPhoneDashboardOverlay: View {
     }
 }
 
-// MARK: - 2. ReplayKit 全屏屏幕镜像页（对接 ScreenCastBridge.swift + BroadcastUpload.appex）
+// MARK: - 2. 统一投屏中枢页（整合 CarPlay 与手机镜像 + 车机 10930 探测 + 投屏路线 + 热点一键连接）
 
-struct ScreenMirrorCastView: View {
+struct UnifiedProjectionHubView: View {
+    let initialMode: ProjectionSettingsStore.ProjectionMode?
+
     @EnvironmentObject private var appState: NativeAppState
-    @State private var bridgeState: ScreenCastBridgeState = ScreenCastBridge.shared.status()
-    @State private var hasFrame: Bool = ScreenCastBridge.shared.hasPreviewFrame()
-    @State private var broadcastLogs: [String] = ScreenCastBridge.shared.recentBroadcastLogs()
-    @State private var currentWifiIp: String = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
 
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("ReplayKit 系统级屏幕镜像")
-                            .font(.headline)
-                        Spacer()
-                        Text(statusLabel)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background((bridgeState == .active ? Color.green : Color.secondary).opacity(0.15), in: Capsule())
-                            .foregroundStyle(bridgeState == .active ? Color.green : Color.secondary)
-                    }
+    // 车机连接探测状态
+    @State private var isProbingDashboard = false
+    @State private var dashboardPortReachable = false
+    @State private var dashboardProbeHost = "192.168.9.1"
+    @State private var dashboardProbeDetail = "正在检测车机 10930 投屏通道…"
+    @State private var hasTriggeredAutoStart = false
 
-                    Text("连接极核车机 Wi-Fi 热点并将仪表切到「投屏」页面后，点击下方蓝色按钮选择「Zeeho Screen Broadcast」即可将手机任意画面（高德/百度/视频）实时推送到 6.2 寸仪表。")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-
-                    // 当前环境与热点连接状态条
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Image(systemName: ScreenCastBridge.shared.targetAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(ScreenCastBridge.shared.targetAvailable ? .green : .orange)
-                            Text("镜像扩展：\(ScreenCastBridge.shared.resolvedTargetBundleIdentifier ?? "未检测到")")
-                                .font(.caption2.monospaced())
-                                .lineLimit(1)
-                        }
-                        if !currentWifiIp.isEmpty {
-                            Text("当前局域网 IP：\(currentWifiIp)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                    if let v = appState.selectedVehicle, let ssid = v.wifiSsid, !ssid.isEmpty {
-                        Button {
-                            AppleHaptics.light()
-                            joinVehicleHotspot(ssid: ssid, password: v.wifiPassword ?? "")
-                        } label: {
-                            Label("一键连接车机热点（\(ssid)）", systemImage: "wifi")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if hasFrame {
-                        NativeUIViewHost {
-                            ScreenCastBridge.shared.makePreviewView()
-                        }
-                        .frame(height: 190)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-
-                    NativeUIViewHost {
-                        ScreenCastBridge.shared.makePickerView()
-                    }
-                    .frame(height: 54)
-
-                    if bridgeState == .active || bridgeState == .starting || bridgeState == .paused {
-                        Button(role: .destructive) {
-                            AppleHaptics.medium()
-                            _ = ScreenCastBridge.shared.stop()
-                        } label: {
-                            Text("停止屏幕镜像")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-                if !broadcastLogs.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("BroadcastUpload 扩展实时日志")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.secondary)
-                        ForEach(Array(broadcastLogs.suffix(12).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-            }
-            .padding(16)
-        }
-        .background(Color(.systemGroupedBackground))
-        .appleScrollEdgeHaptics()
-        .navigationTitle("屏幕镜像投屏")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            // 进入屏幕镜像页时自动释放主 App 占用的 10922/10711/10710 端口，防止 BroadcastUpload 启动时端口冲突
-            ScreenCastBridge.shared.releaseHostPxcPortsIfNeeded()
-            currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
-            broadcastLogs = ScreenCastBridge.shared.recentBroadcastLogs()
-        }
-        .task {
-            while !Task.isCancelled {
-                bridgeState = ScreenCastBridge.shared.status()
-                hasFrame = ScreenCastBridge.shared.hasPreviewFrame()
-                broadcastLogs = ScreenCastBridge.shared.recentBroadcastLogs()
-                currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
-    }
-
-    private func joinVehicleHotspot(ssid: String, password: String) {
-        let config = password.isEmpty
-            ? NEHotspotConfiguration(ssid: ssid)
-            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
-        config.joinOnce = false
-        NEHotspotConfigurationManager.shared.apply(config) { err in
-            DispatchQueue.main.async {
-                if let err {
-                    let ns = err as NSError
-                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
-                        appState.showToast("手机已连接到车机 Wi-Fi：\(ssid)")
-                    } else {
-                        appState.showToast("连接车机热点提示：\(err.localizedDescription)")
-                    }
-                } else {
-                    appState.showToast("已连接到车机 Wi-Fi：\(ssid)")
-                }
-            }
-        }
-    }
-
-    private var statusLabel: String {
-        switch bridgeState {
-        case .active: return "正在投屏"
-        case .starting: return "准备启动"
-        case .paused: return "已暂停"
-        case .stopping: return "正在停止"
-        case .failed: return "连接失败"
-        case .unavailable: return "App Group 未就绪"
-        default: return "待机"
-        }
-    }
-}
-
-// MARK: - 3. Apple MFi CarPlay 桥接页（本机多点触控 + 极核 10930 仪表投屏 + AE3 Pro 车把物理按键映射）
-
-struct CarPlayHostView: View {
-    @EnvironmentObject private var appState: NativeAppState
-    @State private var phaseText = "Idle"
-    @State private var statusDetail = "等待启动本机 CarPlay 虚拟配件服务"
-    @State private var dashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
-    @State private var dashboardDetail = "待机（启动后自动向车机 10930 发起投屏握手）"
-    @State private var logs: [String] = []
-    @State private var fps = "30"
-    @State private var codec = "h264"
-    @State private var resolutionPreset = "1024x600"
-    @State private var castToDashboard = true
+    // CarPlay 实时状态
+    @State private var carPlayPhase = NativeCarPlayDelegate.shared.currentPhaseRaw
+    @State private var carPlayDetail = NativeCarPlayDelegate.shared.currentStatusDetail
+    @State private var carPlayRunning = NativeCarPlayDelegate.shared.isRunning
+    @State private var carPlayDashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
+    @State private var carPlayDashboardDetail = "待机（启动后自动与车机 10930 握手）"
+    @State private var carPlayLogs: [String] = []
     @State private var isCarPlayFullscreen = false
+
+    // 手机镜像实时状态
+    @State private var mirrorState: ScreenCastBridgeState = ScreenCastBridge.shared.status()
+    @State private var mirrorHasFrame: Bool = ScreenCastBridge.shared.hasPreviewFrame()
+    @State private var mirrorLogs: [String] = ScreenCastBridge.shared.recentBroadcastLogs()
+
+    // 车机热点与诊断折叠
     @State private var ssid = ""
     @State private var wifiPassword = ""
-    @State private var detectedSourceText = ""
+    @State private var showPasswordPlain = true
     @State private var currentSystemWifiSsid = ""
     @State private var currentWifiIp = ""
-    @State private var showPasswordPlain = false
-    @State private var isDetectingWifi = false
-    @State private var keyMap = ZeehoHandlebarKeyMap.load()
+    @State private var showAdvancedAndLogs = false
 
     private var vehicleWifiSyncKey: String {
         "\(appState.selectedVehicle?.vinNo ?? "")|\(appState.selectedVehicle?.wifiSsid ?? "")|\(appState.selectedVehicle?.wifiPassword ?? "")"
     }
 
+    private var isActiveStreaming: Bool {
+        if settings.mode == .carPlay {
+            return carPlayRunning
+        }
+        return mirrorState == .active || mirrorState == .starting || mirrorState == .paused
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Apple CarPlay 画面桥接")
-                            .font(.headline)
-                        Spacer()
-                        Text(phaseText)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                heroStatusHeader
+                vehicleConnectionCard
+                projectionModeCard
+                projectionActionCard
+                quickSettingsCard
+                vehicleHotspotCard
+                advancedDiagnosticsCard
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 28)
+        }
+        .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
+        .navigationTitle("投屏")
+        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(isPresented: $isCarPlayFullscreen) {
+            CarPlayFullscreenTouchView(isPresented: $isCarPlayFullscreen)
+        }
+        .onAppear {
+            if let initialMode {
+                settings.mode = initialMode
+            }
+            if settings.mode == .screenMirror {
+                ScreenCastBridge.shared.releaseHostPxcPortsIfNeeded()
+            }
+            syncCarPlayCallbacks()
+            refreshLocalSnapshots()
+            applyVehicleCloudWifiIfAvailable()
+        }
+        .onChange(of: settings.mode) { _, newMode in
+            AppleHaptics.selection()
+            if newMode == .screenMirror {
+                ScreenCastBridge.shared.releaseHostPxcPortsIfNeeded()
+            }
+        }
+        .onChange(of: settings.carPlayRoute) { _, _ in
+            AppleHaptics.selection()
+        }
+        .onChange(of: vehicleWifiSyncKey) { _, _ in
+            applyVehicleCloudWifiIfAvailable()
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            await autoDetectWifiCredentials(forceRefreshCloud: (appState.selectedVehicle?.wifiSsid ?? "").isEmpty)
+            await probeVehicleConnection(allowAutoStart: true)
+            while !Task.isCancelled {
+                refreshLocalSnapshots()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    // MARK: - 顶部状态 Hero
+
+    private var heroStatusHeader: some View {
+        VStack(spacing: 8) {
+            Image(systemName: heroIconName)
+                .font(.system(size: 46, weight: .regular))
+                .foregroundStyle(heroIconColor)
+                .padding(.top, 6)
+
+            Text(heroTitle)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(Color.primary)
+
+            Text(heroSubtitle)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+    }
+
+    private var heroIconName: String {
+        if settings.mode == .carPlay {
+            if carPlayDashboardLinked { return "checkmark.circle.fill" }
+            if carPlayRunning { return "dot.radiowaves.left.and.right" }
+            return "airplayvideo"
+        }
+        if mirrorState == .active { return "checkmark.circle.fill" }
+        if mirrorState == .starting { return "dot.radiowaves.left.and.right" }
+        return "airplayvideo"
+    }
+
+    private var heroIconColor: Color {
+        if settings.mode == .carPlay {
+            if carPlayDashboardLinked { return .green }
+            if carPlayRunning { return .blue }
+            return Color.secondary
+        }
+        if mirrorState == .active { return .green }
+        if mirrorState == .starting { return .blue }
+        return Color.secondary
+    }
+
+    private var heroTitle: String {
+        if settings.mode == .carPlay {
+            if carPlayDashboardLinked { return "CarPlay 投屏中" }
+            if carPlayRunning {
+                return settings.localPreviewOnly ? "本机预览中" : "正在连接 CarPlay…"
+            }
+            return "还没开始"
+        }
+        switch mirrorState {
+        case .active: return "镜像投屏中"
+        case .starting: return "正在启动镜像…"
+        case .paused: return "镜像已暂停"
+        case .failed: return "镜像连接异常"
+        default: return "还没开始"
+        }
+    }
+
+    private var heroSubtitle: String {
+        if settings.mode == .carPlay {
+            if carPlayRunning {
+                return carPlayDetail
+            }
+            return settings.localPreviewOnly
+                ? "当前已开启「本机预览」调试模式，仅拉起手机内 CarPlay 预览"
+                : "点下面的「开始投屏」，仪表上就会出画面"
+        }
+        if mirrorState == .active {
+            return "正在以 \(settings.bitrateTier.mbpsText) Mbps · \(settings.fpsCap) fps 实时推送手机屏幕"
+        }
+        return "点下面的「开始镜像投屏」，把手机任意画面实时推送到仪表"
+    }
+
+    // MARK: - 车机连接卡片
+
+    private var vehicleConnectionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("车机连接")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button {
+                    AppleHaptics.light()
+                    Task { await probeVehicleConnection(allowAutoStart: false) }
+                } label: {
+                    if isProbingDashboard {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("重新检测")
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.accentColor)
                     }
+                }
+                .buttonStyle(.plain)
+                .disabled(isProbingDashboard)
+            }
 
-                    Text(statusDetail)
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(dashboardPortReachable || carPlayDashboardLinked ? Color.green : Color.orange)
+                    .frame(width: 9, height: 9)
+                    .padding(.top, 5)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        carPlayDashboardLinked
+                            ? "仪表 10930 已连接投屏"
+                            : (dashboardPortReachable ? "车机已就绪，可直接投屏" : "现在还连不上车机")
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+
+                    Text(carPlayDashboardLinked ? carPlayDashboardDetail : dashboardProbeDetail)
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
 
-                    if castToDashboard {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(dashboardLinked ? Color.green : Color.orange)
-                                .frame(width: 8, height: 8)
-                            Text(dashboardDetail)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(dashboardLinked ? Color.green : Color.secondary)
-                                .lineLimit(2)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background((dashboardLinked ? Color.green : Color.orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if !ssid.isEmpty {
+                Text("要连的热点：\(ssid)（云端下发）· 密码在下面")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            } else if !currentWifiIp.isEmpty {
+                Text("当前局域网 IP：\(currentWifiIp) · 目标网关 \(dashboardProbeHost)")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 投屏方式 & 投屏路线
+
+    private var projectionModeCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("投屏方式")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+
+                Picker("投屏方式", selection: $settings.mode) {
+                    ForEach(ProjectionSettingsStore.ProjectionMode.allCases) { m in
+                        Text(m.title).tag(m)
                     }
+                }
+                .pickerStyle(.segmented)
 
+                Text(
+                    settings.mode == .carPlay
+                        ? "车机作为 CarPlay 屏幕显示 iPhone 的 CarPlay 会话；导航请使用 CarPlay 内置地图，App 里的离屏导航不走这里。"
+                        : "把手机整个屏幕画面直接镜像投射到 6.2 寸仪表，支持任意 App 与视频；内置帧率节流与稳态码率，避免高速画面拖影。"
+                )
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if settings.mode == .carPlay {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("投屏路线")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+
+                    Picker("投屏路线", selection: $settings.carPlayRoute) {
+                        ForEach(ProjectionSettingsStore.CarPlayVideoRoute.allCases) { r in
+                            Text(r.title).tag(r)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(settings.carPlayRoute.summary)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("仅作用于 CarPlay：决定前台、锁屏与切后台时的画面链路。手机镜像和投屏导航不走这条路。")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary.opacity(0.85))
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 实时预览与启动/停止按钮
+
+    private var projectionActionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if settings.mode == .carPlay {
+                if carPlayRunning {
                     ZStack(alignment: .topTrailing) {
                         if !isCarPlayFullscreen {
                             NativeUIViewHost {
                                 NativeCarPlayDelegate.shared.previewView
                             }
-                            .frame(height: 224)
+                            .frame(height: 214)
                             .background(Color.black)
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         } else {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .fill(Color.black)
-                                .frame(height: 224)
+                                .frame(height: 214)
                                 .overlay(
                                     Text("全屏触控操控中…")
                                         .font(.caption)
@@ -1320,6 +1416,7 @@ struct CarPlayHostView: View {
                         }
 
                         Button {
+                            AppleHaptics.light()
                             isCarPlayFullscreen = true
                         } label: {
                             Label("全屏触控", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -1332,292 +1429,324 @@ struct CarPlayHostView: View {
                         .padding(10)
                     }
 
-                    Text("支持直接在画面内点按/滑动操控 CarPlay；点右上角「全屏触控」可获得无滚动干扰的横屏顺滑触控体验。")
-                        .font(.caption2)
-                        .foregroundStyle(Color.secondary)
-
-                    // 快捷虚拟操控栏（可随时验证 HID 主页/返回/上下/确认/播停/Siri）
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            carPlayQuickControlButton(.home)
-                            carPlayQuickControlButton(.back)
-                            carPlayQuickControlButton(.knobPrevious)
-                            carPlayQuickControlButton(.select)
-                            carPlayQuickControlButton(.knobNext)
-                            carPlayQuickControlButton(.playPause)
-                            carPlayQuickControlButton(.siri)
+                            carPlayQuickButton(.home)
+                            carPlayQuickButton(.back)
+                            carPlayQuickButton(.knobPrevious)
+                            carPlayQuickButton(.select)
+                            carPlayQuickButton(.knobNext)
+                            carPlayQuickButton(.playPause)
+                            carPlayQuickButton(.siri)
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        Button {
-                            AppleHaptics.medium()
-                            let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let cleanPwd = wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !cleanSsid.isEmpty && !cleanPwd.isEmpty {
-                                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: cleanSsid, password: cleanPwd)
-                            }
-                            let dims = resolutionPreset == "1280x720" ? ("1280", "720") : ("1024", "600")
-                            let effectiveCodec = castToDashboard ? "h264" : codec
-                            if castToDashboard && codec != "h264" {
-                                codec = "h264"
-                            }
-                            let ok = NativeCarPlayDelegate.shared.start(options: [
-                                "fps": fps,
-                                "codec": effectiveCodec,
-                                "ssid": cleanSsid,
-                                "password": cleanPwd,
-                                "width": dims.0,
-                                "height": dims.1,
-                                "castToDashboard": castToDashboard ? "true" : "false",
-                            ])
-                            if !ok {
-                                appState.showToast("启动失败：请确认已连接车机或同一局域网 Wi-Fi")
-                            }
-                        } label: {
-                            Label("启动 CarPlay", systemImage: "play.circle.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button(role: .destructive) {
-                            _ = NativeCarPlayDelegate.shared.stop()
-                        } label: {
-                            Label("停止", systemImage: "stop.circle.fill")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    // 实时握手诊断直显条（无需滑到底部即可直接看到 CarPlay 握手卡在哪一步）
-                    if !logs.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("实时握手诊断（最近 5 条）")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.secondary)
-                            ForEach(Array(logs.suffix(5).enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(Color.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-                // AE3 Pro 左车把 6 键物理映射配置卡片（OK + BACK + 四向独立方向键 ▲▼◀▶，非滚轮）
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("AE3 Pro 左车把按键映射")
-                                .font(.headline)
-                            Text("OK / BACK + 四向独立方向键（点击图示可试按）")
-                                .font(.caption2)
-                                .foregroundStyle(Color.secondary)
-                        }
-                        Spacer()
-                        Button("恢复默认") {
-                            keyMap = .defaults
-                            NativeCarPlayDelegate.shared.updateHandlebarKeyMap(keyMap)
-                            appState.showToast("已恢复 AE3 Pro 默认车把按键映射")
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    ae3ProHandlebarDiagram
-
-                    Divider()
-                    handlebarKeyPickerRow("OK 确认键 · 短按", selection: $keyMap.okShort)
-                    handlebarKeyPickerRow("OK 确认键 · 双击", selection: $keyMap.okDouble)
-                    handlebarKeyPickerRow("OK 确认键 · 长按", selection: $keyMap.okLong)
-                    Divider()
-                    handlebarKeyPickerRow("BACK 返回键 · 短按", selection: $keyMap.backShort)
-                    handlebarKeyPickerRow("BACK 返回键 · 长按", selection: $keyMap.backLong)
-                    Divider()
-                    handlebarKeyPickerRow("▲ 上键（支持长按连发）", selection: $keyMap.upAction)
-                    handlebarKeyPickerRow("▼ 下键（支持长按连发）", selection: $keyMap.downAction)
-                    handlebarKeyPickerRow("◀ 左键", selection: $keyMap.leftAction)
-                    handlebarKeyPickerRow("▶ 右键", selection: $keyMap.rightAction)
-                }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .onChange(of: keyMap) { _, newVal in
-                    NativeCarPlayDelegate.shared.updateHandlebarKeyMap(newVal)
-                }
-
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("车机 Wi-Fi 自动识别与投屏编码")
+                    Button(role: .destructive) {
+                        AppleHaptics.medium()
+                        _ = NativeCarPlayDelegate.shared.stop()
+                        refreshLocalSnapshots()
+                    } label: {
+                        Label("停止投屏", systemImage: "stop.circle.fill")
                             .font(.headline)
-                        Spacer()
-                        Button {
-                            Task { await autoDetectWifiCredentials(forceRefreshCloud: true) }
-                        } label: {
-                            Label(isDetectingWifi ? "识别中…" : "重新识别", systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isDetectingWifi)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
                     }
-
-                    Toggle("同时投屏到极核仪表（自动 10930 握手 + 车把控制）", isOn: $castToDashboard)
-                        .font(.subheadline)
-
-                    // 自动识别状态提示条
-                    HStack(spacing: 8) {
-                        Image(systemName: !ssid.isEmpty && !wifiPassword.isEmpty ? "checkmark.circle.fill" : "wifi.exclamationmark")
-                            .foregroundStyle(!ssid.isEmpty && !wifiPassword.isEmpty ? .green : .orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(
-                                detectedSourceText.isEmpty
-                                    ? (!ssid.isEmpty ? "已识别车机 Wi-Fi：\(ssid)" : "暂未读取到车机 Wi-Fi 名称与密码")
-                                    : detectedSourceText
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.primary)
-                            HStack(spacing: 8) {
-                                if !currentSystemWifiSsid.isEmpty {
-                                    Text("当前手机 Wi-Fi：\(currentSystemWifiSsid)")
-                                }
-                                if !currentWifiIp.isEmpty {
-                                    Text("IP：\(currentWifiIp)")
-                                }
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
-                        }
-                        Spacer(minLength: 0)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                } else {
+                    Button {
+                        AppleHaptics.medium()
+                        startCarPlaySession()
+                    } label: {
+                        Label(
+                            settings.localPreviewOnly ? "开始本机预览（不连仪表）" : "开始投屏",
+                            systemImage: "play.circle.fill"
+                        )
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
-                    .padding(10)
-                    .background((!ssid.isEmpty && !wifiPassword.isEmpty ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                    Picker("仪表画幅", selection: $resolutionPreset) {
-                        Text("1024×600 极核满屏").tag("1024x600")
-                        Text("1280×720 高清宽屏").tag("1280x720")
-                    }
-                    .pickerStyle(.segmented)
-
-                    Picker("帧率上限", selection: $fps) {
-                        Text("30 FPS").tag("30")
-                        Text("60 FPS").tag("60")
-                    }
-                    .pickerStyle(.segmented)
-
-                    Picker("视频编码", selection: $codec) {
-                        Text("H.264（仪表投屏必选）").tag("h264")
-                        Text("H.265 / HEVC").tag("h265")
-                    }
-                    .pickerStyle(.segmented)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("车机 Wi-Fi 名称 (SSID)").font(.caption2).foregroundStyle(Color.secondary)
-                        TextField("自动识别或手动输入车机 Wi-Fi 名称", text: $ssid)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                            .padding(10)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("车机 Wi-Fi 密码").font(.caption2).foregroundStyle(Color.secondary)
-                        HStack(spacing: 8) {
-                            Group {
-                                if showPasswordPlain {
-                                    TextField("自动识别或手动输入车机 Wi-Fi 密码", text: $wifiPassword)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled(true)
-                                } else {
-                                    SecureField("自动识别或手动输入车机 Wi-Fi 密码", text: $wifiPassword)
-                                }
-                            }
-                            Button {
-                                showPasswordPlain.toggle()
-                            } label: {
-                                Image(systemName: showPasswordPlain ? "eye.slash" : "eye")
-                                    .foregroundStyle(Color.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(10)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button {
-                            joinVehicleHotspot(
-                                ssid: ssid.trimmingCharacters(in: .whitespacesAndNewlines),
-                                password: wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-                            )
-                        } label: {
-                            Label("一键连接车机 Wi-Fi（\(ssid)）", systemImage: "wifi")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                if !logs.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("CarPlay 与极核投屏日志").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
-                        ForEach(Array(logs.suffix(12).enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.system(.caption2, design: .monospaced)).foregroundStyle(Color.secondary)
-                        }
+            } else {
+                if mirrorHasFrame {
+                    NativeUIViewHost {
+                        ScreenCastBridge.shared.makePreviewView()
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .frame(height: 196)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
-            }
-            .padding(16)
-        }
-        .background(Color(.systemGroupedBackground))
-        .appleScrollEdgeHaptics()
-        .navigationTitle("Apple CarPlay")
-        .navigationBarTitleDisplayMode(.inline)
-        .fullScreenCover(isPresented: $isCarPlayFullscreen) {
-            CarPlayFullscreenTouchView(isPresented: $isCarPlayFullscreen)
-        }
-        .onAppear {
-            dashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
-            NativeCarPlayDelegate.shared.onState = { phase, msg in
-                DispatchQueue.main.async {
-                    phaseText = phase
-                    statusDetail = msg
+
+                NativeUIViewHost {
+                    ScreenCastBridge.shared.makePickerView()
                 }
-            }
-            NativeCarPlayDelegate.shared.onDashboardState = { linked, detail in
-                DispatchQueue.main.async {
-                    dashboardLinked = linked
-                    dashboardDetail = detail
-                }
-            }
-            NativeCarPlayDelegate.shared.onLog = { line in
-                DispatchQueue.main.async {
-                    logs.append(line)
-                    if logs.count > 40 { logs.removeFirst(logs.count - 40) }
+                .frame(height: 52)
+
+                if mirrorState == .active || mirrorState == .starting || mirrorState == .paused {
+                    Button(role: .destructive) {
+                        AppleHaptics.medium()
+                        _ = ScreenCastBridge.shared.stop()
+                        refreshLocalSnapshots()
+                    } label: {
+                        Label("停止镜像投屏", systemImage: "stop.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
-        .task {
-            try? await Task.sleep(nanoseconds: 220_000_000)
-            await autoDetectWifiCredentials(forceRefreshCloud: (appState.selectedVehicle?.wifiSsid ?? "").isEmpty)
-        }
-        .onChange(of: vehicleWifiSyncKey) { _, _ in
-            applyVehicleCloudWifiIfAvailable()
-        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    private func carPlayQuickControlButton(_ control: CarPlayControl) -> some View {
+    // MARK: - 画质 & CarPlay 高级设置入口
+
+    private var quickSettingsCard: some View {
+        VStack(spacing: 0) {
+            NavigationLink(value: NativeRoute.projectionQuality) {
+                HStack(spacing: 12) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("画质")
+                            .font(.body)
+                            .foregroundStyle(Color.primary)
+                        Text("投屏与导航共用码率与帧率上限")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Text("\(settings.bitrateTier.title) · \(settings.bitrateTier.mbpsText)M · \(settings.fpsCap)fps")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondary.opacity(0.6))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+            }
+            .buttonStyle(.plain)
+
+            Divider().padding(.leading, 58)
+
+            NavigationLink(value: NativeRoute.carPlaySettings) {
+                HStack(spacing: 12) {
+                    Image(systemName: "car.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Color.indigo, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CarPlay 设置")
+                            .font(.body)
+                            .foregroundStyle(Color.primary)
+                        Text("自动投屏 · AE3 Pro 车把按键 · 画面缓冲自适应")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Text(settings.adaptiveBufferEnabled ? "自适应 \(settings.adaptedBufferDepth) 帧" : "固定 \(settings.adaptedBufferDepth) 帧")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondary.opacity(0.6))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+            }
+            .buttonStyle(.plain)
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 车机热点卡片
+
+    private var vehicleHotspotCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("车机热点")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                if !currentSystemWifiSsid.isEmpty {
+                    Text("当前 Wi-Fi：\(currentSystemWifiSsid)")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+
+            // Wi-Fi 名称行（点击复制）
+            Button {
+                guard !ssid.isEmpty else { return }
+                AppleHaptics.light()
+                UIPasteboard.general.string = ssid
+                appState.showToast("已复制热点名称：\(ssid)")
+            } label: {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Wi-Fi 名称")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                        Text(ssid.isEmpty ? "暂未获取到热点名称" : ssid)
+                            .font(.title3.weight(.bold).monospaced())
+                            .foregroundStyle(Color.primary)
+                    }
+                    Spacer()
+                    Text("点一下复制")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+
+            // 密码行（点击复制）
+            HStack(alignment: .center, spacing: 8) {
+                Button {
+                    guard !wifiPassword.isEmpty else { return }
+                    AppleHaptics.light()
+                    UIPasteboard.general.string = wifiPassword
+                    appState.showToast("已复制热点密码")
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("密码")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                        Text(
+                            wifiPassword.isEmpty
+                                ? "暂未获取到密码"
+                                : (showPasswordPlain ? wifiPassword : String(repeating: "•", count: max(6, wifiPassword.count)))
+                        )
+                        .font(.title3.weight(.bold).monospaced())
+                        .foregroundStyle(Color.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    showPasswordPlain.toggle()
+                } label: {
+                    Image(systemName: showPasswordPlain ? "eye.slash" : "eye")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Text("车机重启后可能变")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+
+            HStack(spacing: 10) {
+                if !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        AppleHaptics.light()
+                        joinVehicleHotspot(
+                            ssid: ssid.trimmingCharacters(in: .whitespacesAndNewlines),
+                            password: wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                    } label: {
+                        Label("一键连热点", systemImage: "wifi")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Button {
+                    AppleHaptics.light()
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                } label: {
+                    Label("打开无线局域网", systemImage: "gear")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 折叠诊断日志与手动热点编辑
+
+    private var advancedDiagnosticsCard: some View {
+        DisclosureGroup(isExpanded: $showAdvancedAndLogs) {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("手动输入或覆盖车机 Wi-Fi 名称", text: $ssid)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .padding(10)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+
+                TextField("手动输入或覆盖车机 Wi-Fi 密码", text: $wifiPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .padding(10)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+
+                HStack(spacing: 10) {
+                    Button("保存热点凭证") {
+                        let s = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let p = wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty && !p.isEmpty {
+                            _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: s, password: p)
+                            appState.showToast("已保存热点凭证到钥匙串")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("刷新云端热点") {
+                        Task { await autoDetectWifiCredentials(forceRefreshCloud: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                let activeLogs = settings.mode == .carPlay ? carPlayLogs : mirrorLogs
+                if !activeLogs.isEmpty {
+                    Divider()
+                    Text(settings.mode == .carPlay ? "CarPlay 握手与推流日志（最近 12 条）" : "镜像投屏实时日志（最近 12 条）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                    ForEach(Array(activeLogs.suffix(12).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.top, 10)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal")
+                    .foregroundStyle(Color.secondary)
+                Text("手动热点配置与实时诊断日志")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 操作与状态同步
+
+    private func carPlayQuickButton(_ control: CarPlayControl) -> some View {
         Button {
             AppleHaptics.rigid()
             NativeCarPlayDelegate.shared.press(control)
@@ -1636,9 +1765,538 @@ struct CarPlayHostView: View {
         .buttonStyle(.plain)
     }
 
+    private func startCarPlaySession() {
+        let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPwd = wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSsid.isEmpty && !cleanPwd.isEmpty {
+            _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: cleanSsid, password: cleanPwd)
+        }
+        let ok = NativeCarPlayDelegate.shared.start(options: [
+            "fps": "\(max(30, settings.fpsCap))",
+            "codec": "h264",
+            "ssid": cleanSsid,
+            "password": cleanPwd,
+            "width": "1024",
+            "height": "600",
+            "castToDashboard": settings.localPreviewOnly ? "false" : "true",
+        ])
+        refreshLocalSnapshots()
+        if !ok {
+            appState.showToast("启动失败：请检查热点连接或证书配置")
+        }
+    }
+
+    private func syncCarPlayCallbacks() {
+        NativeCarPlayDelegate.shared.onState = { phase, msg in
+            DispatchQueue.main.async {
+                carPlayPhase = phase
+                carPlayDetail = msg
+                carPlayRunning = NativeCarPlayDelegate.shared.isRunning
+            }
+        }
+        NativeCarPlayDelegate.shared.onDashboardState = { linked, detail in
+            DispatchQueue.main.async {
+                carPlayDashboardLinked = linked
+                carPlayDashboardDetail = detail
+            }
+        }
+        NativeCarPlayDelegate.shared.onLog = { line in
+            DispatchQueue.main.async {
+                carPlayLogs.append(line)
+                if carPlayLogs.count > 40 { carPlayLogs.removeFirst(carPlayLogs.count - 40) }
+            }
+        }
+    }
+
+    private func refreshLocalSnapshots() {
+        carPlayPhase = NativeCarPlayDelegate.shared.currentPhaseRaw
+        carPlayDetail = NativeCarPlayDelegate.shared.currentStatusDetail
+        carPlayRunning = NativeCarPlayDelegate.shared.isRunning
+        carPlayDashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
+        mirrorState = ScreenCastBridge.shared.status()
+        mirrorHasFrame = ScreenCastBridge.shared.hasPreviewFrame()
+        mirrorLogs = ScreenCastBridge.shared.recentBroadcastLogs()
+        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+    }
+
+    private func probeVehicleConnection(allowAutoStart: Bool) async {
+        guard !isProbingDashboard else { return }
+        isProbingDashboard = true
+        let res = await ZeehoCastNetHelper.probeDashboardPort10930(overrideIP: nil)
+        dashboardPortReachable = res.reachable
+        dashboardProbeHost = res.host
+        dashboardProbeDetail = res.detail
+        isProbingDashboard = false
+
+        if allowAutoStart && res.reachable && settings.autoStartOnVehicleWifi
+            && settings.mode == .carPlay && !NativeCarPlayDelegate.shared.isRunning
+            && !hasTriggeredAutoStart {
+            hasTriggeredAutoStart = true
+            startCarPlaySession()
+            appState.showToast("已检测到车机在线，自动开始 CarPlay 投屏")
+        }
+    }
+
+    private func applyVehicleCloudWifiIfAvailable() {
+        guard let v = appState.selectedVehicle else { return }
+        if let vSsid = v.wifiSsid, !vSsid.isEmpty {
+            ssid = vSsid
+            if let vPwd = v.wifiPassword, !vPwd.isEmpty {
+                wifiPassword = vPwd
+                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: vSsid, password: vPwd)
+            } else {
+                let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: vSsid)
+                if !saved.isEmpty {
+                    wifiPassword = saved
+                }
+            }
+        }
+    }
+
+    private func autoDetectWifiCredentials(forceRefreshCloud: Bool) async {
+        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+        if forceRefreshCloud {
+            await appState.refreshCurrentVehicleDetail(silent: true)
+        }
+        applyVehicleCloudWifiIfAvailable()
+        let sysSsid = await fetchCurrentSystemWifiSsid()
+        currentSystemWifiSsid = sysSsid
+        if ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sysSsid.isEmpty {
+            ssid = sysSsid
+            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: sysSsid)
+            if !saved.isEmpty {
+                wifiPassword = saved
+            }
+        } else if !ssid.isEmpty && wifiPassword.isEmpty {
+            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: ssid)
+            if !saved.isEmpty {
+                wifiPassword = saved
+            }
+        }
+    }
+
+    private func fetchCurrentSystemWifiSsid() async -> String {
+        await withCheckedContinuation { cont in
+            NEHotspotNetwork.fetchCurrent { network in
+                cont.resume(returning: network?.ssid ?? "")
+            }
+        }
+    }
+
+    private func joinVehicleHotspot(ssid: String, password: String) {
+        let config = password.isEmpty
+            ? NEHotspotConfiguration(ssid: ssid)
+            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        config.joinOnce = false
+        NEHotspotConfigurationManager.shared.apply(config) { err in
+            DispatchQueue.main.async {
+                if let err {
+                    let ns = err as NSError
+                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        appState.showToast("手机已连接到车机热点：\(ssid)")
+                        currentSystemWifiSsid = ssid
+                        Task { await probeVehicleConnection(allowAutoStart: false) }
+                    } else {
+                        appState.showToast("连接车机热点提示：\(err.localizedDescription)")
+                    }
+                } else {
+                    appState.showToast("已连接到车机热点：\(ssid)")
+                    currentSystemWifiSsid = ssid
+                    Task { await probeVehicleConnection(allowAutoStart: false) }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 2B. 统一画质设置页（CarPlay 重编码 · 手机镜像 · 投屏导航共用 5 档码率与 20~60 fps 帧率上限）
+
+struct ProjectionQualitySettingsView: View {
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+
+    private var bitrateIndexBinding: Binding<Double> {
+        Binding(
+            get: { Double(settings.bitrateTier.rawValue) },
+            set: { val in
+                let idx = max(0, min(ProjectionSettingsStore.BitrateTier.allCases.count - 1, Int(val.rounded())))
+                if let tier = ProjectionSettingsStore.BitrateTier(rawValue: idx), tier != settings.bitrateTier {
+                    AppleHaptics.selection()
+                    settings.bitrateTier = tier
+                }
+            }
+        )
+    }
+
+    private var fpsIndexBinding: Binding<Double> {
+        Binding(
+            get: {
+                Double(ProjectionSettingsStore.supportedFpsCaps.firstIndex(of: settings.fpsCap) ?? 2)
+            },
+            set: { val in
+                let arr = ProjectionSettingsStore.supportedFpsCaps
+                let idx = max(0, min(arr.count - 1, Int(val.rounded())))
+                let target = arr[idx]
+                if target != settings.fpsCap {
+                    AppleHaptics.selection()
+                    settings.fpsCap = target
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                bitrateControlCard
+                fpsCapControlCard
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
+        .navigationTitle("画质")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var bitrateControlCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(settings.bitrateTier.mbpsText)
+                        .font(.system(size: 46, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                    Text("Mbps")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Text(settings.bitrateTier.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+            }
+
+            Text(settings.bitrateTier.note)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+
+            Slider(value: bitrateIndexBinding, in: 0...4, step: 1)
+                .tint(Color.accentColor)
+
+            HStack {
+                ForEach(ProjectionSettingsStore.BitrateTier.allCases) { tier in
+                    Button {
+                        AppleHaptics.selection()
+                        settings.bitrateTier = tier
+                    } label: {
+                        Text(tier.title)
+                            .font(.caption.weight(settings.bitrateTier == tier ? .bold : .regular))
+                            .foregroundStyle(settings.bitrateTier == tier ? Color.primary : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("每像素每帧")
+                        .font(.subheadline.weight(.medium))
+                    Text(bppQualityDescription)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Text(String(format: "%.3f bit", settings.bitsPerPixelPerFrame))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+            }
+
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("相对实测基准")
+                        .font(.subheadline.weight(.medium))
+                    Text("1.75 Mbps 为车机硬解稳态基准码率")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Text(String(format: "%.1f×", settings.relativeToBaseline))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("影响哪几路")
+                    .font(.subheadline.weight(.medium))
+                Text("CarPlay 重编码、手机镜像与投屏导航共用这一档。若 CarPlay 选「自动」且锁屏时自动改走直通，锁屏期间码流由 iPhone 原生控制，此处滑块仅在重编码期间生效。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var fpsCapControlCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("帧率上限")
+                    .font(.headline)
+                Spacer()
+                Text("\(settings.fpsCap) fps")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(Color.primary)
+            }
+
+            Slider(value: fpsIndexBinding, in: 0...5, step: 1)
+                .tint(Color.accentColor)
+
+            HStack {
+                ForEach(ProjectionSettingsStore.supportedFpsCaps, id: \.self) { fps in
+                    Button {
+                        AppleHaptics.selection()
+                        settings.fpsCap = fps
+                    } label: {
+                        Text("\(fps)")
+                            .font(.caption.monospacedDigit().weight(settings.fpsCap == fps ? .bold : .regular))
+                            .foregroundStyle(settings.fpsCap == fps ? Color.primary : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("手机镜像、CarPlay 重编码与投屏导航共用这个上限。")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.primary)
+
+                Text("30 fps 是默认推荐档，兼顾丝滑度与车机硬解稳态。往下调（20 / 25 fps）更省电，同等码率下每帧分配到的比特更多，静止界面文字更锐利；往上调（40~60 fps）若仪表出现拖影、花屏或发热加重，退回 30 fps 即可。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("低于 30 fps 时，CarPlay 协议仍按 30 fps 与 iPhone 协商，由推流桥接侧按设定上限节流发送，避免协商失败。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("改完后重新点击一次「开始投屏」即写入编码器生效。")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var bppQualityDescription: String {
+        let bpp = settings.bitsPerPixelPerFrame
+        if bpp < 0.075 { return "省电压缩档，快速画面可能略有压缩痕迹" }
+        if bpp < 0.125 { return "车机标准清晰度，文字清楚、帧率稳定" }
+        if bpp < 0.185 { return "高清锐利，小字与地图路名清晰易读" }
+        return "极高比特密度，画质细腻，需良好 Wi-Fi 信号"
+    }
+}
+
+// MARK: - 2C. CarPlay 高级设置页（上车自动投屏 · AE3 Pro 车把按键 · 画面缓冲自适应 · 本机预览）
+
+struct CarPlayAdvancedSettingsView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var settings = ProjectionSettingsStore.shared
+    @State private var keyMap = ZeehoHandlebarKeyMap.load()
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                autoStartCard
+                handlebarSectionCard
+                adaptiveBufferCard
+                localPreviewDebugCard
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
+        .navigationTitle("CarPlay 设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: keyMap) { _, newVal in
+            NativeCarPlayDelegate.shared.updateHandlebarKeyMap(newVal)
+        }
+    }
+
+    private var autoStartCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("自动")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.secondary)
+
+            Toggle(isOn: $settings.autoStartOnVehicleWifi) {
+                HStack(spacing: 12) {
+                    Image(systemName: "wifi.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("上车自动投屏")
+                            .font(.body.weight(.medium))
+                        Text("手机连上车机热点且 10930 在线时，打开投屏页自动拉起")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var handlebarSectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("车把按键")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Text("AE3 Pro")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                    .foregroundStyle(Color.secondary)
+            }
+
+            Picker("车把按键模式", selection: $settings.handlebarMode) {
+                ForEach(ProjectionSettingsStore.CarPlayHandlebarMode.allCases) { m in
+                    Text(m.title).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: settings.handlebarMode) { _, _ in
+                AppleHaptics.selection()
+            }
+
+            Text(settings.handlebarMode.summary)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+
+            if settings.handlebarMode == .carPlay {
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AE3 Pro 左车把 6 键自定义映射")
+                            .font(.subheadline.weight(.semibold))
+                        Text("OK / BACK + 四向独立方向键 ▲▼◀▶（点击图示可试按）")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Button("恢复默认") {
+                        AppleHaptics.light()
+                        keyMap = .defaults
+                        NativeCarPlayDelegate.shared.updateHandlebarKeyMap(keyMap)
+                        appState.showToast("已恢复 AE3 Pro 默认车把按键映射")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                ae3ProHandlebarDiagram
+
+                Divider()
+                handlebarKeyPickerRow("OK 确认键 · 短按", selection: $keyMap.okShort)
+                handlebarKeyPickerRow("OK 确认键 · 双击", selection: $keyMap.okDouble)
+                handlebarKeyPickerRow("OK 确认键 · 长按", selection: $keyMap.okLong)
+                Divider()
+                handlebarKeyPickerRow("BACK 返回键 · 短按", selection: $keyMap.backShort)
+                handlebarKeyPickerRow("BACK 返回键 · 长按", selection: $keyMap.backLong)
+                Divider()
+                handlebarKeyPickerRow("▲ 上键（支持长按连发）", selection: $keyMap.upAction)
+                handlebarKeyPickerRow("▼ 下键（支持长按连发）", selection: $keyMap.downAction)
+                handlebarKeyPickerRow("◀ 左键", selection: $keyMap.leftAction)
+                handlebarKeyPickerRow("▶ 右键", selection: $keyMap.rightAction)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var adaptiveBufferCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("画面缓冲")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.secondary)
+
+            Toggle(isOn: $settings.adaptiveBufferEnabled) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "rectangle.stack.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.blue)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("自适应")
+                            .font(.body.weight(.medium))
+                        Text("锁屏或网络波动引起跳帧、花屏时自动加深缓冲深度，当前场次立刻生效；整场稳定后逐步收窄，学到的深度长期记住。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text("已适配 \(settings.adaptedBufferDepth) 帧 · 学过 \(settings.learnedSessions) 场")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Button("重置学到的深度") {
+                    AppleHaptics.light()
+                    settings.resetAdaptiveBuffer()
+                    appState.showToast("已重置画面缓冲深度为默认 12 帧")
+                }
+                .font(.caption.weight(.semibold))
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var localPreviewDebugCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("调试")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.secondary)
+
+            Toggle(isOn: $settings.localPreviewOnly) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "iphone.radiowaves.left.and.right")
+                        .font(.title3)
+                        .foregroundStyle(Color.orange)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("本机预览")
+                            .font(.body.weight(.medium))
+                        Text("只拉起「iPhone → 手机预览」这半段，不连接仪表、不判断车机网段；测完请关掉。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
     private var ae3ProHandlebarDiagram: some View {
         HStack(spacing: 14) {
-            // 左侧纵排独立键：OK（上）/ BACK（下）
             VStack(spacing: 10) {
                 ae3ProDiagramKeyButton(
                     keyTitle: "OK",
@@ -1655,7 +2313,6 @@ struct CarPlayHostView: View {
             }
             .frame(width: 82)
 
-            // 右侧四向独立方向键（▲ ▼ ◀ ▶）
             VStack(spacing: 8) {
                 ae3ProDiagramKeyButton(
                     keyTitle: "▲",
@@ -1738,93 +2395,6 @@ struct CarPlayHostView: View {
                 }
             }
             .labelsHidden()
-        }
-    }
-
-    private func applyVehicleCloudWifiIfAvailable() {
-        guard let v = appState.selectedVehicle else { return }
-        if let vSsid = v.wifiSsid, !vSsid.isEmpty {
-            ssid = vSsid
-            if let vPwd = v.wifiPassword, !vPwd.isEmpty {
-                wifiPassword = vPwd
-                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: vSsid, password: vPwd)
-                detectedSourceText = "已从车机云端配置自动识别 Wi-Fi 名称与密码"
-            } else {
-                let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: vSsid)
-                if !saved.isEmpty {
-                    wifiPassword = saved
-                    detectedSourceText = "已识别车机 Wi-Fi 并从钥匙串自动填充密码"
-                } else {
-                    detectedSourceText = "已识别车机 Wi-Fi 名称（请核对或补填密码）"
-                }
-            }
-        }
-    }
-
-    private func autoDetectWifiCredentials(forceRefreshCloud: Bool) async {
-        isDetectingWifi = true
-        defer { isDetectingWifi = false }
-
-        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
-
-        // 1. 优先从极核云端 vehicleHomePageV2.wifiAddress 解码车机热点名称与密码
-        if forceRefreshCloud {
-            await appState.refreshCurrentVehicleDetail(silent: true)
-        }
-        applyVehicleCloudWifiIfAvailable()
-
-        // 2. 同时向 iOS 系统查询当前已连接的 Wi-Fi SSID（需开启定位或热点权限）
-        let sysSsid = await fetchCurrentSystemWifiSsid()
-        currentSystemWifiSsid = sysSsid
-
-        // 若云端未返回车机 SSID，则自动回填当前系统已连 Wi-Fi 及钥匙串里保存过的密码
-        if ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sysSsid.isEmpty {
-            ssid = sysSsid
-            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: sysSsid)
-            if !saved.isEmpty {
-                wifiPassword = saved
-                detectedSourceText = "已自动识别当前 Wi-Fi 并填充已存密码"
-            } else {
-                detectedSourceText = "已识别当前手机 Wi-Fi：\(sysSsid)（首次需填密码并自动保存）"
-            }
-        } else if !ssid.isEmpty && wifiPassword.isEmpty {
-            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: ssid)
-            if !saved.isEmpty {
-                wifiPassword = saved
-            }
-        }
-    }
-
-    private func fetchCurrentSystemWifiSsid() async -> String {
-        await withCheckedContinuation { cont in
-            NEHotspotNetwork.fetchCurrent { network in
-                cont.resume(returning: network?.ssid ?? "")
-            }
-        }
-    }
-
-    private func joinVehicleHotspot(ssid: String, password: String) {
-        let config = password.isEmpty
-            ? NEHotspotConfiguration(ssid: ssid)
-            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
-        config.joinOnce = false
-        NEHotspotConfigurationManager.shared.apply(config) { err in
-            DispatchQueue.main.async {
-                if let err {
-                    let ns = err as NSError
-                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
-                        appState.showToast("手机已连接到车机 Wi-Fi：\(ssid)")
-                        currentSystemWifiSsid = ssid
-                        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
-                    } else {
-                        appState.showToast("连接车机 Wi-Fi 提示：\(err.localizedDescription)")
-                    }
-                } else {
-                    appState.showToast("已连接到车机 Wi-Fi：\(ssid)")
-                    currentSystemWifiSsid = ssid
-                    currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
-                }
-            }
         }
     }
 }
