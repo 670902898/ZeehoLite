@@ -149,11 +149,16 @@ final class NativeAppState: ObservableObject {
         return .system
     }() {
         didSet {
+            guard oldValue != appearanceMode else { return }
             UserDefaults.standard.set(appearanceMode.rawValue, forKey: "zeehocoui.native.appearance_mode.v1")
-            applyAppearanceModeToWindows()
-            synchronizeWidgetsAndLiveActivity()
+            // 推迟至下一帧以柔和溶解过渡切换外观，避免与按钮高亮动画抢帧；小组件/灵动岛同步异步防抖，杜绝点击掉帧
+            DispatchQueue.main.async { [weak self] in
+                self?.applyAppearanceModeToWindows(animated: true)
+            }
+            scheduleAppearanceWidgetSync()
         }
     }
+    private var appearanceWidgetSyncTask: Task<Void, Never>?
 
     @Published var rearTireSpec: RearTireSpecOption = {
         let raw = UserDefaults.standard.string(forKey: "zeehocoui.native.rear_tire.v1") ?? RearTireSpecOption.stock90_90_10.rawValue
@@ -281,17 +286,42 @@ final class NativeAppState: ObservableObject {
         }
     }
 
-    /// 将外观模式同步至 UIKit Window 层，确保原生 TabBar、导航栏、Alert 与系统弹窗一并跟随切换
-    func applyAppearanceModeToWindows() {
+    /// 将外观模式同步至 UIKit Window 层（唯一真源），统一驱动原生 TabBar、导航栏、SwiftUI 视图、Alert 与系统弹窗平滑过渡
+    func applyAppearanceModeToWindows(animated: Bool = false) {
         let style = appearanceMode.uiInterfaceStyle
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows {
-                if window.overrideUserInterfaceStyle != style {
+                guard window.overrideUserInterfaceStyle != style else { continue }
+                if animated {
+                    UIView.transition(
+                        with: window,
+                        duration: 0.18,
+                        options: [.transitionCrossDissolve, .allowUserInteraction]
+                    ) {
+                        window.overrideUserInterfaceStyle = style
+                    }
+                } else {
                     window.overrideUserInterfaceStyle = style
                 }
             }
         }
+    }
+
+    private func scheduleAppearanceWidgetSync() {
+        appearanceWidgetSyncTask?.cancel()
+        appearanceWidgetSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            self?.synchronizeWidgetsAndLiveActivity()
+        }
+    }
+
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
     }
 
     // MARK: - 实时融合续航 / 电量 / 充电时间计算属性
@@ -548,6 +578,10 @@ final class NativeAppState: ObservableObject {
                     errorBanner = "\(acc.displayTitle) 登录已过期，请在设置中重新登录"
                 }
             } catch {
+                // 下拉松手或切页触发的任务取消属于正常行为，绝不弹出 CancellationError 报错横幅
+                if Self.isCancellationError(error) {
+                    continue
+                }
                 if !silent {
                     errorBanner = error.localizedDescription
                 }

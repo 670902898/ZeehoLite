@@ -84,6 +84,7 @@ struct ParametersTabView: View {
             .padding(.bottom, 36)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle("车辆参数")
         .task {
             if appState.vehicleSettingsMap.isEmpty || !appState.vehicleCapabilities.hasLoaded {

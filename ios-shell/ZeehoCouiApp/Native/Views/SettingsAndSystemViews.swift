@@ -34,12 +34,35 @@ struct SettingsTabView: View {
                         }
                     }
 
-                    Picker("外观模式", selection: $appState.appearanceMode) {
+                    // 纯 SwiftUI 零掉帧外观模式三段胶囊按钮（规避 iOS 26/27 UISegmentedControl 切换深浅色时文字重影与掉帧）
+                    HStack(spacing: 4) {
                         ForEach(AppAppearanceMode.allCases) { mode in
-                            Text(mode.shortTitle).tag(mode)
+                            let selected = appState.appearanceMode == mode
+                            Button {
+                                guard !selected else { return }
+                                AppleHaptics.selection()
+                                appState.appearanceMode = mode
+                            } label: {
+                                Text(mode.shortTitle)
+                                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Group {
+                                            if selected {
+                                                Capsule(style: .continuous)
+                                                    .fill(Color(.systemBackground))
+                                                    .shadow(color: Color.black.opacity(0.08), radius: 3, y: 1)
+                                            }
+                                        }
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .padding(3)
+                    .background(Color(.tertiarySystemFill), in: Capsule(style: .continuous))
                 }
                 .padding(.vertical, 4)
             } header: {
@@ -78,6 +101,7 @@ struct SettingsTabView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .appleScrollEdgeHaptics()
         .navigationTitle("设置")
         .toolbarColorScheme(appState.appearanceMode.colorScheme, for: .navigationBar)
         .toolbarBackground(.automatic, for: .navigationBar)
@@ -1240,6 +1264,7 @@ struct MessageCenterView: View {
             }
         }
         .navigationTitle("消息中心")
+        .appleScrollEdgeHaptics()
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu("操作") {

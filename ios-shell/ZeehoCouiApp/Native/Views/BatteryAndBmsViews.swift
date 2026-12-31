@@ -26,6 +26,7 @@ struct BmsHubAndDetailView: View {
             .padding(.bottom, 40)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle(bmsManager.connectedDeviceName ?? "电池 BMS")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -687,6 +688,7 @@ struct BatteryParametersAndLedgerView: View {
             .padding(.bottom, 40)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle("电池参数")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

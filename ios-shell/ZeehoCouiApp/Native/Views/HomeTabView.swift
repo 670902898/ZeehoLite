@@ -72,6 +72,7 @@ struct HomeTabView: View {
             .padding(.bottom, 32)
         }
         .background(homeBackgroundLayer)
+        .appleScrollEdgeHaptics()
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             if installedMapApps.isEmpty {
@@ -84,26 +85,8 @@ struct HomeTabView: View {
         }
         .refreshable {
             AppleHaptics.light()
-            await appState.refreshAll(silent: false)
-        }
-        // 使用 Apple 标准居中 Alert 替代 confirmationDialog，彻底杜绝 iOS 26/27 液态玻璃弹窗指向偏移到底部地图的问题
-        .alert(
-            "确认执行 4G 远程控车？",
-            isPresented: Binding(get: { pendingControlAction != nil }, set: { if !$0 { pendingControlAction = nil } })
-        ) {
-            Button("取消", role: .cancel) {
-                AppleHaptics.light()
-                pendingControlAction = nil
-            }
-            if let act = pendingControlAction {
-                Button(act.rawValue, role: (act == .unlock || act == .openSeat) ? .destructive : nil) {
-                    AppleHaptics.rigid()
-                    pendingControlAction = nil
-                    Task { await appState.executeRemoteControl(act) }
-                }
-            }
-        } message: {
-            Text("即将通过 4G 云端向 \(appState.selectedVehicle?.name ?? "当前车辆") 发送「\(pendingControlAction?.rawValue ?? "")」指令。")
+            // 使用独立 Task 执行刷新，避免下拉松手触发 SwiftUI 取消导致 CancellationError
+            await Task { await appState.refreshAll(silent: false) }.value
         }
     }
 
@@ -318,32 +301,38 @@ struct HomeTabView: View {
             controlButton(
                 title: vehicle.isLocked ? "远程开锁" : "远程关锁",
                 icon: vehicle.isLocked ? "lock.open.fill" : "lock.fill",
-                tint: vehicle.isLocked ? .blue : .orange
-            ) {
-                AppleHaptics.medium()
-                pendingControlAction = lockAction
-            }
+                tint: vehicle.isLocked ? .blue : .orange,
+                controlAction: lockAction
+            )
 
-            controlButton(title: "开坐垫", icon: "archivebox.fill", tint: .indigo) {
-                AppleHaptics.medium()
-                pendingControlAction = .openSeat
-            }
+            controlButton(title: "开坐垫", icon: "archivebox.fill", tint: .indigo, controlAction: .openSeat)
 
-            controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan) {
-                AppleHaptics.medium()
-                pendingControlAction = .findFlash
-            }
+            controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan, controlAction: .findFlash)
 
-            controlButton(title: "鸣笛寻车", icon: "speaker.wave.3.fill", tint: .teal) {
-                AppleHaptics.medium()
-                pendingControlAction = .findHorn
-            }
+            controlButton(title: "鸣笛寻车", icon: "speaker.wave.3.fill", tint: .teal, controlAction: .findHorn)
         }
         .disabled(appState.isControlling)
     }
 
-    private func controlButton(title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    /// 将 confirmationDialog 直接绑定到对应控车按钮自身，使 iOS 26/27 液态玻璃二次确认气泡精准弹出在被点击按钮正下方
+    private func controlButton(
+        title: String,
+        icon: String,
+        tint: Color,
+        controlAction: ZeehoCloudClient.RemoteControlAction
+    ) -> some View {
+        let isPresented = Binding<Bool>(
+            get: { pendingControlAction == controlAction },
+            set: { show in
+                if !show && pendingControlAction == controlAction {
+                    pendingControlAction = nil
+                }
+            }
+        )
+        return Button {
+            AppleHaptics.medium()
+            pendingControlAction = controlAction
+        } label: {
             VStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 20, weight: .semibold))
@@ -359,6 +348,23 @@ struct HomeTabView: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(.plain)
+        .confirmationDialog(
+            "确认执行 4G 远程控车？",
+            isPresented: isPresented,
+            titleVisibility: .visible
+        ) {
+            Button(controlAction.rawValue, role: (controlAction == .unlock || controlAction == .openSeat) ? .destructive : nil) {
+                AppleHaptics.rigid()
+                pendingControlAction = nil
+                Task { await appState.executeRemoteControl(controlAction) }
+            }
+            Button("取消", role: .cancel) {
+                AppleHaptics.light()
+                pendingControlAction = nil
+            }
+        } message: {
+            Text("即将通过 4G 云端向 \(appState.selectedVehicle?.name ?? "当前车辆") 发送「\(controlAction.rawValue)」指令。")
+        }
     }
 
     // MARK: - 车机快捷入口（投屏导航在左，蓝牙仪表紧邻在右，外加无感解锁 3.0 与电池校准）

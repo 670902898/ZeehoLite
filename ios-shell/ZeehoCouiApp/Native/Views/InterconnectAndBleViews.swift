@@ -1318,6 +1318,7 @@ struct CarPlayHostView: View {
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle("Apple CarPlay")
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $isCarPlayFullscreen) {

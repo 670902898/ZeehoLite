@@ -68,6 +68,7 @@ struct RidesHistoryTabView: View {
             .padding(.bottom, 36)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle("行程")
         .navigationBarTitleDisplayMode(embeddedInTab ? .large : .inline)
         .onChange(of: periodMode) { _, _ in

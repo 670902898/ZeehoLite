@@ -37,6 +37,7 @@ enum AppleHaptics {
     private static let lightGen = UIImpactFeedbackGenerator(style: .light)
     private static let mediumGen = UIImpactFeedbackGenerator(style: .medium)
     private static let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
+    private static let softGen = UIImpactFeedbackGenerator(style: .soft)
     private static let selectionGen = UISelectionFeedbackGenerator()
     private static let notificationGen = UINotificationFeedbackGenerator()
 
@@ -53,6 +54,12 @@ enum AppleHaptics {
     static func rigid() {
         rigidGen.prepare()
         rigidGen.impactOccurred()
+    }
+
+    /// 滚动触达最顶端 / 最底端越界回弹时的细腻 Apple 软质触控反馈
+    static func softEdge() {
+        softGen.prepare()
+        softGen.impactOccurred(intensity: 0.72)
     }
 
     static func selection() {
@@ -101,13 +108,8 @@ struct NativeRootView: View {
             NativeWidgetConfirmAlertHost()
         }
         .environmentObject(appState)
-        .preferredColorScheme(appState.appearanceMode.colorScheme)
         .onAppear {
-            appState.applyAppearanceModeToWindows()
-        }
-        .onChange(of: appState.appearanceMode) { _, _ in
-            AppleHaptics.selection()
-            appState.applyAppearanceModeToWindows()
+            appState.applyAppearanceModeToWindows(animated: false)
         }
         .onChange(of: selectedTab) { _, _ in
             AppleHaptics.selection()
@@ -267,6 +269,61 @@ private extension View {
         } else {
             self.toolbar(.hidden, for: .tabBar)
         }
+    }
+}
+
+private struct ScrollEdgeOverscrollState: Equatable {
+    let atTopOverscroll: Bool
+    let atBottomOverscroll: Bool
+}
+
+/// 当 ScrollView / List 滑到最顶端或最底端越界回弹时触发一次 Apple 标准软质触控反馈（仅越界瞬间触发一次，滚动途中零重绘）
+private struct AppleScrollEdgeHapticsModifier: ViewModifier {
+    @State private var hitTopEdge = false
+    @State private var hitBottomEdge = false
+    @State private var lastImpactAt: TimeInterval = 0
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollGeometryChange(for: ScrollEdgeOverscrollState.self) { geo in
+                    let minY = -geo.contentInsets.top
+                    let topOver = geo.contentOffset.y < (minY - 12)
+                    let scrollable = geo.contentSize.height > (geo.containerSize.height + 12)
+                    let maxY = max(minY, geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
+                    let bottomOver = scrollable && geo.contentOffset.y > (maxY + 12)
+                    return ScrollEdgeOverscrollState(atTopOverscroll: topOver, atBottomOverscroll: bottomOver)
+                } action: { oldVal, newVal in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if newVal.atTopOverscroll && !oldVal.atTopOverscroll && !hitTopEdge {
+                        hitTopEdge = true
+                        if now - lastImpactAt >= 0.35 {
+                            lastImpactAt = now
+                            AppleHaptics.softEdge()
+                        }
+                    } else if !newVal.atTopOverscroll {
+                        hitTopEdge = false
+                    }
+
+                    if newVal.atBottomOverscroll && !oldVal.atBottomOverscroll && !hitBottomEdge {
+                        hitBottomEdge = true
+                        if now - lastImpactAt >= 0.35 {
+                            lastImpactAt = now
+                            AppleHaptics.softEdge()
+                        }
+                    } else if !newVal.atBottomOverscroll {
+                        hitBottomEdge = false
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func appleScrollEdgeHaptics() -> some View {
+        modifier(AppleScrollEdgeHapticsModifier())
     }
 }
 
