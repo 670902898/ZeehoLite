@@ -374,7 +374,7 @@ struct BatteryHistoryAndTelemetryView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.secondary)
                         Spacer()
-                        Text("\(recs.count) 条有效采样")
+                        Text("共 \(ledger.sessions.count) 笔记录")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Color.secondary)
                     }

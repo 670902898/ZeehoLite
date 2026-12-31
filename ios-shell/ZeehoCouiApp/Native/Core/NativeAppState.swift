@@ -159,6 +159,7 @@ final class NativeAppState: ObservableObject {
     @Published private(set) var cachedChargeCalibration = ZLinkChargeCalibrationResult()
     @Published private(set) var cachedChargeEta: ZLinkChargeEtaResult?
     @Published private(set) var cachedLedgerCount: Int = 0
+    @Published private(set) var cachedMonthlyLedger = BatteryLedgerSummary()
     private var yearRideLoadedVin: String = ""
 
     // 外观、胎径与系统能力
@@ -390,6 +391,7 @@ final class NativeAppState: ObservableObject {
             cachedChargeCalibration = ZLinkChargeCalibrationResult()
             cachedChargeEta = nil
             cachedLedgerCount = 0
+            cachedMonthlyLedger = BatteryLedgerSummary()
             return
         }
         let prefs = currentBatteryPrefs
@@ -413,6 +415,16 @@ final class NativeAppState: ObservableObject {
         )
         if cachedRangeEstimate != est {
             cachedRangeEstimate = est
+        }
+
+        let monthlyLedger = ZLinkBatteryLedgerEngine.analyzeCurrentMonth(
+            records: records,
+            ratedKwh: prefs.ratedKwh,
+            currentOdometerKm: v.totalMileageKm > 0 ? v.totalMileageKm : nil,
+            learnedWhPerKm: est.whPerKm
+        )
+        if cachedMonthlyLedger != monthlyLedger {
+            cachedMonthlyLedger = monthlyLedger
         }
 
         let newDisplayRange: Double

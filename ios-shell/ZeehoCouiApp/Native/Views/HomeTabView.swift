@@ -201,7 +201,7 @@ struct HomeTabView: View {
         // 云端历史骑行与今日里程直接使用车机/云端原始真实里程，不叠乘后胎规格系数
         let todayKm = appState.rideSummary.todayMileageKm
         let todayMin = appState.rideSummary.todayMinutes
-        let recCount = appState.cachedLedgerCount
+        let ledger = appState.cachedMonthlyLedger
 
         return HStack(spacing: 10) {
             Button {
@@ -248,20 +248,38 @@ struct HomeTabView: View {
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.secondary)
                     }
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text("\(recCount)")
-                            .font(.title2.bold().monospacedDigit())
-                            .foregroundStyle(Color.primary)
-                        Text("条采样").font(.caption).foregroundStyle(Color.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(ledger.chargeSessions)")
+                                .font(.title2.bold().monospacedDigit())
+                                .foregroundStyle(.green)
+                            Text("充")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Text("·")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(ledger.dischargeTrips)")
+                                .font(.title2.bold().monospacedDigit())
+                                .foregroundStyle(Color.primary)
+                            Text("放")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
                     }
-                    let svcText: String = {
+                    let ledgerSubText: String = {
+                        if ledger.chargeSessions > 0 || ledger.dischargeTrips > 0 {
+                            return String(format: "本月充 %.1f · 放 %.1f kWh", ledger.chargedKwh, ledger.dischargedKwh)
+                        }
                         if let days = appState.vehicleServiceStatus.daysLeft {
                             return "4G 服务剩余 \(days) 天"
                         }
-                        return "查看电压/温度与充电历史"
+                        return "点击查看本月充放电记录"
                     }()
-                    Text(svcText)
-                        .font(.caption2)
+                    Text(ledgerSubText)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Color.secondary)
                         .lineLimit(1)
                 }
