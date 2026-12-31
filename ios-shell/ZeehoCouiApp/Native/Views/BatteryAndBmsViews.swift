@@ -3,7 +3,7 @@ import SwiftUI
 /// 1:1 复刻 Z-Link 电池 BMS 实时详情页（20S 单体电压四列矩阵、MOS/均衡胶囊、6 路温度、剩余/总容量/循环/SOH）与外设扫描管理页
 struct BmsHubAndDetailView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bmsManager: ExternalBmsManager
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
     @State private var showScannerSheet = false
 
     var body: some View {
@@ -46,7 +46,6 @@ struct BmsHubAndDetailView: View {
         .sheet(isPresented: $showScannerSheet) {
             BmsScannerSheet()
                 .environmentObject(appState)
-                .environmentObject(bmsManager)
         }
     }
 
@@ -386,7 +385,7 @@ struct BmsHubAndDetailView: View {
 
 private struct BmsScannerSheet: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bmsManager: ExternalBmsManager
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -456,7 +455,7 @@ private struct BmsScannerSheet: View {
 /// 1:1 复刻 Z-Link「电池参数」页（额定能量 kWh、软件估算续航学习进度条、铭牌 V×Ah 自动覆盖持久化、充电时间自学习修正、时间校准滑块与清空参数）
 struct BatteryParametersAndLedgerView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
 
     @State private var draft = VehicleBatteryPreferences()
     @State private var voltageText = "72"
@@ -698,6 +697,7 @@ struct BatteryParametersAndLedgerView: View {
                 guard let v = appState.selectedVehicle else { return }
                 batteryStore.clearBatteryParameters(for: v.vinNo)
                 loadFromStore()
+                appState.recomputeDerivedMetrics()
                 appState.synchronizeWidgetsAndLiveActivity()
                 appState.showToast("已恢复默认电池参数")
             }
@@ -737,6 +737,7 @@ struct BatteryParametersAndLedgerView: View {
         guard let v = appState.selectedVehicle else { return }
         if let cr = Double(customRangeText), (15.0...500.0).contains(cr) { draft.customFullRangeKm = cr }
         batteryStore.savePreferences(draft, for: v.vinNo, currentEstimate: appState.currentRangeEstimate)
+        appState.recomputeDerivedMetrics()
         appState.synchronizeWidgetsAndLiveActivity()
     }
 }

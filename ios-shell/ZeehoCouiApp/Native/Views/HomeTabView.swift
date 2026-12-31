@@ -5,13 +5,14 @@ import SwiftUI
 /// Tab 0：车辆主页（3D/2D 展台、BMS/软件估算续航、4G 远控、投屏导航 + 蓝牙仪表快捷栏、仅已安装地图导航寻车）
 struct HomeTabView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bmsManager: ExternalBmsManager
-    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
     @Binding var path: [NativeRoute]
 
     @State private var pendingControlAction: ZeehoCloudClient.RemoteControlAction?
     @State private var showMapAppSheet = false
     @State private var mapFocusTarget: MapFocusTarget = .vehicle
+    @State private var mapCameraPosition: MapCameraPosition = .automatic
     @StateObject private var userLoc = SingleShotLocationHelper()
 
     enum MapFocusTarget: String, CaseIterable, Identifiable {
@@ -251,6 +252,7 @@ struct HomeTabView: View {
                             var updated = prefs
                             updated.rangeMode = mode
                             batteryStore.savePreferences(updated, for: vehicle.vinNo, currentEstimate: est)
+                            appState.recomputeDerivedMetrics()
                             appState.synchronizeWidgetsAndLiveActivity()
                         } label: {
                             HStack {
@@ -653,65 +655,138 @@ struct HomeTabView: View {
         }
     }
 
+    private func syncHomeMapCamera(for vehicle: Vehicle) {
+        let vCoord = Self.validCoordinate(lat: vehicle.latitude, lon: vehicle.longitude)
+        let mCoord = Self.validCoordinate(lat: userLoc.coordinate?.latitude, lon: userLoc.coordinate?.longitude)
+        let target: CLLocationCoordinate2D? = (mapFocusTarget == .me ? (mCoord ?? vCoord) : (vCoord ?? mCoord))
+        if let coord = target {
+            mapCameraPosition = .region(MKCoordinateRegion(
+                center: coord,
+                span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
+            ))
+        }
+    }
+
     private func parkingMapCard(_ vehicle: Vehicle) -> some View {
         let vCoord = Self.validCoordinate(lat: vehicle.latitude, lon: vehicle.longitude)
+        let mCoord = Self.validCoordinate(lat: userLoc.coordinate?.latitude, lon: userLoc.coordinate?.longitude)
+        let activeCoord = (mapFocusTarget == .me ? (mCoord ?? vCoord) : (vCoord ?? mCoord))
+        let cameraSyncKey = "\(mapFocusTarget.rawValue)|\(vehicle.latitude ?? 0)|\(vehicle.longitude ?? 0)|\(mCoord?.latitude ?? 0)|\(mCoord?.longitude ?? 0)"
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 8) {
                 Picker("定位视角", selection: $mapFocusTarget) {
                     ForEach(MapFocusTarget.allCases) { target in
                         Text(target.rawValue).tag(target)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 210)
+                .frame(maxWidth: 185)
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                Button {
+                    path.append(.bigMap)
+                } label: {
+                    Label("放大", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Button {
                     showMapAppSheet = true
                 } label: {
                     Label("导航", systemImage: "arrow.triangle.turn.up.right.circle.fill")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
                 .disabled(selectedNavigationCoordinate == nil)
             }
 
-            if let activeCoord = selectedNavigationCoordinate ?? vCoord {
-                let region = MKCoordinateRegion(
-                    center: activeCoord,
-                    span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)
-                )
-                Map(initialPosition: .region(region)) {
-                    if let vc = vCoord {
-                        Marker(vehicle.name, systemImage: "scooter", coordinate: vc)
-                            .tint(.blue)
+            if activeCoord != nil {
+                ZStack(alignment: .bottomTrailing) {
+                    Map(position: $mapCameraPosition, interactionModes: []) {
+                        if let vc = vCoord {
+                            Marker(vehicle.name, systemImage: "scooter", coordinate: vc)
+                                .tint(.blue)
+                        }
+                        if let mc = mCoord {
+                            Marker("我的位置", systemImage: "person.fill", coordinate: mc)
+                                .tint(.green)
+                        }
                     }
-                    if let mc = userLoc.coordinate {
-                        Marker("我的位置", systemImage: "person.fill", coordinate: mc)
-                            .tint(.green)
-                    }
+                    .frame(height: 185)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .allowsHitTesting(false)
+
+                    Label("点击放大地图", systemImage: "plus.magnifyingglass")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(10)
                 }
-                .frame(height: 175)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .onTapGesture {
+                    path.append(.bigMap)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Image(systemName: "location.slash.circle")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("暂未收到车辆定位坐标")
+                            .font(.subheadline.weight(.semibold))
+                        Text("请确保车辆在室外有 GPS 信号，点击右侧刷新或打开大地图查看。")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Button("刷新") {
+                        Task { await appState.refreshCurrentVehicleDetail(silent: false) }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                }
+                .padding(14)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
             HStack(spacing: 6) {
                 Image(systemName: "mappin.and.ellipse")
                     .font(.caption)
                     .foregroundStyle(Color.accentColor)
-                Text(vehicle.address ?? "已获取车辆定位坐标")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vehicle.address ?? vCoord.map { String(format: "车辆坐标 %.5f, %.5f", $0.latitude, $0.longitude) } ?? "等待车机上报位置信息")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(2)
+                    if let t = vehicle.locationTimeText, !t.isEmpty {
+                        Text("位置更新于 \(t)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary.opacity(0.8))
+                    }
+                }
+                Spacer()
             }
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onAppear {
+            syncHomeMapCamera(for: vehicle)
+        }
+        .onChange(of: cameraSyncKey) { _, _ in
+            syncHomeMapCamera(for: vehicle)
+        }
         .onChange(of: mapFocusTarget) { _, target in
             if target == .me {
                 userLoc.requestOnce()
             }
+            syncHomeMapCamera(for: vehicle)
         }
     }
 

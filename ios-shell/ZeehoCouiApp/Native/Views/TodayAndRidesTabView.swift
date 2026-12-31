@@ -16,6 +16,12 @@ struct TodayAndRidesTabView: View {
 
     @State private var scopeMode: ScopeMode = .today
     @State private var isReloading = false
+    @State private var selectedMonthDayDash: String? = nil
+    @State private var loadingDayDash: String? = nil
+
+    private var todayDash: String {
+        ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+    }
 
     private var todayKey: String {
         ZeehoCloudClient.formatDate(Date(), "yyyy.MM.dd")
@@ -26,20 +32,57 @@ struct TodayAndRidesTabView: View {
     }
 
     private var displayedTracks: [RideTrack] {
-        scopeMode == .today ? todayTracks : appState.monthRides
+        if scopeMode == .today { return todayTracks }
+        if let dayDash = selectedMonthDayDash {
+            let dot = dayDash.replacingOccurrences(of: "-", with: ".")
+            return appState.monthRides.filter { $0.dayKey == dot }
+        }
+        return appState.monthRides
     }
 
-    private var groupedDays: [(day: String, tracks: [RideTrack])] {
-        let grouped = Dictionary(grouping: displayedTracks) { $0.dayKey }
-        return grouped.keys.sorted(by: >).map { key in
-            (day: key, tracks: (grouped[key] ?? []).sorted { $0.startTimeText > $1.startTimeText })
+    private struct DaySectionItem: Identifiable {
+        let dayDot: String
+        let dayDash: String
+        let daySummary: RideDayRecord?
+        let tracks: [RideTrack]
+        var id: String { dayDot }
+    }
+
+    /// 融合 myRideInfo 返回的每日记录（monthDays）与 ridetrack_v2 分段轨迹，确保所有骑行日全部可见
+    private var daySections: [DaySectionItem] {
+        let tracksByDay = Dictionary(grouping: displayedTracks) { $0.dayKey }
+        if scopeMode == .today {
+            let todaySummary = appState.rideSummary.monthDays.first(where: { $0.dateDot == todayKey })
+            let tracks = (tracksByDay[todayKey] ?? []).sorted { $0.startTimeText > $1.startTimeText }
+            if tracks.isEmpty && (todaySummary?.mileageKm ?? 0) <= 0 { return [] }
+            return [DaySectionItem(dayDot: todayKey, dayDash: todayDash, daySummary: todaySummary, tracks: tracks)]
+        }
+
+        var summaryByDot: [String: RideDayRecord] = [:]
+        for d in appState.rideSummary.monthDays {
+            if let filterDash = selectedMonthDayDash, d.dateDash != filterDash { continue }
+            summaryByDot[d.dateDot] = d
+        }
+        var allDots = Set(tracksByDay.keys)
+        allDots.formUnion(summaryByDot.keys)
+
+        return allDots.sorted(by: >).map { dot in
+            let dash = dot.replacingOccurrences(of: ".", with: "-")
+            let tracks = (tracksByDay[dot] ?? []).sorted { $0.startTimeText > $1.startTimeText }
+            return DaySectionItem(dayDot: dot, dayDash: dash, daySummary: summaryByDot[dot], tracks: tracks)
         }
     }
 
     private var aggregatedKinematics: (accel: Int, brake: Int, bend: Int, anyEstimated: Bool) {
         let tracks = displayedTracks
         if tracks.isEmpty && scopeMode == .today {
-            return (appState.rideSummary.accelTimes, appState.rideSummary.brakeTimes, appState.rideSummary.bendTimes, false)
+            let d = appState.rideSummary.monthDays.first(where: { $0.dateDot == todayKey })
+            return (
+                max(appState.rideSummary.accelTimes, d?.accelTimes ?? 0),
+                max(appState.rideSummary.brakeTimes, d?.brakeTimes ?? 0),
+                max(appState.rideSummary.bendTimes, d?.bendTimes ?? 0),
+                false
+            )
         }
         var a = 0, b = 0, c = 0, est = false
         for t in tracks {
@@ -50,6 +93,10 @@ struct TodayAndRidesTabView: View {
             if k.hasAnyEstimated { est = true }
         }
         if scopeMode == .today {
+            if appState.rideSummary.accelTimes > a { a = appState.rideSummary.accelTimes }
+            if appState.rideSummary.brakeTimes > b { b = appState.rideSummary.brakeTimes }
+            if appState.rideSummary.bendTimes > c { c = appState.rideSummary.bendTimes }
+        } else if selectedMonthDayDash == nil {
             if appState.rideSummary.accelTimes > a { a = appState.rideSummary.accelTimes }
             if appState.rideSummary.brakeTimes > b { b = appState.rideSummary.brakeTimes }
             if appState.rideSummary.bendTimes > c { c = appState.rideSummary.bendTimes }
@@ -64,18 +111,23 @@ struct TodayAndRidesTabView: View {
                 summaryHeroCard
                 kinematicsSummaryCard
 
-                if isReloading && displayedTracks.isEmpty {
+                if scopeMode == .month && !appState.rideSummary.monthDays.isEmpty {
+                    monthActiveDaysRibbon
+                }
+
+                if isReloading && daySections.isEmpty {
                     ProgressView("正在拉取完整行程记录…")
                         .padding(.vertical, 40)
-                } else if displayedTracks.isEmpty {
+                } else if daySections.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
                             .font(.system(size: 44))
                             .foregroundStyle(Color.secondary)
                         Text(scopeMode == .today ? "今日暂无骑行记录" : "该月暂无骑行记录")
                             .font(.headline)
-                        if scopeMode == .today && !appState.monthRides.isEmpty {
-                            Button("查看本月全部 \(appState.monthRides.count) 段行程") {
+                        if scopeMode == .today && (!appState.monthRides.isEmpty || !appState.rideSummary.monthDays.isEmpty) {
+                            let cnt = max(appState.monthRides.count, appState.rideSummary.monthDays.count)
+                            Button("查看本月骑行记录（共 \(cnt) 项）") {
                                 withAnimation(.spring(duration: 0.25)) {
                                     scopeMode = .month
                                 }
@@ -88,27 +140,59 @@ struct TodayAndRidesTabView: View {
                     .padding(.vertical, 42)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 } else {
-                    ForEach(groupedDays, id: \.day) { section in
+                    ForEach(daySections) { section in
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text(section.day)
+                                Text(section.dayDot)
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(Color.secondary)
                                 Spacer()
-                                let dayKm = section.tracks.reduce(0.0) { $0 + $1.mileageKm } * appState.rearTireSpec.factor
+                                let tracksKm = section.tracks.reduce(0.0) { $0 + $1.mileageKm }
+                                let dayKm = max(tracksKm, section.daySummary?.mileageKm ?? 0) * appState.rearTireSpec.factor
                                 Text(String(format: "%d 段 · %.1f km", section.tracks.count, dayKm))
                                     .font(.caption)
                                     .foregroundStyle(Color.secondary)
                             }
                             .padding(.horizontal, 4)
 
-                            ForEach(section.tracks) { track in
-                                Button {
-                                    path.append(.rideDetail(track.id))
-                                } label: {
-                                    RideTrackRowCard(track: track, tireFactor: appState.rearTireSpec.factor)
+                            if section.tracks.isEmpty {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        let km = (section.daySummary?.mileageKm ?? 0) * appState.rearTireSpec.factor
+                                        let mins = section.daySummary?.durationMinutes ?? 0
+                                        Text(String(format: "当日骑行 %.1f km · %d 分钟", km, mins))
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("点击右侧按日加载该天分段轨迹与压弯统计")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    Spacer()
+                                    if loadingDayDash == section.dayDash {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Button("加载轨迹") {
+                                            Task {
+                                                loadingDayDash = section.dayDash
+                                                await appState.reloadDayRides(dateDash: section.dayDash)
+                                                loadingDayDash = nil
+                                            }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                                .padding(14)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            } else {
+                                ForEach(section.tracks) { track in
+                                    Button {
+                                        path.append(.rideDetail(track.id))
+                                    } label: {
+                                        RideTrackRowCard(track: track, tireFactor: appState.rearTireSpec.factor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                     }
@@ -121,17 +205,80 @@ struct TodayAndRidesTabView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(initialShowAllMonth ? "历史骑行轨迹" : "今日行程")
         .navigationBarTitleDisplayMode(initialShowAllMonth ? .inline : .large)
-        .onAppear {
+        .task {
             if initialShowAllMonth {
                 scopeMode = .month
             }
-            if appState.monthRides.isEmpty {
-                Task { await reloadMonth(appState.selectedRideMonth) }
+            if appState.monthRides.isEmpty && appState.rideSummary.monthDays.isEmpty {
+                await reloadMonth(appState.selectedRideMonth)
+            } else if scopeMode == .today && todayTracks.isEmpty {
+                await appState.reloadDayRides(dateDash: todayDash)
             }
         }
         .refreshable {
-            await reloadMonth(appState.selectedRideMonth)
+            if scopeMode == .today {
+                await appState.reloadDayRides(dateDash: todayDash)
+                await reloadMonth(appState.selectedRideMonth)
+            } else {
+                await reloadMonth(appState.selectedRideMonth)
+            }
         }
+    }
+
+    private var monthActiveDaysRibbon: some View {
+        let days = appState.rideSummary.monthDays
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("本月骑行日历（共 \(days.count) 天有骑行）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                if selectedMonthDayDash != nil {
+                    Button("显示整月") {
+                        selectedMonthDayDash = nil
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(days) { day in
+                        let selected = selectedMonthDayDash == day.dateDash
+                        let shortDay = String(day.dateDash.suffix(2))
+                        Button {
+                            if selected {
+                                selectedMonthDayDash = nil
+                            } else {
+                                selectedMonthDayDash = day.dateDash
+                                let dot = day.dateDot
+                                if !appState.monthRides.contains(where: { $0.dayKey == dot }) {
+                                    Task {
+                                        loadingDayDash = day.dateDash
+                                        await appState.reloadDayRides(dateDash: day.dateDash)
+                                        loadingDayDash = nil
+                                    }
+                                }
+                            }
+                        } label: {
+                            VStack(spacing: 3) {
+                                Text("\(shortDay)日")
+                                    .font(.caption.weight(.bold))
+                                Text(String(format: "%.1fkm", day.mileageKm * appState.rearTireSpec.factor))
+                                    .font(.system(size: 10))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(selected ? Color.accentColor : Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var headerAndScopeBar: some View {
@@ -177,6 +324,7 @@ struct TodayAndRidesTabView: View {
 
     private func shiftMonth(by delta: Int) {
         guard let next = Calendar.current.date(byAdding: .month, value: delta, to: appState.selectedRideMonth) else { return }
+        selectedMonthDayDash = nil
         Task { await reloadMonth(next) }
     }
 
@@ -204,7 +352,7 @@ struct TodayAndRidesTabView: View {
             : max(s.monthMaxSpeedKph, tracksPeak) * factor
         let countLabel = scopeMode == .today
             ? "\(todayTracks.count) 段行程"
-            : "\(max(s.monthRideDays, groupedDays.count)) 骑行天 / \(appState.monthRides.count) 段"
+            : "\(max(s.monthRideDays, max(s.monthDays.count, daySections.count))) 骑行天 / \(appState.monthRides.count) 段"
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -387,7 +535,7 @@ private struct MiniTrajectoryPreview: View {
 /// 单次行程详情页（速度与实数 SOC 双平滑曲线图 + 实测 SOC 消耗 + 交互轨迹地图 + 急加速/急刹车/压弯详情）
 struct RideTrackDetailView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
     let track: RideTrack
 
     @State private var expandMap = true

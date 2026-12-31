@@ -1,3 +1,5 @@
+import CoreLocation
+import MapKit
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -229,7 +231,7 @@ struct TireDetailAndSettingsView: View {
 
 struct BatteryHistoryAndTelemetryView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var batteryStore: BatteryAndRangeStore
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
     @State private var rangeDays = 7
 
     private var filteredRecords: [NativeBatteryRecord] {
@@ -883,4 +885,325 @@ struct MeterThemeShopView: View {
             isApplying = false
         }
     }
+}
+
+// MARK: - 5. 全屏交互式车辆大地图页（支持双指自由缩放/拖拽、+/- 快捷缩放、标准/卫星切换、全览/车辆/我的位置、人车距离与已安装地图导航）
+
+struct VehicleLocationFullMapView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @StateObject private var locHelper = FullMapLocationHelper()
+
+    enum CameraFocus: String, CaseIterable, Identifiable {
+        case vehicle = "车辆位置"
+        case me = "我的位置"
+        case both = "人车全览"
+        var id: String { rawValue }
+    }
+
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var focus: CameraFocus = .vehicle
+    @State private var useSatellite = false
+    @State private var currentSpanDelta: Double = 0.008
+    @State private var showNavSheet = false
+    @State private var isRefreshingLoc = false
+
+    private var vehicleCoordinate: CLLocationCoordinate2D? {
+        guard let v = appState.selectedVehicle,
+              let lat = v.latitude, let lon = v.longitude,
+              lat.isFinite, lon.isFinite,
+              (-85.0...85.0).contains(lat),
+              (-180.0...180.0).contains(lon),
+              (abs(lat) > 0.001 || abs(lon) > 0.001) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    private var distanceText: String? {
+        guard let vc = vehicleCoordinate, let mc = locHelper.coordinate else { return nil }
+        let d = CLLocation(latitude: vc.latitude, longitude: vc.longitude)
+            .distance(from: CLLocation(latitude: mc.latitude, longitude: mc.longitude))
+        if d >= 1000 {
+            return String(format: "人车直线距离 %.2f km", d / 1000.0)
+        }
+        return String(format: "人车直线距离 %.0f m", d)
+    }
+
+    private var cameraTriggerKey: String {
+        let vLat = vehicleCoordinate?.latitude ?? 0
+        let vLon = vehicleCoordinate?.longitude ?? 0
+        let mLat = locHelper.coordinate?.latitude ?? 0
+        let mLon = locHelper.coordinate?.longitude ?? 0
+        return "\(focus.rawValue)|\(String(format: "%.5f,%.5f", vLat, vLon))|\(String(format: "%.4f,%.4f", mLat, mLon))"
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Map(position: $cameraPosition, interactionModes: .all) {
+                if let vc = vehicleCoordinate {
+                    Annotation(appState.selectedVehicle?.name ?? "车辆位置", coordinate: vc) {
+                        VStack(spacing: 2) {
+                            Image(systemName: "scooter")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(9)
+                                .background(Color.blue, in: Circle())
+                                .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                                .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
+                            Text(appState.selectedVehicle?.name ?? "车辆")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+                }
+                if let mc = locHelper.coordinate {
+                    Annotation("我的位置", coordinate: mc) {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(8)
+                            .background(Color.green, in: Circle())
+                            .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                            .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
+                    }
+                }
+            }
+            .mapStyle(useSatellite ? .hybrid(elevation: .realistic) : .standard(elevation: .realistic))
+            .ignoresSafeArea(edges: .bottom)
+
+            // 右上角浮动缩放与图层控制条
+            VStack {
+                HStack {
+                    Picker("视角", selection: $focus) {
+                        ForEach(CameraFocus.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(4)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(maxWidth: 250)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+
+                HStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        mapToolButton(icon: useSatellite ? "map.fill" : "globe.asia.australia.fill") {
+                            useSatellite.toggle()
+                        }
+                        mapToolButton(icon: "plus") {
+                            zoom(factor: 0.5)
+                        }
+                        mapToolButton(icon: "minus") {
+                            zoom(factor: 2.0)
+                        }
+                        mapToolButton(icon: "location.fill") {
+                            locHelper.requestOnce()
+                            recenterCamera(animated: true)
+                        }
+                        mapToolButton(icon: isRefreshingLoc ? "hourglass" : "arrow.clockwise") {
+                            Task {
+                                isRefreshingLoc = true
+                                await appState.refreshCurrentVehicleDetail(silent: false)
+                                isRefreshingLoc = false
+                                recenterCamera(animated: true)
+                            }
+                        }
+                    }
+                    .padding(.trailing, 14)
+                }
+                Spacer()
+            }
+
+            // 底部车辆定位详情与导航动作条
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "mappin.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.blue)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(appState.selectedVehicle?.address ?? (vehicleCoordinate != nil ? "已获取车辆 GPS 坐标" : "暂未读取到车辆定位"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(2)
+
+                        HStack(spacing: 10) {
+                            if let vc = vehicleCoordinate {
+                                Text(String(format: "%.5f, %.5f", vc.latitude, vc.longitude))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            if let t = appState.selectedVehicle?.locationTimeText, !t.isEmpty {
+                                Text("更新：\(t)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                        }
+
+                        if let distanceText {
+                            Text(distanceText)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        showNavSheet = true
+                    } label: {
+                        Label("导航到车辆位置", systemImage: "arrow.triangle.turn.up.right.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vehicleCoordinate == nil)
+
+                    Button {
+                        Task {
+                            isRefreshingLoc = true
+                            await appState.refreshCurrentVehicleDetail(silent: false)
+                            locHelper.requestOnce()
+                            isRefreshingLoc = false
+                            recenterCamera(animated: true)
+                        }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isRefreshingLoc)
+                }
+            }
+            .padding(16)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 16)
+        }
+        .navigationTitle("车辆位置大地图")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            locHelper.requestOnce()
+            recenterCamera(animated: false)
+        }
+        .onChange(of: cameraTriggerKey) { _, _ in
+            recenterCamera(animated: true)
+        }
+        .confirmationDialog("选择已安装的导航应用", isPresented: $showNavSheet, titleVisibility: .visible) {
+            if let vc = vehicleCoordinate {
+                let destName = appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置"
+                ForEach(InstalledMapNavigator.installedApps()) { app in
+                    Button(app.title) {
+                        InstalledMapNavigator.openNavigation(appId: app.id, coordinate: vc, destinationName: destName)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func mapToolButton(icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.primary)
+                .frame(width: 40, height: 40)
+                .background(.regularMaterial, in: Circle())
+                .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func zoom(factor: Double) {
+        currentSpanDelta = min(1.8, max(0.0008, currentSpanDelta * factor))
+        recenterCamera(animated: true)
+    }
+
+    private func recenterCamera(animated: Bool) {
+        let apply = {
+            switch focus {
+            case .vehicle:
+                if let vc = vehicleCoordinate {
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: vc,
+                        span: MKCoordinateSpan(latitudeDelta: currentSpanDelta, longitudeDelta: currentSpanDelta)
+                    ))
+                } else if let mc = locHelper.coordinate {
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: mc,
+                        span: MKCoordinateSpan(latitudeDelta: currentSpanDelta, longitudeDelta: currentSpanDelta)
+                    ))
+                }
+            case .me:
+                if let mc = locHelper.coordinate {
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: mc,
+                        span: MKCoordinateSpan(latitudeDelta: currentSpanDelta, longitudeDelta: currentSpanDelta)
+                    ))
+                } else {
+                    locHelper.requestOnce()
+                }
+            case .both:
+                if let vc = vehicleCoordinate, let mc = locHelper.coordinate {
+                    let center = CLLocationCoordinate2D(
+                        latitude: (vc.latitude + mc.latitude) / 2.0,
+                        longitude: (vc.longitude + mc.longitude) / 2.0
+                    )
+                    let latDelta = max(0.006, abs(vc.latitude - mc.latitude) * 1.65)
+                    let lonDelta = max(0.006, abs(vc.longitude - mc.longitude) * 1.65)
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: center,
+                        span: MKCoordinateSpan(latitudeDelta: min(4.0, latDelta), longitudeDelta: min(4.0, lonDelta))
+                    ))
+                } else if let vc = vehicleCoordinate {
+                    cameraPosition = .region(MKCoordinateRegion(
+                        center: vc,
+                        span: MKCoordinateSpan(latitudeDelta: currentSpanDelta, longitudeDelta: currentSpanDelta)
+                    ))
+                }
+            }
+        }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.25)) { apply() }
+        } else {
+            apply()
+        }
+    }
+}
+
+@MainActor
+private final class FullMapLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var coordinate: CLLocationCoordinate2D?
+    private var manager: CLLocationManager?
+
+    func requestOnce() {
+        if manager == nil {
+            let mgr = CLLocationManager()
+            mgr.delegate = self
+            mgr.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+            manager = mgr
+        }
+        if manager?.authorizationStatus == .notDetermined {
+            manager?.requestWhenInUseAuthorization()
+        }
+        manager?.requestLocation()
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        Task { @MainActor in
+            self.coordinate = loc.coordinate
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
 }

@@ -33,7 +33,6 @@ struct OffscreenNavCastView: View {
     ]
     @State private var isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
     @State private var logs: [String] = NativeScreenCastDelegate.shared.navigationLogs()
-    @State private var pollTimer = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ScrollView {
@@ -217,8 +216,11 @@ struct OffscreenNavCastView: View {
             locHelper.requestLocation()
             syncEngineState()
         }
-        .onReceive(pollTimer) { _ in
-            syncEngineState()
+        .task {
+            while !Task.isCancelled {
+                syncEngineState()
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
         }
     }
 
@@ -345,7 +347,6 @@ struct OffscreenNavCastView: View {
 struct ScreenMirrorCastView: View {
     @State private var bridgeState: ScreenCastBridgeState = ScreenCastBridge.shared.status()
     @State private var hasFrame: Bool = ScreenCastBridge.shared.hasPreviewFrame()
-    @State private var timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ScrollView {
@@ -399,9 +400,12 @@ struct ScreenMirrorCastView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("屏幕镜像投屏")
         .navigationBarTitleDisplayMode(.inline)
-        .onReceive(timer) { _ in
-            bridgeState = ScreenCastBridge.shared.status()
-            hasFrame = ScreenCastBridge.shared.hasPreviewFrame()
+        .task {
+            while !Task.isCancelled {
+                bridgeState = ScreenCastBridge.shared.status()
+                hasFrame = ScreenCastBridge.shared.hasPreviewFrame()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
         }
     }
 
@@ -429,6 +433,15 @@ struct CarPlayHostView: View {
     @State private var codec = "h264"
     @State private var ssid = ""
     @State private var wifiPassword = ""
+    @State private var detectedSourceText = ""
+    @State private var currentSystemWifiSsid = ""
+    @State private var currentWifiIp = ""
+    @State private var showPasswordPlain = false
+    @State private var isDetectingWifi = false
+
+    private var vehicleWifiSyncKey: String {
+        "\(appState.selectedVehicle?.vinNo ?? "")|\(appState.selectedVehicle?.wifiSsid ?? "")|\(appState.selectedVehicle?.wifiPassword ?? "")"
+    }
 
     var body: some View {
         ScrollView {
@@ -459,17 +472,21 @@ struct CarPlayHostView: View {
 
                     HStack(spacing: 12) {
                         Button {
+                            let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let cleanPwd = wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleanSsid.isEmpty && !cleanPwd.isEmpty {
+                                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: cleanSsid, password: cleanPwd)
+                            }
                             let ok = NativeCarPlayDelegate.shared.start(options: [
                                 "fps": fps,
                                 "codec": codec,
-                                "ssid": ssid,
-                                "password": wifiPassword,
+                                "ssid": cleanSsid,
+                                "password": cleanPwd,
+                                "width": "1280",
+                                "height": "720",
                             ])
-                            if !ssid.isEmpty && !wifiPassword.isEmpty {
-                                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: ssid, password: wifiPassword)
-                            }
                             if !ok {
-                                appState.showToast("启动失败：请确认已连接 Wi-Fi 网络")
+                                appState.showToast("启动失败：请确认已连接车机或同一局域网 Wi-Fi")
                             }
                         } label: {
                             Label("启动 CarPlay", systemImage: "play.circle.fill")
@@ -489,8 +506,48 @@ struct CarPlayHostView: View {
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("编码与车机热点参数")
-                        .font(.headline)
+                    HStack {
+                        Text("车机 Wi-Fi 自动识别与编码")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            Task { await autoDetectWifiCredentials(forceRefreshCloud: true) }
+                        } label: {
+                            Label(isDetectingWifi ? "识别中…" : "重新识别", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isDetectingWifi)
+                    }
+
+                    // 自动识别状态提示条
+                    HStack(spacing: 8) {
+                        Image(systemName: !ssid.isEmpty && !wifiPassword.isEmpty ? "checkmark.circle.fill" : "wifi.exclamationmark")
+                            .foregroundStyle(!ssid.isEmpty && !wifiPassword.isEmpty ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                detectedSourceText.isEmpty
+                                    ? (!ssid.isEmpty ? "已识别车机 Wi-Fi：\(ssid)" : "暂未读取到车机 Wi-Fi 名称与密码")
+                                    : detectedSourceText
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.primary)
+                            HStack(spacing: 8) {
+                                if !currentSystemWifiSsid.isEmpty {
+                                    Text("当前手机 Wi-Fi：\(currentSystemWifiSsid)")
+                                }
+                                if !currentWifiIp.isEmpty {
+                                    Text("IP：\(currentWifiIp)")
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10)
+                    .background((!ssid.isEmpty && !wifiPassword.isEmpty ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     Picker("帧率上限", selection: $fps) {
                         Text("30 FPS").tag("30")
@@ -504,12 +561,52 @@ struct CarPlayHostView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    TextField("车机 Wi-Fi 名称 (SSID)", text: $ssid)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车机 Wi-Fi 名称 (SSID)").font(.caption2).foregroundStyle(Color.secondary)
+                        TextField("自动识别或手动输入车机 Wi-Fi 名称", text: $ssid)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .padding(10)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("车机 Wi-Fi 密码").font(.caption2).foregroundStyle(Color.secondary)
+                        HStack(spacing: 8) {
+                            Group {
+                                if showPasswordPlain {
+                                    TextField("自动识别或手动输入车机 Wi-Fi 密码", text: $wifiPassword)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled(true)
+                                } else {
+                                    SecureField("自动识别或手动输入车机 Wi-Fi 密码", text: $wifiPassword)
+                                }
+                            }
+                            Button {
+                                showPasswordPlain.toggle()
+                            } label: {
+                                Image(systemName: showPasswordPlain ? "eye.slash" : "eye")
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         .padding(10)
                         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                    SecureField("车机 Wi-Fi 密码", text: $wifiPassword)
-                        .padding(10)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if !ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            joinVehicleHotspot(
+                                ssid: ssid.trimmingCharacters(in: .whitespacesAndNewlines),
+                                password: wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        } label: {
+                            Label("一键连接车机 Wi-Fi（\(ssid)）", systemImage: "wifi")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -532,10 +629,6 @@ struct CarPlayHostView: View {
         .navigationTitle("Apple CarPlay")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            if let v = appState.selectedVehicle {
-                ssid = v.wifiSsid ?? ""
-                wifiPassword = v.wifiPassword ?? NativeCarPlayDelegate.shared.wifiPassword(ssid: ssid)
-            }
             NativeCarPlayDelegate.shared.onState = { phase, msg in
                 DispatchQueue.main.async {
                     phaseText = phase
@@ -549,6 +642,99 @@ struct CarPlayHostView: View {
                 }
             }
         }
+        .task {
+            await autoDetectWifiCredentials(forceRefreshCloud: (appState.selectedVehicle?.wifiSsid ?? "").isEmpty)
+        }
+        .onChange(of: vehicleWifiSyncKey) { _, _ in
+            applyVehicleCloudWifiIfAvailable()
+        }
+    }
+
+    private func applyVehicleCloudWifiIfAvailable() {
+        guard let v = appState.selectedVehicle else { return }
+        if let vSsid = v.wifiSsid, !vSsid.isEmpty {
+            ssid = vSsid
+            if let vPwd = v.wifiPassword, !vPwd.isEmpty {
+                wifiPassword = vPwd
+                _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: vSsid, password: vPwd)
+                detectedSourceText = "已从车机云端配置自动识别 Wi-Fi 名称与密码"
+            } else {
+                let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: vSsid)
+                if !saved.isEmpty {
+                    wifiPassword = saved
+                    detectedSourceText = "已识别车机 Wi-Fi 并从钥匙串自动填充密码"
+                } else {
+                    detectedSourceText = "已识别车机 Wi-Fi 名称（请核对或补填密码）"
+                }
+            }
+        }
+    }
+
+    private func autoDetectWifiCredentials(forceRefreshCloud: Bool) async {
+        isDetectingWifi = true
+        defer { isDetectingWifi = false }
+
+        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+
+        // 1. 优先从极核云端 vehicleHomePageV2.wifiAddress 解码车机热点名称与密码
+        if forceRefreshCloud {
+            await appState.refreshCurrentVehicleDetail(silent: true)
+        }
+        applyVehicleCloudWifiIfAvailable()
+
+        // 2. 同时向 iOS 系统查询当前已连接的 Wi-Fi SSID（需开启定位或热点权限）
+        let sysSsid = await fetchCurrentSystemWifiSsid()
+        currentSystemWifiSsid = sysSsid
+
+        // 若云端未返回车机 SSID，则自动回填当前系统已连 Wi-Fi 及钥匙串里保存过的密码
+        if ssid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !sysSsid.isEmpty {
+            ssid = sysSsid
+            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: sysSsid)
+            if !saved.isEmpty {
+                wifiPassword = saved
+                detectedSourceText = "已自动识别当前 Wi-Fi 并填充已存密码"
+            } else {
+                detectedSourceText = "已识别当前手机 Wi-Fi：\(sysSsid)（首次需填密码并自动保存）"
+            }
+        } else if !ssid.isEmpty && wifiPassword.isEmpty {
+            let saved = NativeCarPlayDelegate.shared.wifiPassword(ssid: ssid)
+            if !saved.isEmpty {
+                wifiPassword = saved
+            }
+        }
+    }
+
+    private func fetchCurrentSystemWifiSsid() async -> String {
+        await withCheckedContinuation { cont in
+            NEHotspotNetwork.fetchCurrent { network in
+                cont.resume(returning: network?.ssid ?? "")
+            }
+        }
+    }
+
+    private func joinVehicleHotspot(ssid: String, password: String) {
+        let config = password.isEmpty
+            ? NEHotspotConfiguration(ssid: ssid)
+            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        config.joinOnce = false
+        NEHotspotConfigurationManager.shared.apply(config) { err in
+            DispatchQueue.main.async {
+                if let err {
+                    let ns = err as NSError
+                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        appState.showToast("手机已连接到车机 Wi-Fi：\(ssid)")
+                        currentSystemWifiSsid = ssid
+                        currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+                    } else {
+                        appState.showToast("连接车机 Wi-Fi 提示：\(err.localizedDescription)")
+                    }
+                } else {
+                    appState.showToast("已连接到车机 Wi-Fi：\(ssid)")
+                    currentSystemWifiSsid = ssid
+                    currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+                }
+            }
+        }
     }
 }
 
@@ -556,8 +742,8 @@ struct CarPlayHostView: View {
 
 struct BluetoothTwinGaugeView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bleManager: ZeehoBleVehicleManager
-    @EnvironmentObject private var bmsManager: ExternalBmsManager
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
 
     var body: some View {
         GeometryReader { geo in
@@ -710,7 +896,7 @@ struct BluetoothTwinGaugeView: View {
 
 struct InductiveUnlock3WizardView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bleManager: ZeehoBleVehicleManager
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
 
     private let stepTitles = [
         "1. 开启云端 airLock 无感配置开关",
@@ -780,6 +966,82 @@ struct InductiveUnlock3WizardView: View {
                     roleRow(title: "BLE1 (ZEEHOK1 主控)", status: prog.ble1Summary)
                     roleRow(title: "BLE2 (ZEEHOK2 仪表)", status: prog.ble2Summary)
                     roleRow(title: "极核云端 3.0 白名单", status: prog.cloudSummary)
+                    if let v = appState.selectedVehicle {
+                        Divider()
+                        HStack {
+                            Text("云端 MAC 记录")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                            Spacer()
+                            Text("BLE1: \(v.bluetoothMac ?? "无") · BLE2: \(v.hmiBluetoothMac ?? "无")")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(18)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                // 附近车机蓝牙通道扫描与单路手动补配卡片
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("附近车机蓝牙通道（可单路手动配对）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Button {
+                            if bleManager.isScanning {
+                                bleManager.stopScan()
+                            } else {
+                                bleManager.startScan(vehicle: appState.selectedVehicle)
+                            }
+                        } label: {
+                            Label(bleManager.isScanning ? "停止" : "扫描", systemImage: bleManager.isScanning ? "stop.fill" : "magnifyingglass")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(prog.isRunning)
+                    }
+
+                    if bleManager.candidates.isEmpty {
+                        Text(bleManager.isScanning ? "正在扫描 ZEEHOK1 / ZEEHOK2 / HMI 蓝牙通道…" : "点击右上角「扫描」可查看附近车机主控与仪表通道，并支持单路补配。")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    } else {
+                        ForEach(bleManager.candidates) { cand in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cand.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                    Text("\(cand.roleBadge) · 信号 \(cand.rssi) dBm\(cand.hasHID ? " · HID" : "")")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                Spacer()
+                                Button("单独配对") {
+                                    guard let v = appState.selectedVehicle,
+                                          let acc = appState.accountSnapshot.accounts.first(where: { $0.id == v.ownerAccountId }) ?? appState.activeAccount else { return }
+                                    Task {
+                                        await bleManager.pairSingleCandidateManually(
+                                            candidate: cand,
+                                            vehicle: v,
+                                            token: acc.token,
+                                            userId: acc.userId
+                                        )
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(prog.isRunning)
+                            }
+                            .padding(10)
+                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))

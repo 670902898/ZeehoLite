@@ -82,11 +82,14 @@ struct Vehicle: Identifiable, Equatable, Sendable {
     var address: String?
     var latitude: Double?
     var longitude: Double?
+    var locationTimeText: String?
     var builtInTirePressure: Bool?
     var vehiclePicUrl: String?
     var vehiclePic3dUrl: String?
+    var wifiAddressRaw: String?
     var wifiSsid: String?
     var wifiPassword: String?
+    var wifiModelId: String?
     /// 蓝牙钥匙与双蓝牙配对材料
     var bleEncryptValue: String?
     var bleAesKey: String?
@@ -182,14 +185,40 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         }
 
         self.totalMileageKm = JSONValue.double(json["totalRideMile"] ?? json["totalMileage"] ?? json["odo"]) ?? 0
-        self.address = JSONValue.string(json["address"] ?? json["locationAddress"] ?? json["posAddress"])
-        self.latitude = JSONValue.double(json["latitude"] ?? json["lat"])
-        self.longitude = JSONValue.double(json["longitude"] ?? json["lng"] ?? json["lon"])
+
+        // 100% 对齐原版 ParkingLocation.kt：vehicleHomePageV2 的经纬度/地址优先位于嵌套 json["location"] 对象内
+        let locDict = (json["location"] as? [String: Any])
+            ?? (json["vehicleLocation"] as? [String: Any])
+            ?? (json["gps"] as? [String: Any])
+        self.address = JSONValue.string(
+            json["address"]
+                ?? locDict?["address"]
+                ?? locDict?["locationAddress"]
+                ?? locDict?["addressName"]
+                ?? json["locationAddress"]
+                ?? json["posAddress"]
+        )
+        self.latitude = JSONValue.double(
+            locDict?["latitude"] ?? locDict?["lat"] ?? json["latitude"] ?? json["lat"]
+        )
+        self.longitude = JSONValue.double(
+            locDict?["longitude"] ?? locDict?["lon"] ?? locDict?["lng"] ?? json["longitude"] ?? json["lng"] ?? json["lon"]
+        )
+        self.locationTimeText = JSONValue.string(
+            locDict?["locationTime"] ?? locDict?["time"] ?? locDict?["gpsTime"] ?? json["locationTime"] ?? json["gpsTime"]
+        )
+
         self.builtInTirePressure = JSONValue.bool(json["builtInTirePressure"])
         self.vehiclePicUrl = JSONValue.string(json["vehiclePicUrl"] ?? json["vehiclePic"] ?? json["carPic"] ?? json["modelImg"])
         self.vehiclePic3dUrl = JSONValue.string(json["vehiclePic3dUrl"] ?? json["vehicle3dUrl"] ?? json["model3dUrl"])
-        self.wifiSsid = JSONValue.string(json["wifiSsid"] ?? json["wifiName"] ?? json["ssid"])
-        self.wifiPassword = JSONValue.string(json["wifiPassword"] ?? json["wifiPwd"])
+
+        // 100% 对齐原版 CastPairing.kt & AndroidMediaVisual.kt：从 wifiAddress 查询串自动解码车机热点 SSID 与密码
+        let rawWifi = JSONValue.string(json["wifiAddress"])
+        self.wifiAddressRaw = rawWifi
+        let parsedWifi = Self.parseWifiAddress(rawWifi)
+        self.wifiSsid = parsedWifi.ssid ?? JSONValue.string(json["wifiSsid"] ?? json["wifiName"] ?? json["ssid"])
+        self.wifiPassword = parsedWifi.password ?? JSONValue.string(json["wifiPassword"] ?? json["wifiPwd"] ?? json["pwd"])
+        self.wifiModelId = parsedWifi.modelId
 
         let bleDict = (json["encryptInfo"] as? [String: Any])
             ?? (json["bluetoothKey"] as? [String: Any])
@@ -234,11 +263,14 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         copy.address = detail.address ?? copy.address
         copy.latitude = detail.latitude ?? copy.latitude
         copy.longitude = detail.longitude ?? copy.longitude
+        copy.locationTimeText = detail.locationTimeText ?? copy.locationTimeText
         copy.builtInTirePressure = detail.builtInTirePressure ?? copy.builtInTirePressure
         copy.vehiclePicUrl = detail.vehiclePicUrl ?? copy.vehiclePicUrl
         copy.vehiclePic3dUrl = detail.vehiclePic3dUrl ?? copy.vehiclePic3dUrl
+        copy.wifiAddressRaw = detail.wifiAddressRaw ?? copy.wifiAddressRaw
         copy.wifiSsid = detail.wifiSsid ?? copy.wifiSsid
         copy.wifiPassword = detail.wifiPassword ?? copy.wifiPassword
+        copy.wifiModelId = detail.wifiModelId ?? copy.wifiModelId
         copy.bleEncryptValue = detail.bleEncryptValue ?? copy.bleEncryptValue
         copy.bleAesKey = detail.bleAesKey ?? copy.bleAesKey
         copy.bleDeviceName = detail.bleDeviceName ?? copy.bleDeviceName
@@ -270,6 +302,33 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         guard minsRange.location != NSNotFound, let sr = Range(minsRange, in: text),
               let mins = Int(text[sr]) else { return nil }
         return hours * 60 + mins
+    }
+
+    /// 100% 复刻原版 CastPairing.kt：从 vehicleHomePageV2.wifiAddress 解码 ssid / pwd / modelid
+    static func parseWifiAddress(_ raw: String?) -> (ssid: String?, password: String?, modelId: String?) {
+        guard let raw else { return (nil, nil, nil) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil, nil) }
+        let queryPart: String = {
+            if let qIdx = trimmed.firstIndex(of: "?") {
+                return String(trimmed[trimmed.index(after: qIdx)...])
+            }
+            return trimmed
+        }()
+        var kv: [String: String] = [:]
+        let separators = CharacterSet(charactersIn: "&;\n")
+        for seg in queryPart.components(separatedBy: separators) {
+            guard let eq = seg.firstIndex(of: "=") else { continue }
+            let rawKey = String(seg[..<eq]).replacingOccurrences(of: "+", with: " ")
+            let rawVal = String(seg[seg.index(after: eq)...]).replacingOccurrences(of: "+", with: " ")
+            let k = (rawKey.removingPercentEncoding ?? rawKey).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let v = (rawVal.removingPercentEncoding ?? rawVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty && !v.isEmpty { kv[k] = v }
+        }
+        let ssid = kv["ssid"] ?? kv["name"] ?? kv["wifissid"]
+        let pwd = kv["pwd"] ?? kv["password"] ?? kv["pass"] ?? kv["psk"]
+        let modelId = kv["modelid"] ?? kv["model_id"] ?? kv["channel"]
+        return (ssid, pwd, modelId)
     }
 }
 
@@ -1075,6 +1134,19 @@ struct RideTrack: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 单日骑行日历汇总（来自 myRideInfo.rideRecordList）
+struct RideDayRecord: Identifiable, Equatable, Sendable {
+    let dateDash: String      // "yyyy-MM-dd"
+    let dateDot: String       // "yyyy.MM.dd"
+    var mileageKm: Double
+    var durationMinutes: Int
+    var maxSpeedKph: Double
+    var accelTimes: Int
+    var brakeTimes: Int
+    var bendTimes: Int
+    var id: String { dateDash }
+}
+
 /// 月度 / 单日骑行汇总
 struct RideSummaryStats: Equatable, Sendable {
     var todayMileageKm: Double = 0
@@ -1089,6 +1161,7 @@ struct RideSummaryStats: Equatable, Sendable {
     var accelTimes: Int = 0
     var brakeTimes: Int = 0
     var bendTimes: Int = 0
+    var monthDays: [RideDayRecord] = []
 }
 
 /// 签到与积分模型

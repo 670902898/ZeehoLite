@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 应用内所有二级路由枚举（统一由各 Tab 独立的原生 NavigationStack 托管，支持 120Hz 原生边缘侧滑返回）
 enum NativeRoute: Hashable {
+    case bigMap
     case bmsDetail
     case batteryParameters
     case batteryHistory
@@ -29,30 +30,17 @@ enum NativeRoute: Hashable {
 }
 
 /// 纯 SwiftUI 根视图：
-/// - 主页面使用 iOS 26/27 官方原生 `TabView` + `.tabBarMinimizeBehavior(.onScrollDown)`（上滑自动收起为原生液态玻璃圆球，零 UIKit 嵌套冲突）；
-/// - 进入任何二级菜单（`currentTabDepth > 0`）时，自动通过 `.toolbar(.hidden, for: .tabBar)` 隐藏底部四格栏，并在左下角呈现液态玻璃圆球按钮，点击圆球可弹簧展开四格快捷切换胶囊。
+/// - 主页面使用 iOS 26/27 官方原生 `TabView` + `.tabBarMinimizeBehavior(.onScrollDown)`（上滑自动收起为原生液态玻璃底栏）；
+/// - 进入任何二级菜单时，仅通过原生 `.toolbar(.hidden, for: .tabBar)` 隐藏底部栏，不叠加任何悬浮圆球按钮，彻底保证 120Hz 推页流畅度；
+/// - 仅在根部注入 `NativeAppState`，蓝牙/BMS/电池台账改为由对应页面局部订阅，杜绝高频蓝牙刷新触发整棵导航树重绘掉帧。
 struct NativeRootView: View {
     @StateObject private var appState = NativeAppState.shared
-    @StateObject private var bmsManager = ExternalBmsManager.shared
-    @StateObject private var bleManager = ZeehoBleVehicleManager.shared
-    @StateObject private var batteryStore = BatteryAndRangeStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var tab0Path: [NativeRoute] = []
     @State private var tab1Path: [NativeRoute] = []
     @State private var tab2Path: [NativeRoute] = []
     @State private var tab3Path: [NativeRoute] = []
-    @State private var subpageBarExpanded = false
-
-    private var currentTabDepth: Int {
-        switch appState.activeTabIndex {
-        case 0: return tab0Path.count
-        case 1: return tab1Path.count
-        case 2: return tab2Path.count
-        case 3: return tab3Path.count
-        default: return 0
-        }
-    }
 
     var body: some View {
         ZStack {
@@ -63,14 +51,7 @@ struct NativeRootView: View {
             } else if !appState.isLoggedIn {
                 LoginScreenView()
             } else {
-                ZStack(alignment: .bottomLeading) {
-                    nativeTabsContainer
-
-                    // 二级菜单页左下角收起态圆形按钮 + 弹簧展开四格胶囊
-                    if currentTabDepth > 0 && !appState.isFullscreenOverlayPresented {
-                        subpageCollapsedOverlay
-                    }
-                }
+                nativeTabsContainer
             }
 
             // 顶部浮动轻提示 Toast
@@ -91,19 +72,11 @@ struct NativeRootView: View {
             }
         }
         .environmentObject(appState)
-        .environmentObject(bmsManager)
-        .environmentObject(bleManager)
-        .environmentObject(batteryStore)
         .task {
             await appState.bootstrapIfNeeded()
         }
         .onChange(of: scenePhase) { _, newPhase in
             appState.onScenePhaseChanged(newPhase)
-        }
-        .onChange(of: currentTabDepth) { _, depth in
-            if depth == 0 {
-                subpageBarExpanded = false
-            }
         }
         .alert("确认执行桌面小组件控车指令？", isPresented: Binding(
             get: { appState.pendingWidgetCommand != nil },
@@ -226,107 +199,13 @@ struct NativeRootView: View {
         }
     }
 
-    // MARK: - 二级页面左下角收起圆球与临时展开胶囊（纯 SwiftUI 实现，零 UIViewController 层级侵入）
-
-    private struct TabItemMeta: Identifiable {
-        let id: Int
-        let title: String
-        let icon: String
-    }
-
-    private var tabMetas: [TabItemMeta] {
-        [
-            TabItemMeta(id: 0, title: "车辆", icon: "car.fill"),
-            TabItemMeta(id: 1, title: "今日行程", icon: "point.topleft.down.to.point.bottomright.curvepath.fill"),
-            TabItemMeta(id: 2, title: "参数", icon: "square.grid.2x2.fill"),
-            TabItemMeta(id: 3, title: "设置", icon: "gearshape.fill"),
-        ]
-    }
-
-    @ViewBuilder
-    private var subpageCollapsedOverlay: some View {
-        if subpageBarExpanded {
-            ZStack(alignment: .bottom) {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.spring(duration: 0.28)) {
-                            subpageBarExpanded = false
-                        }
-                    }
-
-                HStack(spacing: 0) {
-                    ForEach(tabMetas) { meta in
-                        let selected = appState.activeTabIndex == meta.id
-                        Button {
-                            withAnimation(.spring(duration: 0.28)) {
-                                subpageBarExpanded = false
-                                switchToRootTab(meta.id)
-                            }
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: meta.icon)
-                                    .font(.system(size: 19, weight: .semibold))
-                                Text(meta.title)
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .foregroundStyle(selected ? Color.blue : Color.primary.opacity(0.72))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(
-                                selected ? Color.blue.opacity(0.14) : Color.clear,
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.6)
-                )
-                .shadow(color: .black.opacity(0.16), radius: 16, y: 6)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
-                .transition(.scale(scale: 0.85, anchor: .bottomLeading).combined(with: .opacity))
-            }
-        } else {
-            let activeIcon = tabMetas.first(where: { $0.id == appState.activeTabIndex })?.icon ?? "car.fill"
-            Button {
-                withAnimation(.spring(duration: 0.30)) {
-                    subpageBarExpanded = true
-                }
-            } label: {
-                Image(systemName: activeIcon)
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(Color.blue)
-                    .frame(width: 52, height: 52)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(
-                        Circle().stroke(Color.white.opacity(0.32), lineWidth: 0.7)
-                    )
-                    .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
-            }
-            .buttonStyle(.plain)
-            .padding(.leading, 20)
-            .padding(.bottom, 8)
-            .transition(.scale(scale: 0.75).combined(with: .opacity))
-        }
-    }
-
-    private func switchToRootTab(_ idx: Int) {
-        tab0Path.removeAll()
-        tab1Path.removeAll()
-        tab2Path.removeAll()
-        tab3Path.removeAll()
-        appState.activeTabIndex = idx
-    }
+    // MARK: - 路由分发（二级页面隐藏底部栏，不渲染悬浮圆球）
 
     @ViewBuilder
     private func destinationView(for route: NativeRoute, path: Binding<[NativeRoute]>) -> some View {
         switch route {
+        case .bigMap:
+            VehicleLocationFullMapView()
         case .bmsDetail:
             BmsHubAndDetailView()
         case .batteryParameters:

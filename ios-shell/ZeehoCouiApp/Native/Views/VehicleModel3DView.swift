@@ -551,6 +551,7 @@ struct VehicleArtworkSettingsView: View {
     @State private var searchQuery = ""
     @State private var showGlbImporter = false
     @State private var pickedPhotoItem: PhotosPickerItem?
+    @State private var stageMounted = false
 
     private var filteredCatalog: [Vehicle3DAssetManager.RepoModelEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -573,10 +574,19 @@ struct VehicleArtworkSettingsView: View {
         List {
             if let vehicle = appState.selectedVehicle {
                 Section {
-                    VehicleHeroStageView(vehicle: vehicle, preference: draft)
-                        .frame(height: 220)
-                        .listRowInsets(EdgeInsets())
-                        .background(Color(.secondarySystemGroupedBackground))
+                    Group {
+                        if stageMounted {
+                            VehicleHeroStageView(vehicle: vehicle, preference: draft)
+                        } else {
+                            ZStack {
+                                Color(.secondarySystemGroupedBackground)
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .frame(height: 220)
+                    .listRowInsets(EdgeInsets())
+                    .background(Color(.secondarySystemGroupedBackground))
                 }
 
                 Section("展示模式") {
@@ -712,6 +722,9 @@ struct VehicleArtworkSettingsView: View {
             }
         }
         .task {
+            // 延后 240ms 再初始化 WKWebView 3D 展台，避免设置页 push 动画首帧掉帧
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            stageMounted = true
             isLoadingCatalog = true
             repoCatalog = await Vehicle3DAssetManager.fetchRepoCatalog(is3D: true)
             isLoadingCatalog = false

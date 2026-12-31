@@ -1398,42 +1398,23 @@ final class ZeehoCloudClient: @unchecked Sendable {
 
     func fetchRideSummary(vin: String, monthDate: Date = Date(), token: String, userId: String?) async -> RideSummaryStats {
         var stats = RideSummaryStats()
-        let dottedDay = Self.formatDate(Date(), "yyyy.MM.dd")
         let dottedMonth = Self.formatDate(monthDate, "yyyy.MM")
+        let todayDash = Self.formatDate(Date(), "yyyy-MM-dd")
 
+        // 100% 对齐原版 0.26.8 AndroidRideRequests.kt：homeRideInfo + myRideInfo(rideRecordList) + analyse/analyse
         let homeTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/homeRideInfo", query: ["vinNo": vin], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
-        }
-        let dayTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideDayInfo", query: ["date": dottedDay, "vinNo": vin], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
-        }
-        let monthDaysTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/rideMonthInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/homeRideInfo", query: ["vinNo": vin], body: nil, token: token, userId: userId))
         }
         let monthTask = Task<SendableJSONBox, Never> {
-            do {
-                return SendableJSONBox(value: try await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/myRideInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
-            } catch {
-                return SendableJSONBox(value: nil)
-            }
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/myRideInfo", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
+        }
+        let analyseTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/analyse/analyse", query: ["month": dottedMonth, "vinNo": vin], body: nil, token: token, userId: userId))
         }
 
         let homeRes = (await homeTask.value).value
-        let dayRes = (await dayTask.value).value
-        let monthDaysRes = (await monthDaysTask.value).value
         let monthRes = (await monthTask.value).value
+        let analyseRes = (await analyseTask.value).value
 
         if let home = Self.unwrapDict(homeRes?["data"]) {
             stats.todayMileageKm = JSONValue.double(home["rideMileageDay"]) ?? 0
@@ -1442,114 +1423,159 @@ final class ZeehoCloudClient: @unchecked Sendable {
             stats.lastMinutes = JSONValue.int(home["lastRidingTimeUnitMinute"]) ?? 0
             stats.todayMaxSpeedKph = JSONValue.double(home["maxSpeed"] ?? home["maxSpeedDay"]) ?? 0
         }
-        if let day = Self.unwrapDict(dayRes?["data"]) {
-            if let km = JSONValue.double(day["rideMileageDay"] ?? day["rideMileage"]), km > 0 { stats.todayMileageKm = km }
-            if let mins = JSONValue.int(day["ridingTimeDayUnitMinute"] ?? day["ridingTimeUnitMinute"]), mins > 0 { stats.todayMinutes = mins }
-            if let spd = JSONValue.double(day["maxSpeed"] ?? day["maxSpeedDay"]), spd > 0 { stats.todayMaxSpeedKph = spd }
-            stats.accelTimes = JSONValue.int(day["accelerationTimesDay"] ?? day["accelerationTimes"]) ?? stats.accelTimes
-            stats.brakeTimes = JSONValue.int(day["brakesTimesDay"] ?? day["brakesTimes"]) ?? stats.brakeTimes
-            stats.bendTimes = JSONValue.int(day["bendingTimesDay"] ?? day["bendingTimes"]) ?? stats.bendTimes
+
+        // 解析 myRideInfo.data.rideRecordList（全月每日骑行明细）
+        if let monthData = Self.unwrapDict(monthRes?["data"]) {
+            let recordList = (monthData["rideRecordList"] as? [[String: Any]]) ?? Self.unwrapRowArray(monthData)
+            var parsedDays: [RideDayRecord] = []
+            var seenDates = Set<String>()
+            for row in recordList {
+                guard let rawDate = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) else { continue }
+                let normDash = String(rawDate.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "/", with: "-").prefix(10))
+                guard normDash.count == 10, seenDates.insert(normDash).inserted else { continue }
+                let km = max(0, JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0)
+                let mins = max(0, JSONValue.int(row["ridingTimeDayUnitMinute"] ?? row["ridingTimeUnitMinute"]) ?? 0)
+                let spd = max(0, JSONValue.double(row["maxSpeed"] ?? row["maxSpeedDay"]) ?? 0)
+                let acc = max(0, JSONValue.int(row["accelerationTimes"] ?? row["accelerationTimesDay"]) ?? 0)
+                let brk = max(0, JSONValue.int(row["brakesTimes"] ?? row["brakeTimes"] ?? row["brakesTimesDay"]) ?? 0)
+                let bnd = max(0, JSONValue.int(row["bendingTimes"] ?? row["bendTimes"] ?? row["corneringTimes"]) ?? 0)
+                parsedDays.append(RideDayRecord(
+                    dateDash: normDash,
+                    dateDot: normDash.replacingOccurrences(of: "-", with: "."),
+                    mileageKm: km,
+                    durationMinutes: mins,
+                    maxSpeedKph: spd,
+                    accelTimes: acc,
+                    brakeTimes: brk,
+                    bendTimes: bnd
+                ))
+            }
+            parsedDays.sort { $0.dateDash > $1.dateDash }
+            stats.monthDays = parsedDays
+
+            let activeDays = parsedDays.filter { $0.mileageKm > 0 || $0.durationMinutes > 0 }
+            stats.monthMileageKm = activeDays.reduce(0.0) { $0 + $1.mileageKm }
+            stats.monthMinutes = activeDays.reduce(0) { $0 + $1.durationMinutes }
+            stats.monthRideDays = activeDays.count
+            stats.monthMaxSpeedKph = activeDays.map(\.maxSpeedKph).max() ?? 0
+
+            if let todayRow = parsedDays.first(where: { $0.dateDash == todayDash }) {
+                if todayRow.mileageKm > stats.todayMileageKm { stats.todayMileageKm = todayRow.mileageKm }
+                if todayRow.durationMinutes > stats.todayMinutes { stats.todayMinutes = todayRow.durationMinutes }
+                if todayRow.maxSpeedKph > stats.todayMaxSpeedKph { stats.todayMaxSpeedKph = todayRow.maxSpeedKph }
+            }
         }
 
-        let dayRows = Self.unwrapRowArray(monthDaysRes?["data"])
-        if !dayRows.isEmpty {
-            var kmSum = 0.0
-            var minSum = 0
-            var days = Set<String>()
-            for row in dayRows {
-                let km = JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0
-                let mins = JSONValue.int(row["ridingTimeUnitMinute"] ?? row["ridingTimeDayUnitMinute"]) ?? 0
-                let dt = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) ?? ""
-                kmSum += km
-                minSum += mins
-                if !dt.isEmpty && (km > 0 || mins > 0) { days.insert(dt) }
-            }
-            if kmSum > 0 { stats.monthMileageKm = kmSum }
-            if minSum > 0 { stats.monthMinutes = minSum }
-            if !days.isEmpty { stats.monthRideDays = days.count }
-        }
-
-        if let month = monthRes?["data"] as? [String: Any] {
-            if let km = JSONValue.double(month["rideMileageMonth"] ?? month["rideMileage"] ?? month["totalMileage"]), km > stats.monthMileageKm {
-                stats.monthMileageKm = km
-            }
-            if let mins = JSONValue.int(month["ridingTimeMonthUnitMinute"] ?? month["ridingTimeUnitMinute"]), mins > stats.monthMinutes {
-                stats.monthMinutes = mins
-            }
-            if let d = JSONValue.int(month["rideDays"] ?? month["ridingDays"]), d > stats.monthRideDays {
-                stats.monthRideDays = d
-            }
-            stats.monthMaxSpeedKph = JSONValue.double(month["maxSpeedMonth"] ?? month["maxSpeed"]) ?? stats.monthMaxSpeedKph
+        // 解析 analyse/analyse（月度统计与急加速/急刹车/压弯总览）
+        if let an = Self.unwrapDict(analyseRes?["data"]) {
+            if let km = JSONValue.double(an["rideMileage"]), km > stats.monthMileageKm { stats.monthMileageKm = km }
+            if let mins = JSONValue.int(an["ridingTimeUnitMinute"] ?? an["ridingTime"]), mins > stats.monthMinutes { stats.monthMinutes = mins }
+            if let spd = JSONValue.double(an["maxSpeed"]), spd > stats.monthMaxSpeedKph { stats.monthMaxSpeedKph = spd }
+            stats.accelTimes = JSONValue.int(an["accelerationTimes"]) ?? stats.accelTimes
+            stats.brakeTimes = JSONValue.int(an["brakesTimes"] ?? an["brakeTimes"]) ?? stats.brakeTimes
+            stats.bendTimes = JSONValue.int(an["bendingTimes"] ?? an["bendTimes"] ?? an["corneringTimes"]) ?? stats.bendTimes
         }
         return stats
     }
 
-    func fetchRideTracks(vin: String, monthDate: Date = Date(), pageSize: Int = 50, token: String, userId: String?) async throws -> [RideTrack] {
-        let cal = Calendar.current
-        var comps = cal.dateComponents([.year, .month], from: monthDate)
-        comps.day = 1
-        let start = cal.date(from: comps) ?? monthDate
-        let nextMonth = cal.date(byAdding: .month, value: 1, to: start) ?? monthDate
-        let monthEnd = cal.date(byAdding: .day, value: -1, to: nextMonth) ?? monthDate
-        let end = min(monthEnd, Date())
-        let year = cal.component(.year, from: start)
+    /// 100% 对齐原版 AppFeatureEndpoints.kt & AndroidRideRequests.kt：按具体日期拉取单日全部分段轨迹（ridetrack_v2）
+    func fetchRideTracksForDate(
+        vin: String,
+        dateDash: String,
+        token: String,
+        userId: String?
+    ) async -> [RideTrack] {
+        let cleanDash = String(dateDash.replacingOccurrences(of: ".", with: "-").prefix(10))
+        guard cleanDash.count == 10 else { return [] }
+        let monthDash = String(cleanDash.prefix(7))
+        let targetDot = cleanDash.replacingOccurrences(of: "-", with: ".")
+        let year = Int(cleanDash.prefix(4)) ?? Calendar.current.component(.year, from: Date())
 
-        let startDateStr = Self.formatDate(start, "yyyy-MM-dd")
-        let endDateStr = Self.formatDate(end, "yyyy-MM-dd")
-        let startMonthStr = Self.formatDate(start, "yyyy-MM")
-        let endMonthStr = Self.formatDate(end, "yyyy-MM")
+        var collected: [RideTrack] = []
+        var seen = Set<String>()
+        for page in 1...10 {
+            let query: [String: String] = [
+                "endDate": "",
+                "page": "\(page)",
+                "pageSize": "20",
+                "startDate": "",
+                "startDateTime": cleanDash,
+                "startTime": monthDash,
+                "vinNo": vin,
+            ]
+            guard let res = try? await sendApp(
+                method: "GET",
+                path: "/v1.0/app/cfmotoserverapp/ridetrack_v2",
+                query: query,
+                body: nil,
+                token: token,
+                userId: userId
+            ) else { break }
+            let code = Self.codeString(res["code"])
+            guard code == "10000" else { break }
+            let pageTracks = Self.parseRideTracks(res["data"], defaultYear: year)
+            let dayTracks = pageTracks.filter { $0.dayKey == targetDot || $0.startTimeText.replacingOccurrences(of: ".", with: "-").hasPrefix(cleanDash) }
+            var added = 0
+            for t in dayTracks where seen.insert(t.id).inserted {
+                collected.append(t)
+                added += 1
+            }
+            if pageTracks.count < 20 || added == 0 { break }
+        }
+        return collected.sorted { $0.startTimeText > $1.startTimeText }
+    }
+
+    /// 按 myRideInfo.rideRecordList 有骑行记录的日期批量拉取整月全部轨迹段（杜绝只返回 1 号或遗漏日期）
+    func fetchRideTracks(
+        vin: String,
+        monthDate: Date = Date(),
+        activeDays: [RideDayRecord] = [],
+        token: String,
+        userId: String?
+    ) async -> [RideTrack] {
+        let monthDash = Self.formatDate(monthDate, "yyyy-MM")
+        let todayDash = Self.formatDate(Date(), "yyyy-MM-dd")
+
+        var targetDates = activeDays
+            .filter { $0.dateDash.hasPrefix(monthDash) && ($0.mileageKm > 0 || $0.durationMinutes > 0) }
+            .map(\.dateDash)
+        if todayDash.hasPrefix(monthDash) && !targetDates.contains(todayDash) {
+            targetDates.insert(todayDash, at: 0)
+        }
+        // 若 myRideInfo 未返回日期列表，则按该月最近 7 天兜底探测
+        if targetDates.isEmpty {
+            let cal = Calendar.current
+            var comps = cal.dateComponents([.year, .month], from: monthDate)
+            comps.day = 1
+            let start = cal.date(from: comps) ?? monthDate
+            let nextMonth = cal.date(byAdding: .month, value: 1, to: start) ?? monthDate
+            let monthEnd = cal.date(byAdding: .day, value: -1, to: nextMonth) ?? monthDate
+            let anchor = min(monthEnd, Date())
+            for offset in 0..<7 {
+                if let d = cal.date(byAdding: .day, value: -offset, to: anchor) {
+                    let s = Self.formatDate(d, "yyyy-MM-dd")
+                    if s.hasPrefix(monthDash) { targetDates.append(s) }
+                }
+            }
+        }
 
         var all: [RideTrack] = []
         var seen = Set<String>()
-        let batchSize = 5
-        let maxPages = 35
-        var pageStart = 1
-
-        outerLoop: while pageStart <= maxPages {
-            let pageEnd = min(pageStart + batchSize - 1, maxPages)
-            let pageTasks: [(Int, Task<[RideTrack], Never>)] = (pageStart...pageEnd).map { page in
-                let query: [String: String] = [
-                    "endDateTime": endDateStr,
-                    "endTime": endMonthStr,
-                    "page": "\(page)",
-                    "pageSize": "\(pageSize)",
-                    "startDateTime": startDateStr,
-                    "startTime": startMonthStr,
-                    "vinNo": vin,
-                ]
-                let task = Task<[RideTrack], Never> {
-                    guard let res = try? await self.sendApp(
-                        method: "GET",
-                        path: "/v1.0/app/cfmotoserverapp/ridetrack_v2",
-                        query: query,
-                        body: nil,
-                        token: token,
-                        userId: userId
-                    ) else {
-                        return []
-                    }
-                    let code = Self.codeString(res["code"])
-                    guard code.isEmpty || code == "10000" else { return [] }
-                    return Self.parseRideTracks(res["data"], defaultYear: year)
+        var idx = 0
+        while idx < targetDates.count {
+            let slice = Array(targetDates[idx..<min(idx + 4, targetDates.count)])
+            let tasks = slice.map { dateStr in
+                Task<[RideTrack], Never> {
+                    await self.fetchRideTracksForDate(vin: vin, dateDash: dateStr, token: token, userId: userId)
                 }
-                return (page, task)
             }
-            var batchResults: [(Int, [RideTrack])] = []
-            for (page, task) in pageTasks {
-                let tracks = await task.value
-                batchResults.append((page, tracks))
-            }
-
-            for (_, batch) in batchResults {
-                if batch.isEmpty { break outerLoop }
-                var added = 0
-                for track in batch where seen.insert(track.id).inserted {
-                    all.append(track)
-                    added += 1
+            for task in tasks {
+                let dayTracks = await task.value
+                for t in dayTracks where seen.insert(t.id).inserted {
+                    all.append(t)
                 }
-                if added == 0 { break outerLoop }
             }
-            pageStart += batchSize
+            idx += 4
         }
 
         return all.sorted {

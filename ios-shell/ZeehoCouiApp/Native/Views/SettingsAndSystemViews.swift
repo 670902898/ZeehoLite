@@ -6,125 +6,83 @@ import UniformTypeIdentifiers
 /// Tab 3：设置与车机互联总控页（聚合车机互联、电池 BMS/台账、仪表壁纸/主题/音效、胎压曲线、OTA、小组件灵动岛、每日签到任务、多账号与诊断日志）
 struct SettingsTabView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bmsManager: ExternalBmsManager
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
     @Binding var path: [NativeRoute]
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                accountSummaryHeader
-
-                settingsGroup("车机互联与蓝牙硬件") {
-                    settingsNavRow("离屏地图投屏导航", subtitle: "锁屏后台持续推流 H.264 导航画面", icon: "map.fill", tint: .blue, route: .offscreenNavCast)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("蓝牙孪生仪表", subtitle: "实时功率 · 极光 HUD · GPS 真实车速", icon: "gauge.with.dots.needle.67percent", tint: .purple, route: .bluetoothGauge)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("感应解锁 3.0 双蓝牙向导", subtitle: "ZEEHOK1 + ZEEHOK2 系统级 HID 配对", icon: "wave.3.forward.circle.fill", tint: .green, route: .inductiveUnlock3)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow(
-                        "蓝牙电池 BMS",
-                        subtitle: bmsManager.isConnected ? "已连接 \(bmsManager.connectedDeviceName ?? "保护板")" : "20S 单体压差监控与容量自动同步",
-                        icon: "bolt.batteryblock.fill",
-                        tint: .mint,
-                        route: .bmsDetail
-                    )
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("ReplayKit 屏幕镜像", subtitle: "将高德或全屏画面投射至 6.2 寸仪表", icon: "airplayvideo", tint: .cyan, route: .screenMirrorCast)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("Apple CarPlay 桥接", subtitle: "MFi 虚拟配件会话与预览", icon: "car.circle.fill", tint: .indigo, route: .carPlayHost)
-                }
-
-                settingsGroup("电池、胎压与仪表个性化") {
-                    settingsNavRow("电池参数与续航自学习", subtitle: "Z-Link 额定能量 kWh 与充电时间校准", icon: "slider.horizontal.below.square.and.square.filled", tint: .orange, route: .batteryParameters)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("电池充放电历史与趋势曲线", subtitle: "31 天台账 · 充电记录 · 电压/温度/SOC 曲线", icon: "chart.xyaxis.line", tint: .green, route: .batteryHistory)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("胎压曲线与云端报警阈值", subtitle: "24h / 7d 胎压胎温走势与安全区间设置", icon: "tirepressure", tint: .cyan, route: .tireDetail)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("3D 车模与车身烤漆涂装", subtitle: "zeeho-3d-models 官方全系 3D/2D 库与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("仪表壁纸库与上传", subtitle: "相册裁切上传云端 · 一键下发车机仪表", icon: "photo.on.rectangle.angled", tint: .purple, route: .meterWallpapers)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("官方仪表主题商城", subtitle: "浏览官方仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("自定义音效（4 槽位 / 市场 / BLE2）", subtitle: "云端槽位绑定、上传删除、试听与 BLE2 传输", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("车机 OTA 固件与升级记录", subtitle: "版本检查、更新说明与历史 OTA 记录", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
-                }
-
-                settingsGroup("系统能力、积分与诊断") {
-                    settingsNavRow("桌面小组件、灵动岛与后台保活", subtitle: "单实例防重实时活动 · 充电定位保活", icon: "platter.filled.top.iphone", tint: .blue, route: .systemSurfaces)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("每日签到、积分任务与成长等级", subtitle: "一键签到 · 每日分享领分 · 盲盒与成长勋章", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("车辆消息通知中心", subtitle: "多分类消息 · 单条已读与滑动删除", icon: "bell.badge.fill", tint: .yellow, route: .messages)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、4G 服务到期与绑车", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
-                    Divider().padding(.leading, 48)
-                    settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行、控车与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
+        List {
+            Section {
+                NavigationLink(value: NativeRoute.garageAndAccounts) {
+                    accountSummaryContent
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 36)
+
+            Section("车机互联与蓝牙硬件") {
+                settingsNavRow("离屏地图投屏导航", subtitle: "锁屏后台持续推流 H.264 导航画面", icon: "map.fill", tint: .blue, route: .offscreenNavCast)
+                settingsNavRow("蓝牙孪生仪表", subtitle: "实时功率 · 极光 HUD · GPS 真实车速", icon: "gauge.with.dots.needle.67percent", tint: .purple, route: .bluetoothGauge)
+                settingsNavRow("感应解锁 3.0 双蓝牙向导", subtitle: "ZEEHOK1 + ZEEHOK2 系统级 HID 配对", icon: "wave.3.forward.circle.fill", tint: .green, route: .inductiveUnlock3)
+                settingsNavRow(
+                    "蓝牙电池 BMS",
+                    subtitle: bmsManager.isConnected ? "已连接 \(bmsManager.connectedDeviceName ?? "保护板")" : "20S 单体压差监控与容量自动同步",
+                    icon: "bolt.batteryblock.fill",
+                    tint: .mint,
+                    route: .bmsDetail
+                )
+                settingsNavRow("ReplayKit 屏幕镜像", subtitle: "将高德或全屏画面投射至 6.2 寸仪表", icon: "airplayvideo", tint: .cyan, route: .screenMirrorCast)
+                settingsNavRow("Apple CarPlay 桥接", subtitle: "自动识别车机 Wi-Fi 密码 · MFi 虚拟配件会话", icon: "car.circle.fill", tint: .indigo, route: .carPlayHost)
+            }
+
+            Section("电池、胎压与仪表个性化") {
+                settingsNavRow("电池参数与续航自学习", subtitle: "Z-Link 额定能量 kWh 与充电时间校准", icon: "slider.horizontal.below.square.and.square.filled", tint: .orange, route: .batteryParameters)
+                settingsNavRow("电池充放电历史与趋势曲线", subtitle: "31 天台账 · 充电记录 · 电压/温度/SOC 曲线", icon: "chart.xyaxis.line", tint: .green, route: .batteryHistory)
+                settingsNavRow("胎压曲线与云端报警阈值", subtitle: "24h / 7d 胎压胎温走势与安全区间设置", icon: "tirepressure", tint: .cyan, route: .tireDetail)
+                settingsNavRow("3D 车模与车身烤漆涂装", subtitle: "zeeho-3d-models 官方全系 3D/2D 库与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
+                settingsNavRow("仪表壁纸库与上传", subtitle: "相册裁切上传云端 · 一键下发车机仪表", icon: "photo.on.rectangle.angled", tint: .purple, route: .meterWallpapers)
+                settingsNavRow("官方仪表主题商城", subtitle: "浏览官方仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
+                settingsNavRow("自定义音效（4 槽位 / 市场 / BLE2）", subtitle: "云端槽位绑定、上传删除、试听与 BLE2 传输", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
+                settingsNavRow("车机 OTA 固件与升级记录", subtitle: "版本检查、更新说明与历史 OTA 记录", icon: "arrow.down.circle.fill", tint: .teal, route: .otaInfo)
+            }
+
+            Section("系统能力、积分与诊断") {
+                settingsNavRow("桌面小组件、灵动岛与后台保活", subtitle: "单实例防重实时活动 · 充电定位保活", icon: "platter.filled.top.iphone", tint: .blue, route: .systemSurfaces)
+                settingsNavRow("每日签到、积分任务与成长等级", subtitle: "一键签到 · 每日分享领分 · 盲盒与成长勋章", icon: "gift.fill", tint: .orange, route: .pointsAndSignIn)
+                settingsNavRow("车辆消息通知中心", subtitle: "多分类消息 · 单条已读与滑动删除", icon: "bell.badge.fill", tint: .yellow, route: .messages)
+                settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、4G 服务到期与绑车", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
+                settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行、控车与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
+            }
         }
-        .background(Color(.systemGroupedBackground))
+        .listStyle(.insetGrouped)
         .navigationTitle("设置")
     }
 
-    private var accountSummaryHeader: some View {
-        Button {
-            path.append(.garageAndAccounts)
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(appState.activeAccount?.displayTitle ?? "极核车主")
-                        .font(.headline)
-                        .foregroundStyle(Color.primary)
-                    Text("已聚合 \(appState.accountSnapshot.accounts.count) 个账号 · \(appState.vehicles.count) 台车辆 · 当前 \(appState.selectedVehicle?.name ?? "—")")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                    if !appState.vehicleServiceStatus.endDateText.isEmpty {
-                        let daysText = appState.vehicleServiceStatus.daysLeft.map { "（剩余 \($0) 天）" } ?? ""
-                        Text("4G 车联网服务至 \(appState.vehicleServiceStatus.endDateText)\(daysText)")
-                            .font(.caption2)
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
+    private var accountSummaryContent: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(appState.activeAccount?.displayTitle ?? "极核车主")
+                    .font(.headline)
+                    .foregroundStyle(Color.primary)
+                Text("已聚合 \(appState.accountSnapshot.accounts.count) 个账号 · \(appState.vehicles.count) 台车辆 · 当前 \(appState.selectedVehicle?.name ?? "—")")
                     .font(.caption)
                     .foregroundStyle(Color.secondary)
+                if !appState.vehicleServiceStatus.endDateText.isEmpty {
+                    let daysText = appState.vehicleServiceStatus.daysLeft.map { "（剩余 \($0) 天）" } ?? ""
+                    Text("4G 车联网服务至 \(appState.vehicleServiceStatus.endDateText)\(daysText)")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                }
             }
-            .padding(16)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
-        .buttonStyle(.plain)
-    }
-
-    private func settingsGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color.secondary)
-                .padding(.horizontal, 4)
-            VStack(spacing: 0) {
-                content()
-            }
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        }
+        .padding(.vertical, 4)
     }
 
     private func settingsNavRow(_ title: String, subtitle: String, icon: String, tint: Color, route: NativeRoute) -> some View {
-        Button {
-            path.append(route)
-        } label: {
+        NavigationLink(value: route) {
             HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 30, height: 30)
                     .background(tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -132,15 +90,9 @@ struct SettingsTabView: View {
                     Text(title).font(.body).foregroundStyle(Color.primary)
                     Text(subtitle).font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.vertical, 2)
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -211,7 +163,7 @@ struct SystemSurfacesSettingsView: View {
 
 struct AudioMarketAndPushView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @EnvironmentObject private var bleManager: ZeehoBleVehicleManager
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
 
     enum AudioTab: String, CaseIterable, Identifiable {
         case cloud = "车机云端槽位"
@@ -276,8 +228,10 @@ struct AudioMarketAndPushView: View {
         }
         .navigationTitle("自定义音效")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { loadBundledMarket() }
-        .task { await reloadCloudAudio() }
+        .task {
+            await loadBundledMarketAsync()
+            await reloadCloudAudio()
+        }
         .refreshable { await reloadCloudAudio() }
         .onDisappear {
             player?.pause()
@@ -524,24 +478,28 @@ struct AudioMarketAndPushView: View {
         }
     }
 
-    private func loadBundledMarket() {
-        let candidates: [URL?] = [
-            Bundle.main.url(forResource: "coui_audio_market", withExtension: "json"),
-            Bundle.main.resourceURL?.appendingPathComponent("Resources/coui_audio_market.json"),
-        ]
-        guard let url = candidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-              let data = try? Data(contentsOf: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = root["items"] as? [[String: Any]] else { return }
-        marketItems = arr.compactMap { row in
-            guard let id = JSONValue.string(row["id"]),
-                  let name = JSONValue.string(row["name"]),
-                  let link = JSONValue.string(row["url"]) else { return nil }
-            let cat = JSONValue.string(row["category"]) ?? "精选"
-            let author = JSONValue.string(row["author"]) ?? "极核社区"
-            let ms = JSONValue.int(row["duration_ms"]) ?? 0
-            return AudioMarketItem(id: id, title: name, category: cat, author: author, url: link, durationText: "\(max(1, ms / 1000))s")
-        }
+    private func loadBundledMarketAsync() async {
+        guard marketItems.isEmpty else { return }
+        let loaded = await Task.detached(priority: .userInitiated) { () -> [AudioMarketItem] in
+            let candidates: [URL?] = [
+                Bundle.main.url(forResource: "coui_audio_market", withExtension: "json"),
+                Bundle.main.resourceURL?.appendingPathComponent("Resources/coui_audio_market.json"),
+            ]
+            guard let url = candidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+                  let data = try? Data(contentsOf: url),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = root["items"] as? [[String: Any]] else { return [] }
+            return arr.compactMap { row in
+                guard let id = JSONValue.string(row["id"]),
+                      let name = JSONValue.string(row["name"]),
+                      let link = JSONValue.string(row["url"]) else { return nil }
+                let cat = JSONValue.string(row["category"]) ?? "精选"
+                let author = JSONValue.string(row["author"]) ?? "极核社区"
+                let ms = JSONValue.int(row["duration_ms"]) ?? 0
+                return AudioMarketItem(id: id, title: name, category: cat, author: author, url: link, durationText: "\(max(1, ms / 1000))s")
+            }
+        }.value
+        marketItems = loaded
     }
 
     private func togglePreviewUrl(id: String, rawUrl: String) {
@@ -961,23 +919,29 @@ struct MessageCenterView: View {
 struct DiagnosticsLogView: View {
     @ObservedObject private var logger = DiagnosticsStore.shared
     @EnvironmentObject private var appState: NativeAppState
+    @State private var cachedExportContent = ""
 
     var body: some View {
-        let exportContent = logger.exportText(
-            extraSummary: "SelectedVehicle: \(appState.selectedVehicle?.name ?? "none") (VIN suffix: \(appState.selectedVehicle?.vinSuffix ?? "-"))"
-        )
-
         List {
             Section {
-                ShareLink(
-                    item: exportContent,
-                    preview: SharePreview("zeeho-native-ios-log.txt")
-                ) {
-                    Label("分享 / 导出完整诊断日志 (.txt)", systemImage: "square.and.arrow.up")
+                if !cachedExportContent.isEmpty {
+                    ShareLink(
+                        item: cachedExportContent,
+                        preview: SharePreview("zeeho-native-ios-log.txt")
+                    ) {
+                        Label("分享 / 导出完整诊断日志 (.txt)", systemImage: "square.and.arrow.up")
+                    }
+                } else {
+                    Button {
+                        rebuildExportContent()
+                    } label: {
+                        Label("正在准备导出日志…", systemImage: "square.and.arrow.up")
+                    }
                 }
 
                 Button("清空本地缓存日志", role: .destructive) {
                     logger.clear()
+                    rebuildExportContent()
                 }
             }
 
@@ -1005,6 +969,17 @@ struct DiagnosticsLogView: View {
             }
         }
         .navigationTitle("诊断日志")
+        .task(id: logger.entries.count) {
+            // 等待推页动画结束后再拼装完整导出文本，避免进入日志页卡顿掉帧
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            rebuildExportContent()
+        }
+    }
+
+    private func rebuildExportContent() {
+        cachedExportContent = logger.exportText(
+            extraSummary: "SelectedVehicle: \(appState.selectedVehicle?.name ?? "none") (VIN suffix: \(appState.selectedVehicle?.vinSuffix ?? "-"))"
+        )
     }
 
     private func badgeColor(_ level: DiagnosticsStore.Level) -> Color {

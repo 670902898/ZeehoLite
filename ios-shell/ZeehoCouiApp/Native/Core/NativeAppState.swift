@@ -74,6 +74,16 @@ final class NativeAppState: ObservableObject {
     @Published var pointsDashboard = PointsDashboard()
     @Published var messages: [MessageItem] = []
 
+    // 派生计算缓存（避免每次 SwiftUI View.body 重绘都遍历 31 天台账，根治页面滑动/跳转掉帧）
+    @Published private(set) var cachedRangeEstimate = ZLinkRangeEstimateResult(
+        fullKm: nil, remainingKm: nil, learningProgressPct: 0, segmentCount: 0,
+        totalLearnedSocDrop: 0, standbyRatePctPerDay: 0, whPerKm: nil, kmPerTenPercent: nil,
+        drivenKmSinceCharge: nil, usedSocSinceCharge: nil, lowReserve: false, isColdStartBlended: true
+    )
+    @Published private(set) var cachedDisplayRangeKm: Double = 0
+    @Published private(set) var cachedChargeCalibration = ZLinkChargeCalibrationResult()
+    @Published private(set) var cachedChargeEta: ZLinkChargeEtaResult?
+
     // 外观、胎径与系统能力
     @Published var rearTireSpec: RearTireSpecOption = {
         let raw = UserDefaults.standard.string(forKey: "zeehocoui.native.rear_tire.v1") ?? RearTireSpecOption.stock90_90_10.rawValue
@@ -81,6 +91,7 @@ final class NativeAppState: ObservableObject {
     }() {
         didSet {
             UserDefaults.standard.set(rearTireSpec.rawValue, forKey: "zeehocoui.native.rear_tire.v1")
+            recomputeDerivedMetrics()
         }
     }
 
@@ -159,6 +170,7 @@ final class NativeAppState: ObservableObject {
                 liveVoltageV: bmsReading.voltageV
             )
             BatteryAndRangeStore.shared.recordObservation(vehicle: vehicle, battery: self.batteryStatus, liveBms: bmsReading)
+            self.recomputeDerivedMetrics()
             self.synchronizeWidgetsAndLiveActivity()
         }
 
@@ -200,70 +212,77 @@ final class NativeAppState: ObservableObject {
         return BatteryAndRangeStore.shared.preferences(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
     }
 
-    var currentRangeEstimate: ZLinkRangeEstimateResult {
+    var currentRangeEstimate: ZLinkRangeEstimateResult { cachedRangeEstimate }
+
+    /// 首页与灵动岛/小组件统一展示的剩余续航（严格遵循用户选择的续航来源，O(1) 读缓存！）
+    var displayRangeKm: Double { cachedDisplayRangeKm }
+
+    var currentChargeCalibration: ZLinkChargeCalibrationResult { cachedChargeCalibration }
+
+    var currentChargeEta: ZLinkChargeEtaResult? { cachedChargeEta }
+
+    /// 当车况、电池参数、台账或 BMS 更新时集中重算派生续航与充电时间（杜绝 View.body 重复循环计算）
+    func recomputeDerivedMetrics() {
         guard let v = selectedVehicle else {
-            return ZLinkRangeEstimateResult(
+            cachedRangeEstimate = ZLinkRangeEstimateResult(
                 fullKm: nil, remainingKm: nil, learningProgressPct: 0, segmentCount: 0,
                 totalLearnedSocDrop: 0, standbyRatePctPerDay: 0, whPerKm: nil, kmPerTenPercent: nil,
                 drivenKmSinceCharge: nil, usedSocSinceCharge: nil, lowReserve: false, isColdStartBlended: true
             )
+            cachedDisplayRangeKm = 0
+            cachedChargeCalibration = ZLinkChargeCalibrationResult()
+            cachedChargeEta = nil
+            return
         }
         let prefs = currentBatteryPrefs
         let records = BatteryAndRangeStore.shared.records(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
-        let charging = (ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading?.isCharging : nil) ?? v.isCharging
-        return ZLinkRangeAndChargeAlgorithms.estimateRange(
+        let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
+        let isCharging = liveBms?.isCharging ?? v.isCharging
+        let soc = displaySocDouble
+
+        let est = ZLinkRangeAndChargeAlgorithms.estimateRange(
             records: records,
-            currentSoc: displaySocDouble,
+            currentSoc: soc,
             currentOdometerKm: v.totalMileageKm,
-            isCharging: charging,
+            isCharging: isCharging,
             apiReportedRangeKm: v.rangeKm,
             batteryTotalWh: prefs.ratedWh,
             tireFactor: rearTireSpec.factor
         )
-    }
+        cachedRangeEstimate = est
 
-    /// 首页与灵动岛/小组件统一展示的剩余续航（严格遵循用户选择的续航来源！）
-    var displayRangeKm: Double {
-        guard let v = selectedVehicle else { return 0 }
-        let prefs = currentBatteryPrefs
         switch prefs.rangeMode {
         case .vehicle:
-            return ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+            cachedDisplayRangeKm = ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
         case .custom:
-            let usable = ZLinkRangeAndChargeAlgorithms.usableSoc(displaySocDouble)
-            return ZLinkRangeAndChargeAlgorithms.round1(prefs.customFullRangeKm * usable / 100.0)
+            let usable = ZLinkRangeAndChargeAlgorithms.usableSoc(soc)
+            cachedDisplayRangeKm = ZLinkRangeAndChargeAlgorithms.round1(prefs.customFullRangeKm * usable / 100.0)
         case .estimated:
-            return currentRangeEstimate.remainingKm ?? ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+            cachedDisplayRangeKm = est.remainingKm ?? ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
         }
-    }
 
-    var currentChargeCalibration: ZLinkChargeCalibrationResult {
-        guard let v = selectedVehicle else { return ZLinkChargeCalibrationResult() }
-        let records = BatteryAndRangeStore.shared.records(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
-        return ZLinkRangeAndChargeAlgorithms.calibrateChargeTime(records: records, batteryTotalWh: currentBatteryPrefs.ratedWh)
-    }
+        let cal = ZLinkRangeAndChargeAlgorithms.calibrateChargeTime(records: records, batteryTotalWh: prefs.ratedWh)
+        cachedChargeCalibration = cal
 
-    var currentChargeEta: ZLinkChargeEtaResult? {
-        guard let v = selectedVehicle else { return nil }
-        let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
-        let isCharging = liveBms?.isCharging ?? v.isCharging
-        guard isCharging else { return nil }
-        let prefs = currentBatteryPrefs
-        let powerW: Double? = {
-            if let bms = liveBms, abs(bms.powerW) >= 20 { return Double(abs(bms.powerW)) }
-            if let p = batteryStatus?.powerW, abs(p) >= 20 { return abs(p) }
-            if let p = v.powerW, abs(p) >= 20 { return abs(p) }
-            return nil
-        }()
-        return ZLinkRangeAndChargeAlgorithms.estimateChargeEta(
-            currentSoc: displaySocDouble,
-            currentPowerW: powerW,
-            batteryTotalWh: prefs.ratedWh,
-            calibration: currentChargeCalibration,
-            correctionEnabled: prefs.chargeCorrectionEnabled,
-            scale: prefs.chargeTimeScale,
-            fallbackMinutes: v.expectFullMinutes
-        )
+        if isCharging {
+            let powerW: Double? = {
+                if let bms = liveBms, abs(bms.powerW) >= 20 { return Double(abs(bms.powerW)) }
+                if let p = batteryStatus?.powerW, abs(p) >= 20 { return abs(p) }
+                if let p = v.powerW, abs(p) >= 20 { return abs(p) }
+                return nil
+            }()
+            cachedChargeEta = ZLinkRangeAndChargeAlgorithms.estimateChargeEta(
+                currentSoc: soc,
+                currentPowerW: powerW,
+                batteryTotalWh: prefs.ratedWh,
+                calibration: cal,
+                correctionEnabled: prefs.chargeCorrectionEnabled,
+                scale: prefs.chargeTimeScale,
+                fallbackMinutes: v.expectFullMinutes
+            )
+        } else {
+            cachedChargeEta = nil
+        }
     }
 
     // MARK: - 生命周期与轮询
@@ -372,6 +391,7 @@ final class NativeAppState: ObservableObject {
         accountSnapshot.selectedVin = vehicle.vinNo
         accountSnapshot.selectedVehicleOwnerId = vehicle.ownerAccountId
         NativeAccountStore.shared.save(accountSnapshot)
+        recomputeDerivedMetrics()
         ExternalBmsManager.shared.autoConnectIfRemembered(currentVin: vehicle.vinNo)
         Task { await refreshCurrentVehicleDetail(silent: false) }
     }
@@ -495,6 +515,7 @@ final class NativeAppState: ObservableObject {
 
         let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
         BatteryAndRangeStore.shared.recordObservation(vehicle: merged, battery: bat, liveBms: liveBms)
+        recomputeDerivedMetrics()
         ExternalBmsManager.shared.autoConnectIfRemembered(currentVin: merged.vinNo)
 
         // 同步 App Group 续航偏好与小组件/单实例灵动岛
@@ -503,31 +524,55 @@ final class NativeAppState: ObservableObject {
         synchronizeWidgetsAndLiveActivity()
 
         if monthRides.isEmpty {
-            await reloadMonthRides(month: selectedRideMonth)
+            await reloadMonthRides(month: selectedRideMonth, preloadedSummary: rSum)
         }
     }
 
-    func reloadMonthRides(month: Date) async {
+    func reloadMonthRides(month: Date, preloadedSummary: RideSummaryStats? = nil) async {
         selectedRideMonth = month
         guard let vehicle = selectedVehicle,
               let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
         let vin = vehicle.vinNo
         let token = ownerAcc.token
         let userId = ownerAcc.userId
-        let tracksTask = Task<[RideTrack]?, Never> {
-            do {
-                return try await ZeehoCloudClient.shared.fetchRideTracks(vin: vin, monthDate: month, token: token, userId: userId)
-            } catch {
-                return nil
-            }
+
+        // 第一步：获取当月每日骑行记录（myRideInfo.rideRecordList）+ 月度分析（analyse/analyse）
+        let sum: RideSummaryStats
+        if let preloadedSummary, ZeehoCloudClient.formatDate(month, "yyyy.MM") == ZeehoCloudClient.formatDate(Date(), "yyyy.MM"), !preloadedSummary.monthDays.isEmpty {
+            sum = preloadedSummary
+        } else {
+            sum = await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: month, token: token, userId: userId)
         }
-        let summaryTask = Task<RideSummaryStats, Never> {
-            await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: month, token: token, userId: userId)
-        }
-        let tracks = await tracksTask.value
-        let sum = await summaryTask.value
-        if let tracks { monthRides = tracks }
         rideSummary = sum
+
+        // 第二步：按有骑行记录的真实日期拉取 ridetrack_v2 全量分段轨迹
+        let tracks = await ZeehoCloudClient.shared.fetchRideTracks(
+            vin: vin,
+            monthDate: month,
+            activeDays: sum.monthDays,
+            token: token,
+            userId: userId
+        )
+        monthRides = tracks
+    }
+
+    /// 单独刷新某一天（如今日行程）的全部轨迹段
+    func reloadDayRides(dateDash: String) async {
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+        let dayDot = dateDash.replacingOccurrences(of: "-", with: ".")
+        let dayTracks = await ZeehoCloudClient.shared.fetchRideTracksForDate(
+            vin: vehicle.vinNo,
+            dateDash: dateDash,
+            token: ownerAcc.token,
+            userId: ownerAcc.userId
+        )
+        var merged = monthRides.filter { $0.dayKey != dayDot }
+        merged.append(contentsOf: dayTracks)
+        monthRides = merged.sorted {
+            if $0.dayKey != $1.dayKey { return $0.dayKey > $1.dayKey }
+            return $0.startTimeText > $1.startTimeText
+        }
     }
 
     func reloadVehicleSettings() async {

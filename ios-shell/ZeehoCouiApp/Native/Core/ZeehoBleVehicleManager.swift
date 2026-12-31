@@ -303,6 +303,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     nonisolated static let hidReportMapUUID = CBUUID(string: "2A4B")
     nonisolated static let hidInfoUUID = CBUUID(string: "2A4A")
     nonisolated static let hidReportUUID = CBUUID(string: "2A4D")
+    nonisolated static let hidProtocolModeUUID = CBUUID(string: "2A4E")
     nonisolated static let fff0ServiceUUID = CBUUID(string: "FFF0")
 
     struct CandidateBikePeripheral: Identifiable, Equatable {
@@ -312,18 +313,20 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         var hasB354: Bool
         var hasB555: Bool
         var hasHID: Bool
+        var manufacturerDataHex: String = ""
 
         var isBle2Hmi: Bool {
             let u = name.uppercased()
-            return u.hasPrefix("ZEEHOK2") || (hasB555 && !hasB354)
+            return u.hasPrefix("ZEEHOK2") || u.contains("HMI") || (hasB555 && !hasB354)
         }
 
         var roleBadge: String {
             let u = name.uppercased()
             if u.hasPrefix("ZEEHOK1") { return "BLE1 · T-Box 主控" }
-            if u.hasPrefix("ZEEHOK2") { return "BLE2 · HMI 仪表" }
+            if u.hasPrefix("ZEEHOK2") || u.contains("HMI") { return "BLE2 · HMI 仪表" }
             if hasB354 { return "BLE1 · 车机认证" }
             if hasB555 { return "BLE2 · 仪表通道" }
+            if hasHID { return "HID 1812 通道" }
             return "极核车机"
         }
     }
@@ -389,22 +392,31 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
 
     private var central: CBCentralManager?
     private var peripherals: [UUID: CBPeripheral] = [:]
+    private var discoveredMfgData: [UUID: Data] = [:]
+    private var discoveredAdvServices: [UUID: [CBUUID]] = [:]
     private var activePeripheral: CBPeripheral?
     private var controlWriteChar: CBCharacteristic?
     private var controlNotifyChar: CBCharacteristic?
     private var discoveredServices: [CBService] = []
+    private var pendingCharDiscoveryCount: Int = 0
     private var hidCharacteristics: [CBCharacteristic] = []
 
     private let parser = BikeFrameCodec.StreamParser()
     private var locationManager: CLLocationManager?
 
-    // 异步挂起续体（用于串联连接、服务发现、帧应答与系统 0x1812 HID 配对弹窗）
+    // 异步挂起续体（用于串联连接、服务发现、帧应答与顺序式 0x1812 HID 配对弹窗）
     private var connectContinuation: CheckedContinuation<Bool, Never>?
     private var serviceReadyContinuation: CheckedContinuation<Bool, Never>?
     private var awaitedCommand: UInt8?
     private var frameContinuation: CheckedContinuation<BikeFrameCodec.Frame?, Never>?
-    private var hidBondContinuation: CheckedContinuation<(Bool, String), Never>?
+    private var pendingReadCharUUID: CBUUID?
+    private var readContinuation: CheckedContinuation<(Data?, String), Never>?
+    private var pendingNotifyCharUUID: CBUUID?
+    private var notifyContinuation: CheckedContinuation<(Bool, String), Never>?
     private var activeAesKey: String = ""
+    private var scanVehicleHintMac1: String = ""
+    private var scanVehicleHintMac2: String = ""
+    private var scanVehicleHintVin: String = ""
 
     private let phoneIdKey = "zeehocoui.inductive.phone_id.v1"
     private let savedBle1Prefix = "zeehocoui.gauge.peripheral.v1."
@@ -435,9 +447,16 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
 
     // MARK: - 扫描与候选分级
 
-    func startScan() {
+    func startScan(vehicle: Vehicle? = nil) {
         ensureCentral()
         candidates.removeAll()
+        discoveredMfgData.removeAll()
+        discoveredAdvServices.removeAll()
+        if let v = vehicle {
+            scanVehicleHintMac1 = v.bluetoothMac ?? ""
+            scanVehicleHintMac2 = v.hmiBluetoothMac ?? ""
+            scanVehicleHintVin = v.vinNo
+        }
         guard let central else { return }
         guard central.state == .poweredOn else {
             statusMessage = "请先开启系统蓝牙并授予权限"
@@ -452,15 +471,23 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         ])
         for p in sysConnected {
             let name = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = classifyRole(
+                name: name,
+                serviceUuids: [Self.hidServiceUUID],
+                mfgData: Data(),
+                ble1Mac: scanVehicleHintMac1,
+                ble2Mac: scanVehicleHintMac2,
+                vin: scanVehicleHintVin
+            )
             let upper = name.uppercased()
-            guard upper.hasPrefix("ZEEHO") || upper.hasPrefix("CFMOTO") else { continue }
+            guard role > 0 || upper.contains("ZEEHO") || upper.contains("CFMOTO") || upper.contains("HMI") else { continue }
             peripherals[p.identifier] = p
             let item = CandidateBikePeripheral(
                 id: p.identifier,
-                name: name,
+                name: name.isEmpty ? "已连车机-\(p.identifier.uuidString.prefix(6))" : name,
                 rssi: -52,
-                hasB354: !upper.hasPrefix("ZEEHOK2"),
-                hasB555: upper.hasPrefix("ZEEHOK2"),
+                hasB354: role != 2,
+                hasB555: role == 2,
                 hasHID: true
             )
             if !candidates.contains(where: { $0.id == item.id }) {
@@ -495,6 +522,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         controlWriteChar = nil
         controlNotifyChar = nil
         discoveredServices.removeAll()
+        pendingCharDiscoveryCount = 0
         hidCharacteristics.removeAll()
         isConnected = false
         isAuthenticated = false
@@ -521,9 +549,12 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             return
         }
 
-        // 确保拿到 encryptInfo（若首页缓存缺失则即时补拉一次 vehicleHomePage）
+        // 确保拿到最新 encryptInfo、bluetoothAddress、hmiBluetoothAddress 与 broadcastType
         var activeVehicle = vehicle
-        if (activeVehicle.bleEncryptValue ?? "").isEmpty || (activeVehicle.bleAesKey ?? "").isEmpty {
+        if (activeVehicle.bleEncryptValue ?? "").isEmpty
+            || (activeVehicle.bleAesKey ?? "").isEmpty
+            || (activeVehicle.bluetoothMac ?? "").isEmpty
+            || (activeVehicle.hmiBluetoothMac ?? "").isEmpty {
             if let fresh = try? await ZeehoCloudClient.shared.fetchVehicleDetail(
                 vin: vehicle.vinNo, token: token, userId: userId, ownerAccountId: vehicle.ownerAccountId
             ) {
@@ -541,26 +572,41 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             return
         }
 
-        let needDualBle = activeVehicle.inductiveUnlock3Flag || !(activeVehicle.hmiBluetoothMac ?? "").isEmpty
+        let ble1Mac = activeVehicle.bluetoothMac ?? ""
+        let ble2Mac = activeVehicle.hmiBluetoothMac ?? ""
+        let needDualBle = activeVehicle.inductiveUnlock3Flag || !ble2Mac.isEmpty
         let phoneHex = phoneIdentityBytes.hexString.lowercased()
-        let cloudAlreadyHid = (activeVehicle.broadcastType == 2)
+        // 100% 对齐原版 InductiveKeyManager.java / IosDeviceHostPort.kt：broadcastType == 1 才是已处于 HID 广播！
+        let cloudAlreadyHid = (activeVehicle.broadcastType == 1)
+
+        DiagnosticsStore.log(
+            "BLE3",
+            "开始双蓝牙配对：dual=\(needDualBle) broadcastType=\(activeVehicle.broadcastType.map(String.init) ?? "nil") ble1Mac=\(ble1Mac.suffix(5)) ble2Mac=\(ble2Mac.suffix(5))",
+            level: .info
+        )
 
         pairingProgress = InductivePairingProgress(
             isRunning: true,
             currentStep: 1,
             stepTitle: "步骤 1/6 · 开启云端无感配置",
-            detailText: "正在同步云端 airLock 开关并扫描 ZEEHOK1 (T-Box) 与 ZEEHOK2 (HMI 仪表)…",
+            detailText: "正在同步云端 airLock 开关并全量扫描 ZEEHOK1 (T-Box) 与 ZEEHOK2 (HMI 仪表)…",
             ble1Summary: "扫描中…",
             ble2Summary: needDualBle ? "等待中…" : "2.0 无需",
             cloudSummary: "开启中…",
             succeeded: false
         )
 
-        // 步骤 1：开启云端 airLock/setting 并执行 4.5s 双通道扫描
+        // 步骤 1：开启云端 airLock/setting 并执行 5.0s 双通道全量扫描（同时匹配名称/MAC 厂商数据/B354/B555/1812）
         await ZeehoCloudClient.shared.enableInductiveUnlockCloudSetting(vin: activeVehicle.vinNo, token: token, userId: userId)
-        let (ble1List, ble2List) = await collectDualRolePeripherals(vin: activeVehicle.vinNo, scanSeconds: 4.5)
+        let (ble1List, ble2List) = await collectDualRolePeripherals(
+            vin: activeVehicle.vinNo,
+            ble1Mac: ble1Mac,
+            ble2Mac: ble2Mac,
+            scanSeconds: 5.0
+        )
 
-        guard !ble1List.isEmpty else {
+        let combinedBle1 = dedupePeripherals(ble1List + ble2List)
+        guard !combinedBle1.isEmpty else {
             pairingProgress.isRunning = false
             pairingProgress.stepTitle = "未发现 BLE1 (ZEEHOK1)"
             pairingProgress.detailText = "未扫到车机主蓝牙 ZEEHOK1。请点亮车辆仪表、贴近车头，并确保官方极核 App 已完全上滑退出后台（避免抢占单连接）后重试。"
@@ -568,13 +614,13 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             return
         }
 
-        // 步骤 2 & 3：连接 BLE1 -> 0x5A~0x5D 认证 -> 0x77 绑定 8B 身份 -> 0x78 切 HID -> 读写 0x1812 唤起 iOS 系统配对弹窗 -> 0x7F 核验
+        // 步骤 2 & 3：连接 BLE1 -> 0x5A~0x5D 认证 -> 0x77 绑定 8B 身份 -> 0x78 切 HID -> 顺序读写 0x1812 唤起 iOS 系统配对弹窗 -> 0x7F 核验
         pairingProgress.currentStep = 2
         pairingProgress.stepTitle = "步骤 2/6 · 认证并登记 BLE1 (ZEEHOK1)"
         var matchedBle1: CBPeripheral?
         var ble1DisplayName = ""
 
-        for cand in ble1List.prefix(3) {
+        for cand in combinedBle1.prefix(4) {
             let cname = cand.name ?? "ZEEHOK1"
             pairingProgress.detailText = "正在连接主控蓝牙 \(cname) 并执行 0x5A→0x5D 加密挑战认证…"
             let connectedOk = await connectAndDiscoverAsync(peripheral: cand)
@@ -603,7 +649,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         // 0x77 写入 8B 手机身份
         pairingProgress.detailText = "BLE1 (\(ble1DisplayName)) 认证通过，正在写入 8 字节钥匙身份 (0x77)…"
         let bindPayload = BikeFrameCodec.encodeBytesField(number: 1, value: phoneIdentityBytes)
-        let bindAck = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 5.5)
+        let bindAck = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 6.0)
         guard bindAck != nil else {
             disconnect()
             pairingProgress.isRunning = false
@@ -613,22 +659,31 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             return
         }
 
+        // 若云端未标记已 HID，先发送 0x78 切换 HID 广播
+        var sentBle1SwitchHid = false
         if !cloudAlreadyHid {
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
-            _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+            let f8 = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.5)
+            sentBle1SwitchHid = true
+            DiagnosticsStore.log("BLE3", "BLE1 0x78 切 HID 回包：\(f8.map { $0.payload.hexString.isEmpty ? "empty" : $0.payload.hexString } ?? "timeout")")
         }
 
-        // 步骤 3：主动读取/订阅 0x1812 HID 加密特征，触发 iOS 系统原生「蓝牙配对请求」弹窗！
+        // 步骤 3：顺序读取/订阅 0x1812 HID 加密特征，触发 iOS 系统原生「蓝牙配对请求」弹窗！
         pairingProgress.currentStep = 3
         pairingProgress.stepTitle = "步骤 3/6 · 唤起 BLE1 系统蓝牙配对弹窗"
         pairingProgress.detailText = "正在访问 ZEEHOK1 的 HID(0x1812) 安全特征以建立系统级无感解锁密钥，请在弹出的 iOS「蓝牙配对请求」中点击【配对】！"
 
         var (ble1HidOk, ble1HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
-        if !ble1HidOk && ble1HidDetail == "no_hid_1812" {
-            // 刚发完 0x78 切换 HID 后需重连一次刷新 GATT 服务表以拿到 0x1812
+        if !ble1HidOk && ble1HidDetail.hasPrefix("no_hid_1812") {
+            // 若当前 GATT 表里还没刷出 0x1812：还没发过 0x78 的先补发 0x78，然后断开等 1.6s 重连刷新 GATT 表！
+            if !sentBle1SwitchHid, controlWriteChar != nil {
+                let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
+                let f8 = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+                DiagnosticsStore.log("BLE3", "BLE1 补发 0x78 回包：\(f8.map { $0.payload.hexString.isEmpty ? "empty" : $0.payload.hexString } ?? "timeout")")
+            }
             disconnect()
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
             if await connectAndDiscoverAsync(peripheral: ble1Peripheral) {
                 (ble1HidOk, ble1HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
                 if controlWriteChar != nil {
@@ -638,27 +693,28 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         }
         let q1Status = await queryPairStatus0x7FAsync(role: 1)
         pairingProgress.ble1Summary = "\(ble1DisplayName) · 认证✓ · 0x77✓ · 系统HID\(ble1HidOk ? "✓" : "(\(ble1HidDetail))") · 0x7F:\(q1Status)"
-        DiagnosticsStore.log("BLE3", "BLE1 完成：\(pairingProgress.ble1Summary)", level: .ok)
+        DiagnosticsStore.log("BLE3", "BLE1 完成：\(pairingProgress.ble1Summary)", level: ble1HidOk ? .ok : .warn)
 
         // 步骤 4：AE3 Pro 第二路 BLE2 (ZEEHOK2 / HMI 仪表) 独立认证 + 0x77 + 第二次系统 0x1812 HID 配对弹窗！
         var ble2PairedOk = !needDualBle
         if needDualBle {
             disconnect()
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             pairingProgress.currentStep = 4
             pairingProgress.stepTitle = "步骤 4/6 · 配对第二路 BLE2 (ZEEHOK2)"
-            pairingProgress.detailText = "正在扫描并连接仪表蓝牙 ZEEHOK2，若弹出第二次「蓝牙配对请求」请继续点击【配对】！"
+            pairingProgress.detailText = "正在扫描并连接仪表蓝牙 ZEEHOK2（含 MAC 与系统已连列表），若弹出第二次「蓝牙配对请求」请继续点击【配对】！"
 
-            let (_, freshBle2) = await collectDualRolePeripherals(vin: activeVehicle.vinNo, scanSeconds: 3.5)
-            var mergedBle2: [CBPeripheral] = []
-            var seen2 = Set<UUID>([ble1Peripheral.identifier])
-            for p in (ble2List + freshBle2) where seen2.insert(p.identifier).inserted {
-                mergedBle2.append(p)
-            }
+            let (_, freshBle2) = await collectDualRolePeripherals(
+                vin: activeVehicle.vinNo,
+                ble1Mac: ble1Mac,
+                ble2Mac: ble2Mac,
+                scanSeconds: 5.0
+            )
+            let mergedBle2 = dedupePeripherals(ble2List + freshBle2).filter { $0.identifier != ble1Peripheral.identifier }
 
             if mergedBle2.isEmpty {
-                pairingProgress.ble2Summary = "未扫到 ZEEHOK2（请保持仪表亮屏后重试）"
-                DiagnosticsStore.log("BLE3", "未发现第二路 ZEEHOK2", level: .warn)
+                pairingProgress.ble2Summary = "未扫到 ZEEHOK2（请确认仪表已亮屏且在车旁，也可在下方手动扫描选择仪表蓝牙）"
+                DiagnosticsStore.log("BLE3", "未发现第二路 ZEEHOK2（ble2Mac=\(ble2Mac)）", level: .warn)
             } else {
                 for cand2 in mergedBle2.prefix(3) {
                     let cname2 = cand2.name ?? "ZEEHOK2"
@@ -670,29 +726,43 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
 
                     var b2Auth = false
                     var b2Bind = false
+                    var b2SentHid = false
+                    var b2Query = "skip"
                     if controlWriteChar != nil {
                         b2Auth = await performChallengeAuthAsync(encryptHex: encryptHex, aesKey: aesKey)
                         if b2Auth {
-                            let ack2 = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 5.0)
+                            let ack2 = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 5.5)
                             b2Bind = (ack2 != nil)
                             if !cloudAlreadyHid {
+                                try? await Task.sleep(nanoseconds: 350_000_000)
                                 let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
-                                _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 2.5)
+                                _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+                                b2SentHid = true
                             }
                         }
                     }
 
                     var (b2HidOk, b2HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
-                    if !b2HidOk && b2HidDetail == "no_hid_1812" {
+                    if !b2HidOk && b2HidDetail.hasPrefix("no_hid_1812") {
+                        if !b2SentHid, b2Auth, controlWriteChar != nil {
+                            let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
+                            _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+                        }
                         disconnect()
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
                         if await connectAndDiscoverAsync(peripheral: cand2) {
                             (b2HidOk, b2HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
+                            if controlWriteChar != nil {
+                                b2Auth = await performChallengeAuthAsync(encryptHex: encryptHex, aesKey: aesKey)
+                            }
                         }
                     }
+                    if b2Auth {
+                        b2Query = await queryPairStatus0x7FAsync(role: 2)
+                    }
                     ble2PairedOk = b2Bind || b2HidOk
-                    pairingProgress.ble2Summary = "\(cname2) · \(controlWriteChar != nil ? "0x77\(b2Bind ? "✓" : "×") · " : "纯HID · ")系统HID\(b2HidOk ? "✓" : "(\(b2HidDetail))")"
-                    DiagnosticsStore.log("BLE3", "BLE2 完成：\(pairingProgress.ble2Summary)", level: .ok)
+                    pairingProgress.ble2Summary = "\(cname2) · \(controlWriteChar != nil ? "0x77\(b2Bind ? "✓" : "×") · " : "纯HID · ")系统HID\(b2HidOk ? "✓" : "(\(b2HidDetail))")\(b2Query == "skip" ? "" : " · 0x7F:\(b2Query)")"
+                    DiagnosticsStore.log("BLE3", "BLE2 完成：\(pairingProgress.ble2Summary)", level: b2HidOk ? .ok : .warn)
                     break
                 }
             }
@@ -701,7 +771,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         // 步骤 5：云端 3.0 白名单备案
         pairingProgress.currentStep = 5
         pairingProgress.stepTitle = "步骤 5/6 · 云端 3.0 钥匙白名单备案"
-        pairingProgress.detailText = "正在向极核云端提交 airLock/save (type=3.0) 白名单备案…"
+        pairingProgress.detailText = "正在向极核云端提交 airLock/save (type=\(needDualBle ? "3.0" : "2.0")) 白名单备案…"
         var cloudOk = false
         do {
             try await ZeehoCloudClient.shared.saveInductiveUnlockCloud(
@@ -735,7 +805,96 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         pairingProgress.stepTitle = allGood ? "AE3 Pro 双蓝牙无感解锁 3.0 配对完成！" : "双蓝牙流程已执行完毕（请核对下方状态）"
         pairingProgress.detailText = allGood
             ? "ZEEHOK1 与 ZEEHOK2 均已完成密钥登记与 iOS 系统级蓝牙配对，锁屏靠近车辆即可无感解锁！"
-            : "请打开 iPhone「设置 → 蓝牙」确认 ZEEHOK1 与 ZEEHOK2 均显示为「已连接 / 已配对」；若某一路未弹窗，请先在系统蓝牙中点击「忽略此设备」后重新运行一次本向导。"
+            : "请核对上方 BLE1 / BLE2 状态与系统「设置 → 蓝牙」中的配对记录。如某一路未弹出配对框，请先在系统蓝牙忽略旧设备，或直接在下方扫描列表中点击对应通道单独配对。"
+    }
+
+    /// 手动针对用户选定的单个通道执行认证 + 0x77 + 0x78 + 系统 0x1812 HID 配对（解决特殊命名 ZEEHOK2/HMI 手动补配）
+    func pairSingleCandidateManually(
+        candidate: CandidateBikePeripheral,
+        vehicle: Vehicle,
+        token: String,
+        userId: String?
+    ) async {
+        guard !pairingProgress.isRunning else { return }
+        guard let peripheral = peripherals[candidate.id] else {
+            statusMessage = "该外设句柄已失效，请重新扫描"
+            return
+        }
+        guard let encryptHex = vehicle.bleEncryptValue, !encryptHex.isEmpty,
+              let aesKey = vehicle.bleAesKey, !aesKey.isEmpty else {
+            statusMessage = "缺少车辆云端蓝牙密钥，请先下拉刷新首页"
+            return
+        }
+
+        pairingProgress.isRunning = true
+        pairingProgress.stepTitle = "正在手动配对 \(candidate.name)…"
+        pairingProgress.detailText = "正在连接 \(candidate.name) 并发现全部服务（含 0x1812 HID）…"
+        defer { pairingProgress.isRunning = false }
+
+        stopScan()
+        disconnect()
+        guard await connectAndDiscoverAsync(peripheral: peripheral) else {
+            pairingProgress.stepTitle = "连接 \(candidate.name) 失败"
+            pairingProgress.detailText = "请靠近车辆并确保仪表屏幕点亮。"
+            return
+        }
+
+        let role: UInt64 = candidate.isBle2Hmi ? 2 : 1
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: (role == 2 ? savedBle2Prefix : savedBle1Prefix) + vehicle.vinNo)
+
+        var authOk = false
+        var bindOk = false
+        if controlWriteChar != nil {
+            authOk = await performChallengeAuthAsync(encryptHex: encryptHex, aesKey: aesKey)
+            if authOk {
+                let bindPayload = BikeFrameCodec.encodeBytesField(number: 1, value: phoneIdentityBytes)
+                bindOk = (await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 5.5)) != nil
+                if vehicle.broadcastType != 1 {
+                    let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
+                    _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+                }
+            }
+        }
+
+        var (hidOk, hidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
+        if !hidOk && hidDetail.hasPrefix("no_hid_1812") {
+            if authOk, controlWriteChar != nil {
+                let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
+                _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
+            }
+            disconnect()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if await connectAndDiscoverAsync(peripheral: peripheral) {
+                (hidOk, hidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
+            }
+        }
+
+        let qStatus = authOk ? await queryPairStatus0x7FAsync(role: role) : "skip"
+        let summary = "\(candidate.name) · \(controlWriteChar != nil ? "认证\(authOk ? "✓" : "×") · 0x77\(bindOk ? "✓" : "×") · " : "纯HID · ")系统HID\(hidOk ? "✓" : "(\(hidDetail))") · 0x7F:\(qStatus)"
+        if role == 2 {
+            pairingProgress.ble2Summary = summary
+        } else {
+            pairingProgress.ble1Summary = summary
+        }
+        pairingProgress.stepTitle = hidOk ? "\(candidate.name) 配对成功 ✓" : "\(candidate.name) 配对已结束"
+        pairingProgress.detailText = summary
+        DiagnosticsStore.log("BLE3", "手动配对通道 \(role) 完成：\(summary)", level: hidOk ? .ok : .warn)
+
+        // 若尚未云端备案，顺手同步一次云端白名单
+        if bindOk || hidOk {
+            do {
+                try await ZeehoCloudClient.shared.saveInductiveUnlockCloud(
+                    vin: vehicle.vinNo,
+                    phoneIdentityHex: phoneIdentityBytes.hexString.lowercased(),
+                    isGen3: vehicle.inductiveUnlock3Flag || !(vehicle.hmiBluetoothMac ?? "").isEmpty,
+                    token: token,
+                    userId: userId
+                )
+                pairingProgress.cloudSummary = "云端备案成功 ✓"
+            } catch {
+                pairingProgress.cloudSummary = "云端备案异常：\(error.localizedDescription)"
+            }
+        }
     }
 
     // MARK: - 2. 蓝牙孪生仪表会话（0x5A~0x5D -> 0x72 -> 0xF3 6Hz 实时流 + GPS 车速融合）
@@ -757,7 +916,12 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
 
         if !isConnected || !isAuthenticated {
             statusMessage = "正在搜索并连接车机主蓝牙 ZEEHOK1…"
-            let (ble1List, _) = await collectDualRolePeripherals(vin: vehicle.vinNo, scanSeconds: 3.5)
+            let (ble1List, _) = await collectDualRolePeripherals(
+                vin: vehicle.vinNo,
+                ble1Mac: vehicle.bluetoothMac ?? "",
+                ble2Mac: vehicle.hmiBluetoothMac ?? "",
+                scanSeconds: 3.5
+            )
             guard let target = ble1List.first else {
                 statusMessage = "未发现车机蓝牙，请靠近车辆并点亮仪表"
                 return
@@ -800,7 +964,12 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         audioTransferProgress = 0.02
         defer { audioTransferProgress = nil }
 
-        let (_, ble2List) = await collectDualRolePeripherals(vin: vehicle.vinNo, scanSeconds: 3.5)
+        let (_, ble2List) = await collectDualRolePeripherals(
+            vin: vehicle.vinNo,
+            ble1Mac: vehicle.bluetoothMac ?? "",
+            ble2Mac: vehicle.hmiBluetoothMac ?? "",
+            scanSeconds: 4.0
+        )
         guard let target = ble2List.first else {
             throw ZeehoAPIError.network("未发现仪表蓝牙 ZEEHOK2，请点亮仪表后贴近车头重试")
         }
@@ -829,59 +998,142 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         DiagnosticsStore.log("AUDIO", "自定义音效分块传输完成（\(totalChunks) 包 / \(mp3Data.count) 字节）", level: .ok)
     }
 
-    // MARK: - 内部异步蓝牙原语
+    // MARK: - 内部异步蓝牙原语与双蓝牙精准分类（1:1 对齐 IosDeviceHostPort.kt）
 
-    private func collectDualRolePeripherals(vin: String, scanSeconds: Double) async -> (ble1: [CBPeripheral], ble2: [CBPeripheral]) {
+    private static func macToBytes(_ mac: String) -> Data? {
+        let clean = mac.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count == 12 else { return nil }
+        return Data(hexString: clean)
+    }
+
+    private static func containsSubdata(_ haystack: Data, _ needle: Data) -> Bool {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+        return haystack.range(of: needle) != nil
+    }
+
+    private func classifyRole(
+        name: String,
+        serviceUuids: [CBUUID],
+        mfgData: Data,
+        ble1Mac: String,
+        ble2Mac: String,
+        vin: String
+    ) -> Int {
+        let upper = name.uppercased().replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "")
+        if upper.hasPrefix("ZEEHOK2") || upper.contains("HMI") { return 2 }
+        if upper.hasPrefix("ZEEHOK1") { return 1 }
+
+        if let m2 = Self.macToBytes(ble2Mac), !mfgData.isEmpty {
+            if Self.containsSubdata(mfgData, m2) || Self.containsSubdata(mfgData, Data(m2.reversed())) { return 2 }
+        }
+        if let m1 = Self.macToBytes(ble1Mac), !mfgData.isEmpty {
+            if Self.containsSubdata(mfgData, m1) || Self.containsSubdata(mfgData, Data(m1.reversed())) { return 1 }
+        }
+
+        let clean2 = ble2Mac.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "").uppercased()
+        if clean2.count == 12, (upper.contains(String(clean2.suffix(6))) || upper.contains(String(clean2.suffix(4)))) { return 2 }
+
+        let clean1 = ble1Mac.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "").uppercased()
+        if clean1.count == 12, (upper.contains(String(clean1.suffix(6))) || upper.contains(String(clean1.suffix(4)))) { return 1 }
+
+        let hasB555 = serviceUuids.contains(where: { $0.uuidString.uppercased().contains("B555") })
+        let hasB354 = serviceUuids.contains(where: { $0.uuidString.uppercased().contains("B354") })
+        if hasB555 && !hasB354 { return 2 }
+
+        let vinSuffix = String(vin.suffix(6)).uppercased()
+        if hasB354 || (vinSuffix.count == 6 && upper.contains(vinSuffix)) || upper.contains("ZEEHO") || upper.contains("CFMOTO") || upper.contains("TBOX") {
+            return 1
+        }
+        return 0
+    }
+
+    private func dedupePeripherals(_ list: [CBPeripheral]) -> [CBPeripheral] {
+        var seen = Set<UUID>()
+        return list.filter { seen.insert($0.identifier).inserted }
+    }
+
+    private func collectDualRolePeripherals(
+        vin: String,
+        ble1Mac: String,
+        ble2Mac: String,
+        scanSeconds: Double
+    ) async -> (ble1: [CBPeripheral], ble2: [CBPeripheral]) {
         guard let central, central.state == .poweredOn else { return ([], []) }
-        var pool: [UUID: CBPeripheral] = [:]
+        scanVehicleHintMac1 = ble1Mac
+        scanVehicleHintMac2 = ble2Mac
+        scanVehicleHintVin = vin
+        candidates.removeAll()
+        discoveredMfgData.removeAll()
+        discoveredAdvServices.removeAll()
 
-        // 1. 已记住的 BLE1 / BLE2 UUID
-        var savedUUIDs: [UUID] = []
-        if let s1 = UserDefaults.standard.string(forKey: savedBle1Prefix + vin), let u1 = UUID(uuidString: s1) { savedUUIDs.append(u1) }
-        if let s2 = UserDefaults.standard.string(forKey: savedBle2Prefix + vin), let u2 = UUID(uuidString: s2) { savedUUIDs.append(u2) }
-        if !savedUUIDs.isEmpty {
-            for p in central.retrievePeripherals(withIdentifiers: savedUUIDs) {
-                pool[p.identifier] = p
-                peripherals[p.identifier] = p
+        var ble1Pool: [UUID: CBPeripheral] = [:]
+        var ble2Pool: [UUID: CBPeripheral] = [:]
+
+        func insert(_ p: CBPeripheral, role: Int) {
+            peripherals[p.identifier] = p
+            if role == 2 {
+                ble2Pool[p.identifier] = p
+            } else if role == 1 {
+                ble1Pool[p.identifier] = p
             }
         }
 
-        // 2. 系统已连接托管的 B354 / B555 / HID 1812 外设
-        for p in central.retrieveConnectedPeripherals(withServices: [Self.ble1ServiceUUID, Self.ble2ServiceUUID, Self.hidServiceUUID]) {
-            let u = (p.name ?? "").uppercased()
-            if u.hasPrefix("ZEEHO") || u.hasPrefix("CFMOTO") {
-                pool[p.identifier] = p
-                peripherals[p.identifier] = p
-            }
+        // 1. 优先找回已被 iOS 系统连接托管的 B354 / B555 / HID 1812 外设（已配对的 HID 设备不再广播！）
+        for p in central.retrieveConnectedPeripherals(withServices: [Self.ble1ServiceUUID]) {
+            let r = classifyRole(name: p.name ?? "", serviceUuids: [Self.ble1ServiceUUID], mfgData: Data(), ble1Mac: ble1Mac, ble2Mac: ble2Mac, vin: vin)
+            insert(p, role: r == 2 ? 2 : 1)
+        }
+        for p in central.retrieveConnectedPeripherals(withServices: [Self.ble2ServiceUUID]) {
+            let r = classifyRole(name: p.name ?? "", serviceUuids: [Self.ble2ServiceUUID], mfgData: Data(), ble1Mac: ble1Mac, ble2Mac: ble2Mac, vin: vin)
+            insert(p, role: r == 1 ? 1 : 2)
+        }
+        for p in central.retrieveConnectedPeripherals(withServices: [Self.hidServiceUUID]) {
+            let r = classifyRole(name: p.name ?? "", serviceUuids: [Self.hidServiceUUID], mfgData: Data(), ble1Mac: ble1Mac, ble2Mac: ble2Mac, vin: vin)
+            if r == 1 || r == 2 { insert(p, role: r) }
         }
 
-        // 3. 实时空中扫描
+        // 2. 找回历史记忆 UUID
+        if let s1 = UserDefaults.standard.string(forKey: savedBle1Prefix + vin), let u1 = UUID(uuidString: s1),
+           let p1 = central.retrievePeripherals(withIdentifiers: [u1]).first {
+            insert(p1, role: 1)
+        }
+        if let s2 = UserDefaults.standard.string(forKey: savedBle2Prefix + vin), let u2 = UUID(uuidString: s2),
+           let p2 = central.retrievePeripherals(withIdentifiers: [u2]).first {
+            insert(p2, role: 2)
+        }
+
+        // 3. 实时全量广播扫描（确保能同时抓到 ZEEHOK1 与 ZEEHOK2，以及带 MAC 厂商数据的仪表广播）
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         try? await Task.sleep(nanoseconds: UInt64(scanSeconds * 1_000_000_000))
         central.stopScan()
 
         for cand in candidates {
-            if let p = peripherals[cand.id] {
-                pool[cand.id] = p
+            guard let p = peripherals[cand.id] else { continue }
+            let svcs = discoveredAdvServices[cand.id] ?? []
+            let mfg = discoveredMfgData[cand.id] ?? Data()
+            let r = classifyRole(name: cand.name, serviceUuids: svcs, mfgData: mfg, ble1Mac: ble1Mac, ble2Mac: ble2Mac, vin: vin)
+            if r == 2 || cand.isBle2Hmi {
+                insert(p, role: 2)
+            } else if r == 1 {
+                insert(p, role: 1)
             }
         }
 
-        var ble1: [CBPeripheral] = []
-        var ble2: [CBPeripheral] = []
-        let saved2Id = UserDefaults.standard.string(forKey: savedBle2Prefix + vin)
-
-        for p in pool.values {
-            let name = (p.name ?? "").uppercased()
-            let candMeta = candidates.first(where: { $0.id == p.identifier })
-            if name.hasPrefix("ZEEHOK2") || candMeta?.isBle2Hmi == true || p.identifier.uuidString == saved2Id {
-                ble2.append(p)
-            } else {
-                ble1.append(p)
-            }
+        let b1 = Array(ble1Pool.values).sorted {
+            let l = ($0.name ?? "").uppercased().hasPrefix("ZEEHOK1") ? 1 : 0
+            let r = ($1.name ?? "").uppercased().hasPrefix("ZEEHOK1") ? 1 : 0
+            return l > r
         }
-        ble1.sort { (($0.name ?? "").uppercased().hasPrefix("ZEEHOK1") ? 1 : 0) > (($1.name ?? "").uppercased().hasPrefix("ZEEHOK1") ? 1 : 0) }
-        ble2.sort { (($0.name ?? "").uppercased().hasPrefix("ZEEHOK2") ? 1 : 0) > (($1.name ?? "").uppercased().hasPrefix("ZEEHOK2") ? 1 : 0) }
-        return (ble1, ble2)
+        let b2 = Array(ble2Pool.values).sorted {
+            let l = ($0.name ?? "").uppercased().hasPrefix("ZEEHOK2") ? 1 : 0
+            let r = ($1.name ?? "").uppercased().hasPrefix("ZEEHOK2") ? 1 : 0
+            return l > r
+        }
+
+        let b1Names = b1.map { $0.name ?? $0.identifier.uuidString.prefix(6).description }.joined(separator: ",")
+        let b2Names = b2.map { $0.name ?? $0.identifier.uuidString.prefix(6).description }.joined(separator: ",")
+        DiagnosticsStore.log("BLE3", "双蓝牙扫描完成：BLE1=\(b1.count)[\(b1Names)] · BLE2=\(b2.count)[\(b2Names)]", level: .info)
+        return (b1, b2)
     }
 
     private func connectAndDiscoverAsync(peripheral: CBPeripheral) async -> Bool {
@@ -892,6 +1144,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         controlWriteChar = nil
         controlNotifyChar = nil
         discoveredServices.removeAll()
+        pendingCharDiscoveryCount = 0
         hidCharacteristics.removeAll()
         parser.clear()
         isAuthenticated = false
@@ -900,7 +1153,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             self.connectContinuation = cont
             central.connect(peripheral, options: nil)
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
                 if let pending = self?.connectContinuation {
                     self?.connectContinuation = nil
                     pending.resume(returning: false)
@@ -909,16 +1162,21 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         }
         guard physConnected else { return false }
 
+        // 等待所有服务与全部特征（包括 0x1812 HID）发现完毕，再开启 B357 通知！
         let servicesReady: Bool = await withCheckedContinuation { cont in
             self.serviceReadyContinuation = cont
             peripheral.discoverServices(nil)
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 7_000_000_000)
                 if let pending = self?.serviceReadyContinuation {
                     self?.serviceReadyContinuation = nil
                     pending.resume(returning: !(self?.discoveredServices.isEmpty ?? true))
                 }
             }
+        }
+        if servicesReady, controlNotifyChar != nil {
+            // 等待车机 CCCD 通知状态稳定（对齐 IosDeviceHostPort.kt delay(120L)）
+            try? await Task.sleep(nanoseconds: 120_000_000)
         }
         return servicesReady
     }
@@ -934,7 +1192,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             command: BikeFrameCodec.Cmd.authStart,
             payload: pb,
             expectedAck: BikeFrameCodec.Cmd.authChallenge,
-            timeoutSec: 5.0
+            timeoutSec: 6.5
         ) else {
             return false
         }
@@ -946,7 +1204,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             command: BikeFrameCodec.Cmd.authResponse,
             payload: respPb,
             expectedAck: BikeFrameCodec.Cmd.authResult,
-            timeoutSec: 5.0
+            timeoutSec: 6.5
         ) else {
             return false
         }
@@ -955,6 +1213,8 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         return isAuthenticated
     }
 
+    /// 100% 对齐原版 InductiveKeyManager.java / IosDeviceHostPort.kt：
+    /// 0xFF 载荷中 field 1 = retRole (1/2)，field 2 = result（Proto3 省略 0 即代表 confirmed！）
     private func queryPairStatus0x7FAsync(role: UInt64) async -> String {
         guard controlWriteChar != nil, isAuthenticated else { return "skip" }
         var pb = BikeFrameCodec.encodeVarintField(number: 1, value: role)
@@ -963,48 +1223,114 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             command: BikeFrameCodec.Cmd.pairStatusQuery,
             payload: pb,
             expectedAck: BikeFrameCodec.Cmd.pairStatusAck,
-            timeoutSec: 3.0
+            timeoutSec: 4.0
         ) else {
             return "timeout"
         }
-        let code = BikeFrameCodec.parseResultVarint(payload: ack.payload)
-        return code == 0 ? "ok" : "code_\(code)"
+        let fields = BikeFrameCodec.decodeFields(ack.payload)
+        let retRole = fields.first(where: { $0.number == 1 && $0.wireType == 0 })?.varint
+        let resultField = fields.first(where: { $0.number == 2 && $0.wireType == 0 })?.varint
+        let code: Int64
+        if let res = resultField {
+            code = Int64(bitPattern: res)
+        } else if retRole == role || ack.payload.isEmpty {
+            code = 0 // Proto3 默认值 0 被省略 -> confirmed
+        } else {
+            code = -1
+        }
+        switch code {
+        case 0: return "confirmed"
+        case 1: return "not_registered"
+        case 2: return "sync_failed"
+        default: return "code_\(code)"
+        }
     }
 
-    /// 主动读取/订阅 0x1812 HID 加密特征（2A4B / 2A4D / 2A4A），迫使 iOS CoreBluetooth 弹出系统级「蓝牙配对请求」完成 SMP LTK 绑定！
-    private func triggerSystemHidBondingAsync(timeoutSec: Double) async -> (Bool, String) {
-        guard let p = activePeripheral else { return (false, "disconnected") }
-        guard !hidCharacteristics.isEmpty else { return (false, "no_hid_1812") }
-
-        // 按安全触发优先级排序：Report Map (2A4B) -> Report (2A4D) -> HID Info (2A4A) -> 其它可读特征
-        let sorted = hidCharacteristics.sorted { a, b in
-            func rank(_ u: CBUUID) -> Int {
-                if u == Self.hidReportMapUUID { return 0 }
-                if u == Self.hidReportUUID { return 1 }
-                if u == Self.hidInfoUUID { return 2 }
-                return 3
-            }
-            return rank(a.uuid) < rank(b.uuid)
-        }
-
+    private func readCharacteristicAsync(_ char: CBCharacteristic, timeoutSec: Double) async -> (Data?, String) {
+        guard let p = activePeripheral else { return (nil, "disconnected") }
+        guard char.properties.contains(.read) else { return (nil, "not_readable") }
         return await withCheckedContinuation { cont in
-            self.hidBondContinuation = cont
-            for ch in sorted {
-                if ch.properties.contains(.read) {
-                    p.readValue(for: ch)
-                }
-                if ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
-                    p.setNotifyValue(true, for: ch)
-                }
-            }
+            self.pendingReadCharUUID = char.uuid
+            self.readContinuation = cont
+            p.readValue(for: char)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
-                if let pending = self?.hidBondContinuation {
-                    self?.hidBondContinuation = nil
-                    pending.resume(returning: (false, "bond_timeout"))
+                if self?.pendingReadCharUUID == char.uuid, let pending = self?.readContinuation {
+                    self?.pendingReadCharUUID = nil
+                    self?.readContinuation = nil
+                    pending.resume(returning: (nil, "read_timeout"))
                 }
             }
         }
+    }
+
+    private func setNotifyAsync(_ char: CBCharacteristic, timeoutSec: Double) async -> (Bool, String) {
+        guard let p = activePeripheral else { return (false, "disconnected") }
+        guard char.properties.contains(.notify) || char.properties.contains(.indicate) else { return (false, "not_notifiable") }
+        if char.isNotifying { return (true, "already_notifying") }
+        return await withCheckedContinuation { cont in
+            self.pendingNotifyCharUUID = char.uuid
+            self.notifyContinuation = cont
+            p.setNotifyValue(true, for: char)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
+                if self?.pendingNotifyCharUUID == char.uuid, let pending = self?.notifyContinuation {
+                    self?.pendingNotifyCharUUID = nil
+                    self?.notifyContinuation = nil
+                    pending.resume(returning: (char.isNotifying, char.isNotifying ? "notifying" : "notify_timeout"))
+                }
+            }
+        }
+    }
+
+    /// 100% 对齐原版 IosBleTransport.kt：顺序读取 HID(0x1812) 加密特征（2A4B/2A4A/2A4D/2A4E）并订阅 2A4D CCCD，
+    /// 主动触发 iOS 原生「蓝牙配对请求」弹窗并等待用户点击【配对】完成 LTK 交换！
+    private func triggerSystemHidBondingAsync(timeoutSec: Double) async -> (Bool, String) {
+        guard activePeripheral != nil else { return (false, "disconnected") }
+        if hidCharacteristics.isEmpty {
+            let svcs = discoveredServices.map { $0.uuid.uuidString.prefix(8) }.joined(separator: ",")
+            return (false, "no_hid_1812(svcs=\(svcs))")
+        }
+
+        var notes: [String] = []
+        var anyOk = false
+
+        // 1. 按原版顺序优先读取 2A4B (Report Map) -> 2A4A (HID Info) -> 2A4D (Report) -> 2A4E (Protocol Mode)
+        let preferredRead = [Self.hidReportMapUUID, Self.hidInfoUUID, Self.hidReportUUID, Self.hidProtocolModeUUID]
+        var readableList: [CBCharacteristic] = []
+        for u in preferredRead {
+            if let ch = hidCharacteristics.first(where: { $0.uuid == u && $0.properties.contains(.read) }) {
+                readableList.append(ch)
+            }
+        }
+        for ch in hidCharacteristics where ch.properties.contains(.read) && !readableList.contains(where: { $0.uuid == ch.uuid }) {
+            readableList.append(ch)
+        }
+
+        for ch in readableList.prefix(2) {
+            let (data, err) = await readCharacteristicAsync(ch, timeoutSec: timeoutSec)
+            let short = String(ch.uuid.uuidString.prefix(4))
+            if let data {
+                anyOk = true
+                notes.append("r:\(short)=\(data.count)B")
+                break
+            } else {
+                notes.append("r:\(short)=\(err)")
+            }
+        }
+
+        // 2. 订阅 HID Report (2A4D) 通知：部分固件把加密认证门控挂在 2A4D 的 CCCD 写入上
+        let notifyTarget = hidCharacteristics.first(where: { $0.uuid == Self.hidReportUUID && ($0.properties.contains(.notify) || $0.properties.contains(.indicate)) })
+            ?? hidCharacteristics.first(where: { $0.properties.contains(.notify) || $0.properties.contains(.indicate) })
+        if let notifyTarget {
+            let (nOk, nErr) = await setNotifyAsync(notifyTarget, timeoutSec: timeoutSec)
+            let short = String(notifyTarget.uuid.uuidString.prefix(4))
+            if nOk { anyOk = true }
+            notes.append("n:\(short)=\(nOk ? "ok" : nErr)")
+        }
+
+        let summary = notes.isEmpty ? "hid_empty" : notes.joined(separator: ",")
+        return (anyOk, anyOk ? "hid_bonded(\(summary))" : "hid_failed(\(summary))")
     }
 
     private func sendAndWaitFrameAsync(command: UInt8, payload: Data, expectedAck: UInt8, timeoutSec: Double) async -> BikeFrameCodec.Frame? {
@@ -1024,17 +1350,30 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         }
     }
 
+    /// 按 ATT_MTU - 3 安全分包发送，优先使用 .withResponse（规避部分固件丢弃未分包长帧）
     private func sendRawFrame(_ frameData: Data) {
         guard let p = activePeripheral, let w = controlWriteChar else { return }
-        let writeType: CBCharacteristicWriteType = w.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        p.writeValue(frameData, for: w, type: writeType)
+        let attChunk = max(20, p.maximumWriteValueLength(for: .withoutResponse))
+        let writeType: CBCharacteristicWriteType = w.properties.contains(.write) ? .withResponse : .withoutResponse
+        if frameData.count <= attChunk {
+            p.writeValue(frameData, for: w, type: writeType)
+            return
+        }
+        var offset = 0
+        while offset < frameData.count {
+            let end = min(frameData.count, offset + attChunk)
+            let slice = frameData.subdata(in: offset..<end)
+            p.writeValue(slice, for: w, type: writeType)
+            offset = end
+        }
     }
 
     private func resumeAllContinuationsOnAbort() {
         if let c = connectContinuation { connectContinuation = nil; c.resume(returning: false) }
         if let s = serviceReadyContinuation { serviceReadyContinuation = nil; s.resume(returning: false) }
         if let f = frameContinuation { awaitedCommand = nil; frameContinuation = nil; f.resume(returning: nil) }
-        if let h = hidBondContinuation { hidBondContinuation = nil; h.resume(returning: (false, "disconnected")) }
+        if let r = readContinuation { pendingReadCharUUID = nil; readContinuation = nil; r.resume(returning: (nil, "disconnected")) }
+        if let n = notifyContinuation { pendingNotifyCharUUID = nil; notifyContinuation = nil; n.resume(returning: (false, "disconnected")) }
     }
 
     private func updateGpsTrackingState(forceActive: Bool = false) {
@@ -1078,24 +1417,37 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
         let name = ((advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let mfgData = (advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data) ?? Data()
         let upper = name.uppercased()
         let hasB354 = services.contains(Self.ble1ServiceUUID) || services.contains(CBUUID(string: "B354"))
         let hasB555 = services.contains(Self.ble2ServiceUUID) || services.contains(CBUUID(string: "B555"))
-        let isZeeho = upper.hasPrefix("ZEEHOK") || upper.hasPrefix("ZEEHO") || upper.hasPrefix("CFMOTO") || hasB354 || hasB555
-        guard isZeeho else { return }
-
         let hasHID = services.contains(Self.hidServiceUUID)
         let rssiVal = RSSI.intValue == 127 ? -95 : RSSI.intValue
 
         Task { @MainActor in
+            let role = self.classifyRole(
+                name: name,
+                serviceUuids: services,
+                mfgData: mfgData,
+                ble1Mac: self.scanVehicleHintMac1,
+                ble2Mac: self.scanVehicleHintMac2,
+                vin: self.scanVehicleHintVin
+            )
+            let isZeeho = role > 0 || upper.hasPrefix("ZEEHO") || upper.hasPrefix("CFMOTO") || upper.contains("ZEEHO") || hasB354 || hasB555
+            guard isZeeho else { return }
+
             self.peripherals[peripheral.identifier] = peripheral
+            if !mfgData.isEmpty { self.discoveredMfgData[peripheral.identifier] = mfgData }
+            if !services.isEmpty { self.discoveredAdvServices[peripheral.identifier] = services }
+
             let item = CandidateBikePeripheral(
                 id: peripheral.identifier,
                 name: name.isEmpty ? "ZEEHO-\(peripheral.identifier.uuidString.prefix(6))" : name,
                 rssi: rssiVal,
-                hasB354: hasB354 || upper.hasPrefix("ZEEHOK1"),
-                hasB555: hasB555 || upper.hasPrefix("ZEEHOK2"),
-                hasHID: hasHID
+                hasB354: hasB354 || role == 1,
+                hasB555: hasB555 || role == 2,
+                hasHID: hasHID,
+                manufacturerDataHex: mfgData.prefix(12).hexString
             )
             if let idx = self.candidates.firstIndex(where: { $0.id == item.id }) {
                 self.candidates[idx] = item
@@ -1148,6 +1500,7 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
                 return
             }
             self.discoveredServices = services
+            self.pendingCharDiscoveryCount = services.count
             for svc in services {
                 peripheral.discoverCharacteristics(nil, for: svc)
             }
@@ -1157,33 +1510,43 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         Task { @MainActor in
             let chars = service.characteristics ?? []
-            if service.uuid == Self.ble1ServiceUUID || service.uuid.uuidString.uppercased().contains("B354") {
+            let svcUpper = service.uuid.uuidString.uppercased()
+            if service.uuid == Self.ble1ServiceUUID || svcUpper.contains("B354") {
                 for ch in chars {
-                    if ch.uuid == Self.ble1WriteUUID || ch.uuid.uuidString.uppercased().contains("B356") { self.controlWriteChar = ch }
-                    if ch.uuid == Self.ble1NotifyUUID || ch.uuid.uuidString.uppercased().contains("B357") {
-                        self.controlNotifyChar = ch
-                        peripheral.setNotifyValue(true, for: ch)
-                    }
+                    let u = ch.uuid.uuidString.uppercased()
+                    if ch.uuid == Self.ble1WriteUUID || u.contains("B356") { self.controlWriteChar = ch }
+                    if ch.uuid == Self.ble1NotifyUUID || u.contains("B357") { self.controlNotifyChar = ch }
                 }
-            } else if service.uuid == Self.ble2ServiceUUID || service.uuid.uuidString.uppercased().contains("B555") {
+            } else if service.uuid == Self.ble2ServiceUUID || svcUpper.contains("B555") {
+                // 兼容原版 IosDeviceHostPort：B555 服务下的控制特征可能是 B356/B357 或 B557/B558
                 for ch in chars {
-                    if (ch.uuid == Self.ble2WriteUUID || ch.uuid.uuidString.uppercased().contains("B557")) && self.controlWriteChar == nil {
+                    let u = ch.uuid.uuidString.uppercased()
+                    if (ch.uuid == Self.ble1WriteUUID || ch.uuid == Self.ble2WriteUUID || u.contains("B356") || u.contains("B557")) && self.controlWriteChar == nil {
                         self.controlWriteChar = ch
                     }
-                    if (ch.uuid == Self.ble2NotifyUUID || ch.uuid.uuidString.uppercased().contains("B558")) && self.controlNotifyChar == nil {
+                    if (ch.uuid == Self.ble1NotifyUUID || ch.uuid == Self.ble2NotifyUUID || u.contains("B357") || u.contains("B558")) && self.controlNotifyChar == nil {
                         self.controlNotifyChar = ch
-                        peripheral.setNotifyValue(true, for: ch)
                     }
                 }
-            } else if service.uuid == Self.hidServiceUUID {
+            } else if service.uuid == Self.hidServiceUUID || svcUpper == "00001812-0000-1000-8000-00805F9B34FB" {
                 for ch in chars where !self.hidCharacteristics.contains(where: { $0.uuid == ch.uuid }) {
                     self.hidCharacteristics.append(ch)
                 }
             }
 
-            let allDiscovered = self.discoveredServices.allSatisfy { $0.characteristics != nil }
-            if allDiscovered, self.controlNotifyChar == nil {
-                if let cont = self.serviceReadyContinuation {
+            self.pendingCharDiscoveryCount = max(0, self.pendingCharDiscoveryCount - 1)
+            // 严格等待全部服务特征（包括 0x1812 HID）发现完成后，再开启控制通知并结束发现阶段！
+            if self.pendingCharDiscoveryCount == 0 {
+                let svcList = self.discoveredServices.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+                let writeShort = self.controlWriteChar.map { String($0.uuid.uuidString.prefix(8)) } ?? "无"
+                DiagnosticsStore.log(
+                    "BLE3",
+                    "[\(peripheral.name ?? "BLE")] 发现服务=\(svcList) · 控制写=\(writeShort) · HID特征数=\(self.hidCharacteristics.count)",
+                    level: .info
+                )
+                if let notifyChar = self.controlNotifyChar {
+                    peripheral.setNotifyValue(true, for: notifyChar)
+                } else if let cont = self.serviceReadyContinuation {
                     self.serviceReadyContinuation = nil
                     cont.resume(returning: true)
                 }
@@ -1193,14 +1556,13 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         Task { @MainActor in
-            if characteristic.service?.uuid == Self.hidServiceUUID {
-                if let cont = self.hidBondContinuation {
-                    self.hidBondContinuation = nil
-                    if let error {
-                        cont.resume(returning: (false, "hid_notify_err:\(error.localizedDescription)"))
-                    } else {
-                        cont.resume(returning: (true, "hid_notified"))
-                    }
+            if let expected = self.pendingNotifyCharUUID, characteristic.uuid == expected, let cont = self.notifyContinuation {
+                self.pendingNotifyCharUUID = nil
+                self.notifyContinuation = nil
+                if let error {
+                    cont.resume(returning: (false, "att_\((error as NSError).code)"))
+                } else {
+                    cont.resume(returning: (characteristic.isNotifying, characteristic.isNotifying ? "ok" : "off"))
                 }
                 return
             }
@@ -1215,14 +1577,13 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         Task { @MainActor in
-            if characteristic.service?.uuid == Self.hidServiceUUID {
-                if let cont = self.hidBondContinuation {
-                    self.hidBondContinuation = nil
-                    if let error {
-                        cont.resume(returning: (false, "hid_read_err:\(error.localizedDescription)"))
-                    } else {
-                        cont.resume(returning: (true, "hid_read_ok"))
-                    }
+            if let expected = self.pendingReadCharUUID, characteristic.uuid == expected, let cont = self.readContinuation {
+                self.pendingReadCharUUID = nil
+                self.readContinuation = nil
+                if let error {
+                    cont.resume(returning: (nil, "att_\((error as NSError).code)"))
+                } else {
+                    cont.resume(returning: (characteristic.value ?? Data(), ""))
                 }
                 return
             }
