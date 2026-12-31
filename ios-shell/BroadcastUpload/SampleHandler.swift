@@ -227,12 +227,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
 private final class ReplayCastServer {
     private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.broadcast", qos: .userInitiated)
     private let logger = Logger(subsystem: "io.github.lswlc33.zeehocoui.broadcast", category: "ReplayCast")
-    private let previewContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: false])
+    // ReplayKit Broadcast Upload Extension 只有 50 MB 硬内存上限，关闭中间缓存与色彩管理以防高分屏 OOM 强杀
+    private let previewContext = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
     private let phoneUUID = UUID().uuidString
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
     private var keepaliveTimers: [DispatchSourceTimer] = []
     private var announcementTimer: DispatchSourceTimer?
+    private var staticFrameTimer: DispatchSourceTimer?
     private var reverseStarted = false
     private var isIosMediaMode = false
     private var config: CastWire.CaptureConfig?
@@ -247,9 +249,11 @@ private final class ReplayCastServer {
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
     private var latestFrame: Data?
+    private var lastKeyframe: Data?
     private var sentFirstFrame = false
     private var previewSent = false
     private var lastPreviewAt: CFAbsoluteTime = 0
+    private var lastEncodedAt: CFAbsoluteTime = 0
     private var frameIndex: Int32 = 0
     private var paused = false
     private var started = false
@@ -278,10 +282,13 @@ private final class ReplayCastServer {
                                 completion(nil)
                             }
                         }
-                        if case .failed = state {
+                        if case .failed(let err) = state {
                             self.startReported = true
+                            ScreenCastShared.log("listener-\(port)-failed:\(err.localizedDescription)")
                             self.stopLocked()
-                            completion(NSError(domain: "ReplayCastListener", code: 1))
+                            completion(NSError(domain: "ReplayCastListener", code: port, userInfo: [
+                                NSLocalizedDescriptionKey: "端口 \(port) 被占用或本地网络未授权，请先停止离屏导航/CarPlay 投屏后重试（\(err.localizedDescription)）",
+                            ]))
                         }
                     }
                     listener.start(queue: self.queue)
@@ -335,19 +342,20 @@ private final class ReplayCastServer {
 
     private func publishPreviewIfNeeded(_ image: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
         let now = CFAbsoluteTimeGetCurrent()
-        if previewSent && now - lastPreviewAt < 0.15 { return }
+        // 严格限频与限宽（320px），避免 50 MB 扩展内存超限被系统杀掉
+        if previewSent && now - lastPreviewAt < 0.45 { return }
         lastPreviewAt = now
         autoreleasepool {
             let rawImage = CIImage(cvPixelBuffer: image)
             let ciImage = orientation == .up ? rawImage : rawImage.oriented(orientation)
             let extent = ciImage.extent
             guard extent.width > 0, extent.height > 0 else { return }
-            let maxEdge: CGFloat = 480
+            let maxEdge: CGFloat = 320
             let scale = min(1.0, maxEdge / max(extent.width, extent.height))
             let outputImage = scale < 1.0 ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : ciImage
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let options: [CIImageRepresentationOption: Any] = [
-                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.65,
+                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.55,
             ]
             if let jpeg = previewContext.jpegRepresentation(of: outputImage, colorSpace: colorSpace, options: options), !jpeg.isEmpty {
                 ScreenCastShared.writePreviewFrame(jpeg)
@@ -480,7 +488,10 @@ private final class ReplayCastServer {
     }
 
     private func phoneInfoReply(for body: Data) -> Data? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+        // 极核 iOS 通道 0x10010 JSON 可能带尾部 \0 NUL 字节，必须先剥离否则 JSONSerialization 直接失败！
+        var clean = body
+        while clean.last == 0 { clean.removeLast() }
+        guard let obj = try? JSONSerialization.jsonObject(with: clean) as? [String: Any],
               let huid = obj["HUID"] as? String, !huid.isEmpty,
               let pubSpki = rsaPublicKeySPKI,
               let signed = signHuid(huid) else { return nil }
@@ -490,15 +501,16 @@ private final class ReplayCastServer {
             "phoneBrand": "Apple",
             "phoneModel": "iPhone",
             "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
-            "phoneOs": "Android",
+            "phoneOs": "iOS",
             "package": "io.github.lswlc33.zeehocoui",
-            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 87,
+            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 107,
             "token": 0,
             "pubkey": pubSpki.base64EncodedString(),
             "encryptedHUID": signed.base64EncodedString(),
             "bluetoothName": "",
             "supportH264IFrame": true,
-            "supportFunctionEx": 1073741952,
+            "supportFunction": 128,
+            "mirrorRequestReconnect": true,
         ]
         return try? JSONSerialization.data(withJSONObject: reply)
     }
@@ -656,8 +668,10 @@ private final class ReplayCastServer {
                 throw NSError(domain: "ReplayCastConfiguration", code: 3)
             }
             started = true
+            ScreenCastShared.log("media-start")
             logger.info("media start accepted; frame pull is active")
             try send(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
+            startStaticFramePumpLocked()
             if let last = lastVideoBuffer {
                 let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
                 encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
@@ -665,6 +679,31 @@ private final class ReplayCastServer {
             flushPendingDataPull()
         default: break
         }
+    }
+
+    /// 静止画面保活泵：ReplayKit 画面静止时不回调 processSampleBuffer，每 0.8s 重编码/重推最新帧，防止车机等帧超时断开
+    private func startStaticFramePumpLocked() {
+        staticFrameTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(800), repeating: .milliseconds(800))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.started, !self.paused else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if self.pendingDataPulls > 0 {
+                if let frame = self.latestFrame ?? self.lastKeyframe {
+                    self.latestFrame = frame
+                    self.flushPendingDataPull()
+                } else if let last = self.lastVideoBuffer {
+                    let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
+                    self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
+                }
+            } else if now - self.lastEncodedAt >= 1.2, let last = self.lastVideoBuffer {
+                let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
+                self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: false)
+            }
+        }
+        timer.resume()
+        staticFrameTimer = timer
     }
 
     private func send(_ frame: CastWire.ControlFrame, on connection: NWConnection) throws { try send(frame.encoded(), on: connection) }
@@ -696,12 +735,16 @@ private final class ReplayCastServer {
                 offset += length
             }
             guard !output.isEmpty else { return }
+            var isKey = false
             if let description = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(description) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+                    isKey = true
                     output = self.parameterSetsData(description) + output
                 }
             }
+            self.lastEncodedAt = CFAbsoluteTimeGetCurrent()
+            if isKey { self.lastKeyframe = output }
             if self.latestFrame == nil { ScreenCastShared.log("first-frame", count: output.count) }
             self.latestFrame = output
             self.flushPendingDataPull()
@@ -711,10 +754,11 @@ private final class ReplayCastServer {
     private func flushPendingDataPull() {
         guard started, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
         pendingDataPulls -= 1
-        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: config?.extended == true)
-        if config?.extended == true { frameIndex &+= 1 }
+        let useExtended = !isIosMediaMode && (config?.extended == true)
+        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtended)
+        if useExtended { frameIndex &+= 1 }
         if !sentFirstFrame {
-            if config?.extended != true {
+            if !useExtended {
                 payload = Data(repeating: 0, count: 8) + payload
             }
             sentFirstFrame = true
@@ -810,6 +854,8 @@ private final class ReplayCastServer {
     }
 
     private func stopLocked() {
+        staticFrameTimer?.cancel()
+        staticFrameTimer = nil
         announcementTimer?.cancel()
         announcementTimer = nil
         reverseStarted = false
@@ -829,6 +875,8 @@ private final class ReplayCastServer {
         pendingDataConnection = nil
         pendingDataPulls = 0
         latestFrame = nil
+        lastKeyframe = nil
+        sentFirstFrame = false
         previewSent = false
         started = false
         startReported = false

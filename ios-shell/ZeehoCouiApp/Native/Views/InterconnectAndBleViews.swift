@@ -452,7 +452,7 @@ struct OffscreenNavCastView: View {
                         }
                     }
 
-                    Text("锁屏后自动切纯 CPU 矢量图 + 静音保活，不中断推流")
+                    Text("锁屏后自动切纯 CPU 真实高德街道地图瓦片 + 静音保活，持续绘路不断流")
                         .font(.system(size: 10))
                         .foregroundStyle(Color.secondary)
                         .lineLimit(2)
@@ -615,9 +615,9 @@ struct OffscreenNavCastView: View {
                             .font(.title2)
                             .foregroundStyle(.green)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("锁屏后台持续更新已内置启用")
+                            Text("锁屏后台持续绘路已内置启用")
                                 .font(.subheadline.weight(.bold))
-                            Text("锁屏后自动开启静音音频保活 + 导航级后台 GPS（状态栏蓝条）+ 纯 CPU CoreGraphics 矢量渲染 + VideoToolbox 编码器自愈，不会因锁屏冻结画面或断流。")
+                            Text("锁屏后自动开启静音音频保活 + 导航级后台 GPS（状态栏蓝条）+ 纯 CPU 高德 GCJ-02 真实街道地图瓦片拼接旋转渲染 + VideoToolbox 编码器自愈，锁屏依然实时画地图且不断流。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -746,7 +746,7 @@ struct OffscreenNavCastView: View {
                 if navi.activePlan != nil && !navi.isNavigating {
                     navi.startNavigation()
                 }
-                appState.showToast("仪表投屏已启动，锁屏后自动切纯 CPU 矢量图持续更新")
+                appState.showToast("仪表投屏已启动，锁屏后自动切换纯 CPU 真实路网瓦片持续绘路")
             } else {
                 appState.showToast("正在获取 GPS 定位，请稍候 1 秒后重试")
             }
@@ -921,8 +921,11 @@ private struct ZLinkPhoneDashboardOverlay: View {
 // MARK: - 2. ReplayKit 全屏屏幕镜像页（对接 ScreenCastBridge.swift + BroadcastUpload.appex）
 
 struct ScreenMirrorCastView: View {
+    @EnvironmentObject private var appState: NativeAppState
     @State private var bridgeState: ScreenCastBridgeState = ScreenCastBridge.shared.status()
     @State private var hasFrame: Bool = ScreenCastBridge.shared.hasPreviewFrame()
+    @State private var broadcastLogs: [String] = ScreenCastBridge.shared.recentBroadcastLogs()
+    @State private var currentWifiIp: String = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
 
     var body: some View {
         ScrollView {
@@ -940,9 +943,40 @@ struct ScreenMirrorCastView: View {
                             .foregroundStyle(bridgeState == .active ? Color.green : Color.secondary)
                     }
 
-                    Text("连接极核车机 Wi-Fi 热点后，点击下方系统广播按钮即可将高德地图或任意手机画面实时编码为 H.264 推送至 6.2 寸仪表。")
+                    Text("连接极核车机 Wi-Fi 热点并将仪表切到「投屏」页面后，点击下方蓝色按钮选择「Zeeho Screen Broadcast」即可将手机任意画面（高德/百度/视频）实时推送到 6.2 寸仪表。")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
+
+                    // 当前环境与热点连接状态条
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: ScreenCastBridge.shared.targetAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(ScreenCastBridge.shared.targetAvailable ? .green : .orange)
+                            Text("镜像扩展：\(ScreenCastBridge.shared.resolvedTargetBundleIdentifier ?? "未检测到")")
+                                .font(.caption2.monospaced())
+                                .lineLimit(1)
+                        }
+                        if !currentWifiIp.isEmpty {
+                            Text("当前局域网 IP：\(currentWifiIp)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    if let v = appState.selectedVehicle, let ssid = v.wifiSsid, !ssid.isEmpty {
+                        Button {
+                            AppleHaptics.light()
+                            joinVehicleHotspot(ssid: ssid, password: v.wifiPassword ?? "")
+                        } label: {
+                            Label("一键连接车机热点（\(ssid)）", systemImage: "wifi")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
 
                     if hasFrame {
                         NativeUIViewHost {
@@ -957,8 +991,9 @@ struct ScreenMirrorCastView: View {
                     }
                     .frame(height: 54)
 
-                    if bridgeState == .active || bridgeState == .starting {
+                    if bridgeState == .active || bridgeState == .starting || bridgeState == .paused {
                         Button(role: .destructive) {
+                            AppleHaptics.medium()
                             _ = ScreenCastBridge.shared.stop()
                         } label: {
                             Text("停止屏幕镜像")
@@ -970,17 +1005,63 @@ struct ScreenMirrorCastView: View {
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+                if !broadcastLogs.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("BroadcastUpload 扩展实时日志")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                        ForEach(Array(broadcastLogs.suffix(12).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle("屏幕镜像投屏")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            // 进入屏幕镜像页时自动释放主 App 占用的 10922/10711/10710 端口，防止 BroadcastUpload 启动时端口冲突
+            ScreenCastBridge.shared.releaseHostPxcPortsIfNeeded()
+            currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
+            broadcastLogs = ScreenCastBridge.shared.recentBroadcastLogs()
+        }
         .task {
             while !Task.isCancelled {
                 bridgeState = ScreenCastBridge.shared.status()
                 hasFrame = ScreenCastBridge.shared.hasPreviewFrame()
+                broadcastLogs = ScreenCastBridge.shared.recentBroadcastLogs()
+                currentWifiIp = ReceiverConfiguration.wifiIPv4Address() ?? NativeMeterApps.shared.wifiAddress() ?? ""
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func joinVehicleHotspot(ssid: String, password: String) {
+        let config = password.isEmpty
+            ? NEHotspotConfiguration(ssid: ssid)
+            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        config.joinOnce = false
+        NEHotspotConfigurationManager.shared.apply(config) { err in
+            DispatchQueue.main.async {
+                if let err {
+                    let ns = err as NSError
+                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        appState.showToast("手机已连接到车机 Wi-Fi：\(ssid)")
+                    } else {
+                        appState.showToast("连接车机热点提示：\(err.localizedDescription)")
+                    }
+                } else {
+                    appState.showToast("已连接到车机 Wi-Fi：\(ssid)")
+                }
             }
         }
     }
@@ -1007,7 +1088,7 @@ struct CarPlayHostView: View {
     @State private var dashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
     @State private var dashboardDetail = "待机（启动后自动向车机 10930 发起投屏握手）"
     @State private var logs: [String] = []
-    @State private var fps = "60"
+    @State private var fps = "30"
     @State private var codec = "h264"
     @State private var resolutionPreset = "1024x600"
     @State private var castToDashboard = true
@@ -1907,11 +1988,14 @@ struct NativeUIViewHost: UIViewRepresentable {
     let builder: () -> UIView
 
     func makeUIView(context: Context) -> UIView {
-        let container = AutoSizingHostView(child: builder())
-        return container
+        AutoSizingHostView(child: builder())
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if let host = uiView as? AutoSizingHostView {
+            host.ensureAttached()
+        }
+    }
 }
 
 private final class AutoSizingHostView: UIView {
@@ -1921,17 +2005,33 @@ private final class AutoSizingHostView: UIView {
         self.child = child
         super.init(frame: .zero)
         backgroundColor = .clear
-        child.removeFromSuperview()
-        child.translatesAutoresizingMaskIntoConstraints = true
-        child.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        child.frame = bounds
-        addSubview(child)
+        isUserInteractionEnabled = true
+        isMultipleTouchEnabled = true
+        ensureAttached()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func ensureAttached() {
+        if child.superview !== self {
+            child.removeFromSuperview()
+            child.translatesAutoresizingMaskIntoConstraints = true
+            child.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            child.frame = bounds
+            addSubview(child)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            ensureAttached()
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        ensureAttached()
         child.frame = bounds
     }
 }

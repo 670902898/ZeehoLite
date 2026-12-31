@@ -76,8 +76,11 @@ private struct LiveActivityPresentation {
         return WidgetStatValue.resolve(context.state.compactTrailing ?? .range, vehicle: snapshot?.vehicle, date: date).value
     }
     var activityStats: [WidgetStatValue] {
-        (context.state.stats ?? (kind == .charging ? [.voltage, .current, .power, .soc, .range, .total] : [.soc, .range]))
-            .prefix(6).map { WidgetStatValue.resolve($0, vehicle: snapshot?.vehicle, date: date) }
+        // 锁屏卡片顶部已大号展示当前电量；默认充电统计自动过滤重复的 .soc 并优先补齐实用遥测
+        let rawFields = context.state.stats ?? (kind == .charging ? [.voltage, .current, .power, .range, .total, .charged] : [.range, .voltage, .total])
+        let deduped = rawFields.filter { $0 != .soc }
+        let chosen = deduped.isEmpty ? rawFields : deduped
+        return chosen.prefix(6).map { WidgetStatValue.resolve($0, vehicle: snapshot?.vehicle, date: date) }
     }
     var icon: String {
         guard available else { return "questionmark.circle" }
@@ -121,69 +124,116 @@ private struct LiveActivityBanner: View {
 
     var body: some View {
         let presentation = self.presentation
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        let stats = Array(presentation.activityStats.prefix(6))
+        let columnsCount = stats.count <= 3 ? max(1, stats.count) : 3
+        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: columnsCount)
+
+        // 严格控制锁屏 Live Activity 总高度 ≤ 144pt，彻底杜绝 iOS 通知栏上下裁切
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
                 Label(presentation.name, systemImage: presentation.icon)
-                    .font(.headline)
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
-                Text(presentation.status).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                if let elapsed = presentation.chargeElapsedText {
+                    Text("\(presentation.status) · \(elapsed)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(presentation.status)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
             }
+
             if presentation.speedDisplay {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(WidgetStrings.speed).font(.caption2).foregroundColor(.secondary)
-                        HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text(presentation.primaryText).font(.title2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.72)
-                            Text(WidgetStrings.speedUnit).font(.caption).foregroundColor(.secondary)
-                        }
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(presentation.primaryText)
+                            .font(.title2.weight(.bold).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text(WidgetStrings.speedUnit)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
                     Spacer(minLength: 0)
                     if !presentation.isGauge {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(WidgetStrings.elapsed).font(.caption2).foregroundColor(.secondary)
-                            Text(presentation.elapsedText).font(.title2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.72)
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(WidgetStrings.elapsed)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Text(presentation.elapsedText)
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
                         }
                     }
                 }
             } else {
-                HStack(alignment: .firstTextBaseline, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(WidgetStrings.soc).font(.caption2).foregroundColor(.secondary)
-                        Text(presentation.primaryText).font(.title.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.72)
+                HStack(alignment: .center, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(presentation.primaryText)
+                            .font(.title2.weight(.bold).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text(WidgetStrings.soc)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
-                    Spacer(minLength: 0)
-                    if let elapsed = presentation.chargeElapsedText {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(WidgetStrings.chargeElapsed).font(.caption2).foregroundColor(.secondary)
-                            Text(elapsed).font(.caption.monospacedDigit()).foregroundColor(.secondary)
-                        }
-                    }
-                }
-                if let progress = presentation.chargeProgress {
-                    HStack(spacing: 8) {
-                        Text(WidgetStrings.chargeProgress).font(.caption2).foregroundColor(.secondary)
-                        ProgressView(value: progress, total: 100).tint(.accentColor)
+                    if let progress = presentation.chargeProgress {
+                        ProgressView(value: progress, total: 100)
+                            .tint(.green)
+                    } else {
+                        Spacer(minLength: 0)
                     }
                 }
             }
-            if !presentation.speedDisplay, !presentation.activityStats.isEmpty {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(Array(presentation.activityStats.enumerated()), id: \.offset) { _, stat in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(stat.label).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+
+            if !presentation.speedDisplay, !stats.isEmpty {
+                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 4) {
+                    ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(stat.label)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
                             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                Text(stat.value).font(.subheadline.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
-                                Text(stat.unit).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                Text(stat.value)
+                                    .font(.footnote.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                if !stat.unit.isEmpty {
+                                    Text(stat.unit)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
                         }
                     }
                 }
             }
-            WidgetUpdatedAt(timestamp: presentation.updatedAt, stale: presentation.isStale,
-                            annotatesStale: true, relativeAge: true)
+
+            // 底部单行紧凑更新时间，避免双行顶出卡片底边
+            HStack(spacing: 6) {
+                WidgetSyncAge(timestamp: presentation.updatedAt, compact: false)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                if presentation.isStale {
+                    Spacer(minLength: 4)
+                    Label(WidgetStrings.stale, systemImage: "exclamationmark.circle")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
         }
-        .padding(16)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 

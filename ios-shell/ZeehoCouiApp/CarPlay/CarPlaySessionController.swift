@@ -81,8 +81,9 @@ final class CarPlaySessionController {
         onPreviewState?(false)
         queue.sync { stopOnQueue(emitIdle: false) }
         // Consume any staged identity before address validation so a failed start cannot leave private key files behind.
-        guard let identity = (try? AccessoryIdentityStore.load()) ?? (try? AccessoryIdentityStore.loadFromBundle()) ?? (try? AccessoryIdentityStore.importFromDocuments()) else { keepAlive.stop(); fail("MFi accessory identity is unavailable"); return false }
-        guard let address = options["address"] ?? ReceiverConfiguration.wifiIPv4Address() else { keepAlive.stop(); fail("Wi-Fi IPv4 address unavailable"); return false }
+        guard let identity = (try? AccessoryIdentityStore.load()) ?? (try? AccessoryIdentityStore.loadFromBundle()) ?? (try? AccessoryIdentityStore.importFromDocuments()) else { keepAlive.stop(); fail("MFi 配件证书缺失，请检查打包资源"); return false }
+        // 允许在未连 Wi-Fi 时回退 127.0.0.1 启动本机 CarPlay 预览与触控，不再强拦 Wi-Fi IP
+        let address = options["address"] ?? ReceiverConfiguration.wifiIPv4Address() ?? "127.0.0.1"
         let codec: VideoCodec = options["codec"] == "h265" ? .h265 : .h264
         let ssid = options["ssid"] ?? ""
         let password = options["password"] ?? ((try? WiFiCredentials.password(for: ssid)) ?? "")
@@ -90,7 +91,31 @@ final class CarPlaySessionController {
         dashboardCastEnabled = castToDashboard
         let width = Int(options["width"] ?? "1024") ?? 1024
         let height = Int(options["height"] ?? "600") ?? 600
-        let config = ReceiverConfiguration(name: options["name"] ?? "Zeeho CarPlay", address: address, ssid: ssid, password: password, port: UInt16(options["port"] ?? "7000") ?? 7000, width: width, height: height, maxFPS: Int(options["fps"] ?? "60") ?? 60, videoCodec: codec, wifiChannel: UInt8(options["channel"] ?? "36") ?? 36, audioEnabled: options["audio"] != "false", browserAudio: false, externalMapEnabled: false, usesLocalIOS16Compatibility: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17, widthPhysicalMM: 200, rightHandDrive: false, viewArea: .full, deviceID: options["deviceID"] ?? ReceiverConfiguration.persistentDeviceID())
+        let cfgName = options["name"] ?? "Zeeho CarPlay"
+        let cfgPort = UInt16(options["port"] ?? "7000") ?? 7000
+        let cfgFps = Int(options["fps"] ?? "30") ?? 30
+        let cfgChannel = UInt8(options["channel"] ?? "36") ?? 36
+        let cfgDeviceID = options["deviceID"] ?? ReceiverConfiguration.persistentDeviceID()
+        let config = ReceiverConfiguration(
+            name: cfgName,
+            address: address,
+            ssid: ssid,
+            password: password,
+            port: cfgPort,
+            width: width,
+            height: height,
+            maxFPS: cfgFps,
+            videoCodec: codec,
+            wifiChannel: cfgChannel,
+            audioEnabled: options["audio"] != "false",
+            browserAudio: false,
+            externalMapEnabled: false,
+            usesLocalIOS16Compatibility: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17,
+            widthPhysicalMM: 200,
+            rightHandDrive: false,
+            viewArea: .full,
+            deviceID: cfgDeviceID
+        )
         keepAlive.onLog = { [weak self] in self?.log($0) }
         _ = keepAlive.start()
         if castToDashboard {
@@ -148,9 +173,9 @@ final class CarPlaySessionController {
                 guard let self, let probe, self.isCurrent(run) else { return }
                 probe.start(configuration: live, identity: identity, expectsLocalControl: true)
             }
-            self.queue.asyncAfter(deadline: .now() + 45) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + 60) { [weak self] in
                 guard let self, self.isCurrent(run), !self.previewReady else { return }
-                self.fail("CarPlay 45 秒内视频预览未就绪", generation: run)
+                self.fail("CarPlay 60 秒内视频预览未就绪", generation: run)
             }
         }
     }
@@ -250,8 +275,10 @@ final class CarPlaySessionController {
 
     private func startListener(configuration: ReceiverConfiguration, identity: AccessoryIdentity, generation: UUID, usesAutomaticPort: Bool = false, onReady: @escaping (UInt16) -> Void) {
         do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
             let port: NWEndpoint.Port = usesAutomaticPort ? .any : (NWEndpoint.Port(rawValue: configuration.port) ?? .any)
-            let listener = try NWListener(using: .tcp, on: port)
+            let listener = try NWListener(using: params, on: port)
             self.listener = listener
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.isCurrent(generation), self.listener === listener else { return }

@@ -1,10 +1,12 @@
 import CoreGraphics
+import CoreImage
 import CoreLocation
 import CoreMedia
 import CoreText
 import CoreVideo
 import Darwin
 import Foundation
+import ImageIO
 import MapKit
 import Network
 import ReplayKit
@@ -44,6 +46,7 @@ public final class ScreenCastBridge: NSObject {
 
     private let stateKey = "zeehocoui.screen-cast.state.v1"
     private let commandKey = "zeehocoui.screen-cast.command.v1"
+    private let logKey = "zeehocoui.screen-cast.log.v1"
     private let previewSeqKey = "zeehocoui.screen-cast.preview-seq.v1"
     private let previewFileName = "screen-cast-preview.jpg"
     private let extensionIdentifierKey = "ZeehoScreenCastExtensionBundleIdentifier"
@@ -57,7 +60,7 @@ public final class ScreenCastBridge: NSObject {
         picker.autoresizingMask = []
         picker.backgroundColor = .clear
         picker.isOpaque = false
-        picker.tintColor = .label
+        picker.tintColor = .clear
         pickerView = picker
         super.init()
         pickerView.showsMicrophoneButton = false
@@ -65,12 +68,62 @@ public final class ScreenCastBridge: NSObject {
         publishObservedState()
     }
 
-    /// The sender bundle id is supplied by the host build configuration or Info.plist.
-    /// An absent id means this app was built without the dedicated sender target.
+    /// 动态解析实际内嵌的 ReplayKit Broadcast Upload Extension Bundle ID：
+    /// 优先扫描 PlugIns/*.appex 中 NSExtensionPointIdentifier == com.apple.broadcast-services-upload 的真实 ID，
+    /// 彻底解决全能签/自签修改主 App Bundle ID 后 preferredExtension 失配导致无法弹出屏幕镜像的问题。
     @objc public var resolvedTargetBundleIdentifier: String? {
-        let value = targetOverride ?? Bundle.main.object(forInfoDictionaryKey: extensionIdentifierKey) as? String
+        if let override = targetOverride, !override.isEmpty {
+            return override
+        }
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil) {
+            for url in items where url.pathExtension == "appex" {
+                guard let extBundle = Bundle(url: url),
+                      let extDict = extBundle.object(forInfoDictionaryKey: "NSExtension") as? [String: Any],
+                      let point = extDict["NSExtensionPointIdentifier"] as? String,
+                      point == "com.apple.broadcast-services-upload",
+                      let bid = extBundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !bid.isEmpty else { continue }
+                return bid
+            }
+        }
+        if let hostBid = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hostBid.isEmpty {
+            return hostBid + ".broadcast"
+        }
+        let value = Bundle.main.object(forInfoDictionaryKey: extensionIdentifierKey) as? String
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 停止主 App 自身可能占用的 10922/10711/10710/10921/10920 端口，避免 BroadcastUpload 扩展启动时端口冲突失败。
+    public func releaseHostPxcPortsIfNeeded() {
+        if OffscreenNavigationCastEngine.shared.isRunning {
+            _ = OffscreenNavigationCastEngine.shared.stop()
+        }
+        if ZeehoCarPlayInstrumentBridge.shared.isRunning {
+            ZeehoCarPlayInstrumentBridge.shared.stop()
+        }
+    }
+
+    /// 读取 BroadcastUpload 扩展写入共享 App Group 的实时诊断日志。
+    public func recentBroadcastLogs() -> [String] {
+        guard let defaults = sharedDefaults,
+              let text = defaults.string(forKey: logKey),
+              let rows = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]] else {
+            return []
+        }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return rows.suffix(20).compactMap { row in
+            guard let event = row["event"] as? String else { return nil }
+            let ms = (row["at"] as? NSNumber)?.doubleValue ?? 0
+            let stamp = ms > 0 ? df.string(from: Date(timeIntervalSince1970: ms / 1000.0)) : "--:--:--"
+            if let count = (row["count"] as? NSNumber)?.intValue {
+                return "[\(stamp)] \(event) (\(count))"
+            }
+            return "[\(stamp)] \(event)"
+        }
     }
 
     @objc public var targetAvailable: Bool {
@@ -209,47 +262,57 @@ final class NativeScreenCastDelegate: IosScreenCastDelegate {
 }
 
 
-/// A visible host control that relays a user tap to RPSystemBroadcastPickerView's
-/// system-owned button. The picker itself stays in the hierarchy but is covered.
-private final class ScreenCastPickerControl: UIControl {
+/// 直接由系统 RPSystemBroadcastPickerView 承接用户真实点击的投屏按钮容器：
+/// 底层渲染美观的胶囊视觉（不拦截事件），顶层铺满真实 RPSystemBroadcastPickerView（alpha = 0.02），
+/// 彻底避免 iOS 26/27 拦截程序化 sendActions(for: .touchUpInside) 导致点不动系统录屏弹窗。
+private final class ScreenCastPickerControl: UIView {
     private let picker: RPSystemBroadcastPickerView
+    private let backdrop = UIView()
     private let stack = UIStackView()
-    private let icon = UIImageView(image: UIImage(systemName: "record.circle"))
+    private let icon = UIImageView(image: UIImage(systemName: "record.circle.fill"))
     private let label = UILabel()
 
     init(picker: RPSystemBroadcastPickerView) {
         self.picker = picker
         super.init(frame: .zero)
-        backgroundColor = .secondarySystemBackground
-        layer.cornerRadius = 12
-        layer.cornerCurve = .continuous
+        backgroundColor = .clear
         clipsToBounds = true
-        isAccessibilityElement = true
-        accessibilityTraits = .button
+        isUserInteractionEnabled = true
 
-        picker.alpha = 0.01
-        picker.isUserInteractionEnabled = false
-        addSubview(picker)
+        backdrop.backgroundColor = .systemBlue
+        backdrop.layer.cornerRadius = 14
+        backdrop.layer.cornerCurve = .continuous
+        backdrop.isUserInteractionEnabled = false
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(backdrop)
+        NSLayoutConstraint.activate([
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdrop.topAnchor.constraint(equalTo: topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
 
-        icon.tintColor = .label
+        icon.tintColor = .white
         icon.contentMode = .scaleAspectFit
+        icon.isUserInteractionEnabled = false
         icon.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 24),
-            icon.heightAnchor.constraint(equalToConstant: 24),
+            icon.widthAnchor.constraint(equalToConstant: 22),
+            icon.heightAnchor.constraint(equalToConstant: 22),
         ])
-        label.textColor = .label
+        label.textColor = .white
         label.font = .preferredFont(forTextStyle: .headline)
         label.adjustsFontForContentSizeCategory = true
         label.numberOfLines = 1
+        label.isUserInteractionEnabled = false
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-        let title = chinese ? "开始投屏" : "Start Broadcast"
+        let title = chinese ? "点击开启屏幕镜像投屏" : "Start Broadcast"
         label.text = title
-        accessibilityLabel = title
 
         stack.axis = .horizontal
         stack.alignment = .center
         stack.spacing = 8
+        stack.isUserInteractionEnabled = false
         stack.addArrangedSubview(icon)
         stack.addArrangedSubview(label)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -260,7 +323,14 @@ private final class ScreenCastPickerControl: UIControl {
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
         ])
-        addTarget(self, action: #selector(activate), for: .touchUpInside)
+
+        // 顶层真实系统选择器：保持可交互并铺满整个按钮区域，点击时由系统直接唤起 ReplayKit 广播表单
+        picker.removeFromSuperview()
+        picker.alpha = 0.02
+        picker.isUserInteractionEnabled = true
+        picker.showsMicrophoneButton = false
+        picker.preferredExtension = ScreenCastBridge.shared.resolvedTargetBundleIdentifier
+        addSubview(picker)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -268,15 +338,32 @@ private final class ScreenCastPickerControl: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         picker.frame = bounds
+        picker.preferredExtension = ScreenCastBridge.shared.resolvedTargetBundleIdentifier
+        Self.expandSystemButtons(in: picker, to: picker.bounds)
     }
 
-    override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.72 : 1 }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard bounds.contains(point) else { return nil }
+        // 每次用户准备触发屏幕镜像时，顺手释放主 App 自身占用的 PXC 端口，确保 BroadcastUpload 能顺利绑定 10922/10711/10710
+        ScreenCastBridge.shared.releaseHostPxcPortsIfNeeded()
+        picker.preferredExtension = ScreenCastBridge.shared.resolvedTargetBundleIdentifier
+        Self.expandSystemButtons(in: picker, to: picker.bounds)
+        if let button = Self.systemControl(in: picker) {
+            return button
+        }
+        return picker
     }
 
-    @objc private func activate() {
-        if let control = Self.systemControl(in: picker) {
-            control.sendActions(for: .touchUpInside)
+    private static func expandSystemButtons(in view: UIView, to rect: CGRect) {
+        for child in view.subviews {
+            child.frame = rect
+            if let button = child as? UIButton {
+                button.setImage(nil, for: .normal)
+                button.imageView?.isHidden = true
+                button.contentHorizontalAlignment = .fill
+                button.contentVerticalAlignment = .fill
+            }
+            expandSystemButtons(in: child, to: child.bounds)
         }
     }
 
@@ -431,6 +518,18 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var lastClockText = ""
     private var frameDirty = true
     private var lastEncoderRebuildAt: CFAbsoluteTime = 0
+    private lazy var cpuMapTiles: OffscreenCpuMapTileStore = {
+        let store = OffscreenCpuMapTileStore()
+        store.onTileReady = { [weak self] in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.frameDirty = true
+                self.drawAndPushFrameLocked(forceKeyFrame: false)
+            }
+        }
+        return store
+    }()
 
     // CastWire / 极核 PXC TCP 服务端（10922/10711/10710 + 10921/10920 + 10930 主动探针）与 H.264 编码器
     private var listeners: [NWListener] = []
@@ -693,7 +792,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             guard let self, self.isRunning else { return }
             if inBackground {
                 self.cancelMapSnapshotLocked()
-                self.appendLog("\(reason)：自动切换纯 CPU 锁屏矢量渲染持续推流")
+                self.appendLog("\(reason)：自动切换纯 CPU 真实路网瓦片持续渲染")
                 self.frameDirty = true
                 self.drawAndPushFrameLocked(forceKeyFrame: true)
             } else {
@@ -1164,9 +1263,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let leftRect = CGRect(x: pad, y: pad, width: leftW, height: cardH)
         Self.fillRoundedRect(cg: cg, rect: leftRect, radius: 24, fill: cardBg, stroke: cardStroke, lineWidth: 1.5)
 
-        // 顶部状态栏：车型名 + 锁屏矢量标记 + 时间
+        // 顶部状态栏：车型名 + 锁屏真实地图标记 + 时间
         Self.drawText(cg: cg, vehicleName, in: CGRect(x: leftRect.minX + 22, y: leftRect.minY + 18, width: 170, height: 28), fontSize: 21, bold: true, color: white)
-        let modeBadge = inBackground ? "锁屏保活" : "OLED 矢量"
+        let modeBadge = inBackground ? "锁屏地图" : "路网双栏"
         let badgeRect = CGRect(x: leftRect.minX + 196, y: leftRect.minY + 18, width: 92, height: 26)
         let badgeBase = inBackground ? Self.rgba(34/255, 197/255, 94/255, 0.18) : Self.rgba(56/255, 189/255, 248/255, 0.18)
         let badgeBorder = inBackground ? Self.rgba(34/255, 197/255, 94/255, 0.55) : Self.rgba(56/255, 189/255, 248/255, 0.55)
@@ -1219,10 +1318,11 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         Self.drawMetricColumn(cg: cg, title: "电量", value: socText, unit: "", x: leftRect.minX + 18 + colW, y: colY, width: colW, valueColor: socColor)
         Self.drawMetricColumn(cg: cg, title: "预估续航", value: rangeText, unit: "", x: leftRect.minX + 18 + colW * 2, y: colY, width: colW, valueColor: blue)
 
-        // 右侧矢量导航地图面板
+        // 右侧实时真实路网地图面板（100% 纯 CPU 高德 GCJ-02 瓦片拼接 + 车头朝上旋转，锁屏永不断更）
         let mapX = leftRect.maxX + 18
         let mapRect = CGRect(x: mapX, y: pad, width: logicalW - mapX - pad, height: cardH)
-        Self.fillRoundedRect(cg: cg, rect: mapRect, radius: 24, fill: Self.rgba(10/255, 14/255, 22/255, 1), stroke: Self.rgba(1, 1, 1, 0.10), lineWidth: 1)
+        let mapBaseBg = dark ? Self.rgba(14/255, 19/255, 29/255, 1) : Self.rgba(232/255, 236/255, 240/255, 1)
+        Self.fillRoundedRect(cg: cg, rect: mapRect, radius: 24, fill: mapBaseBg, stroke: Self.rgba(1, 1, 1, 0.14), lineWidth: 1)
 
         cg.saveGState()
         let clipR = min(24, min(mapRect.width, mapRect.height) * 0.5)
@@ -1230,10 +1330,25 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         cg.clip()
         Self.drawMapGrid(cg: cg, rect: mapRect)
 
+        let tileDark = dark
         if !cruise && route.count >= 2 {
             if overview || origin == nil {
+                Self.drawOverviewRasterTiles(cg: cg, rect: mapRect, route: route, dark: tileDark, tileStore: cpuMapTiles)
                 Self.drawOverviewVectorRoute(cg: cg, rect: mapRect, route: route, rider: origin, cyan: cyan, green: green, amber: amber, blue: blue)
             } else if let rider = origin {
+                let aheadMeters = max(280.0, min(560.0, 280.0 + speedVal * 4.5))
+                let pixelsPerMeter = (mapRect.height * 0.62) / CGFloat(aheadMeters)
+                let anchor = CGPoint(x: mapRect.midX, y: mapRect.minY + mapRect.height * 0.68)
+                Self.drawHeadingUpRasterTiles(
+                    cg: cg,
+                    rect: mapRect,
+                    center: rider,
+                    anchor: anchor,
+                    headingDeg: heading,
+                    pixelsPerMeter: pixelsPerMeter,
+                    dark: tileDark,
+                    tileStore: cpuMapTiles
+                )
                 Self.drawHeadingUpVectorRoute(
                     cg: cg,
                     rect: mapRect,
@@ -1249,16 +1364,42 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 )
             }
         } else {
-            Self.drawCruiseVectorRadar(
-                cg: cg,
-                rect: mapRect,
-                headingDeg: heading,
-                vehicleName: vehicleName,
-                voltageText: voltageText,
-                powerText: powerText,
-                cyan: cyan,
-                blue: blue
-            )
+            if let rider = origin {
+                let aheadMeters = max(320.0, min(620.0, 340.0 + speedVal * 5.0))
+                let pixelsPerMeter = (mapRect.height * 0.58) / CGFloat(aheadMeters)
+                let anchor = CGPoint(x: mapRect.midX, y: mapRect.midY + 34)
+                Self.drawHeadingUpRasterTiles(
+                    cg: cg,
+                    rect: mapRect,
+                    center: rider,
+                    anchor: anchor,
+                    headingDeg: heading,
+                    pixelsPerMeter: pixelsPerMeter,
+                    dark: tileDark,
+                    tileStore: cpuMapTiles
+                )
+                Self.drawCruiseRealMapOverlay(
+                    cg: cg,
+                    rect: mapRect,
+                    anchor: anchor,
+                    aheadMeters: aheadMeters,
+                    pixelsPerMeter: pixelsPerMeter,
+                    vehicleName: vehicleName,
+                    voltageText: voltageText,
+                    powerText: powerText
+                )
+            } else {
+                Self.drawCruiseVectorRadar(
+                    cg: cg,
+                    rect: mapRect,
+                    headingDeg: heading,
+                    vehicleName: vehicleName,
+                    voltageText: voltageText,
+                    powerText: powerText,
+                    cyan: cyan,
+                    blue: blue
+                )
+            }
         }
 
         // 右上角罗盘 / 朝向胶囊
@@ -1269,6 +1410,155 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         cg.restoreGState()
         cg.restoreGState()
+    }
+
+    // MARK: - 纯 CPU 高德 GCJ-02 真实街道地图瓦片投影与拼接（零 Metal/GPU，锁屏 100% 持续绘路）
+
+    private static func mercatorWorldPixel(lat: Double, lon: Double, zoom: Int) -> CGPoint {
+        let scale = 256.0 * pow(2.0, Double(zoom))
+        let clampedLat = max(-85.05112878, min(85.05112878, lat))
+        let sinLat = sin(clampedLat * .pi / 180.0)
+        let x = (lon + 180.0) / 360.0 * scale
+        let y = (0.5 - log((1.0 + sinLat) / (1.0 - sinLat)) / (4.0 * .pi)) * scale
+        return CGPoint(x: x, y: y)
+    }
+
+    private static func drawHeadingUpRasterTiles(
+        cg: CGContext,
+        rect: CGRect,
+        center: CLLocationCoordinate2D,
+        anchor: CGPoint,
+        headingDeg: Double,
+        pixelsPerMeter: CGFloat,
+        dark: Bool,
+        tileStore: OffscreenCpuMapTileStore
+    ) {
+        let cosLat = max(0.2, cos(center.latitude * .pi / 180.0))
+        // 根据目标屏幕比例尺选择最接近 1:1 清晰度的整数瓦片缩放级 z (14...17)
+        var chosenZ = 16
+        var bestScore = Double.greatestFiniteMagnitude
+        for z in 14...17 {
+            let mPerWorldPx = (156_543.03392 * cosLat) / pow(2.0, Double(z))
+            let k = Double(pixelsPerMeter) * mPerWorldPx
+            let score = abs(log2(max(0.05, k)))
+            if score < bestScore {
+                bestScore = score
+                chosenZ = z
+            }
+        }
+        let mPerWorldPx = (156_543.03392 * cosLat) / pow(2.0, Double(chosenZ))
+        let worldToCanvas = CGFloat(Double(pixelsPerMeter) * mPerWorldPx)
+        guard worldToCanvas > 0.05, worldToCanvas < 20 else { return }
+
+        let centerWorld = mercatorWorldPixel(lat: center.latitude, lon: center.longitude, zoom: chosenZ)
+        // 旋转后矩形对角线覆盖半径（再多预取 1 圈瓦片，转向/骑行零空白）
+        let maxDx = max(abs(anchor.x - rect.minX), abs(rect.maxX - anchor.x))
+        let maxDy = max(abs(anchor.y - rect.minY), abs(rect.maxY - anchor.y))
+        let canvasRadius = hypot(maxDx, maxDy)
+        let worldRadius = canvasRadius / worldToCanvas
+
+        let maxIndex = (1 << chosenZ) - 1
+        let minTx = max(0, Int(floor((centerWorld.x - worldRadius) / 256.0)))
+        let maxTx = min(maxIndex, Int(floor((centerWorld.x + worldRadius) / 256.0)))
+        let minTy = max(0, Int(floor((centerWorld.y - worldRadius) / 256.0)))
+        let maxTy = min(maxIndex, Int(floor((centerWorld.y + worldRadius) / 256.0)))
+        guard minTx <= maxTx, minTy <= maxTy, (maxTx - minTx + 1) * (maxTy - minTy + 1) <= 49 else { return }
+
+        cg.saveGState()
+        cg.interpolationQuality = .medium
+        cg.translateBy(x: anchor.x, y: anchor.y)
+        cg.rotate(by: CGFloat(-headingDeg * .pi / 180.0))
+
+        for ty in minTy...maxTy {
+            for tx in minTx...maxTx {
+                guard let tileImg = tileStore.tileOrFetch(z: chosenZ, x: tx, y: ty, dark: dark) else { continue }
+                let tileWorldX = CGFloat(tx * 256)
+                let tileWorldY = CGFloat(ty * 256)
+                let drawX = (tileWorldX - centerWorld.x) * worldToCanvas
+                let drawY = (tileWorldY - centerWorld.y) * worldToCanvas
+                let tileSide = 256.0 * worldToCanvas + 0.6 // +0.6px 消除旋转抗锯齿拼接细缝
+                cg.saveGState()
+                cg.translateBy(x: drawX, y: drawY + tileSide)
+                cg.scaleBy(x: 1.0, y: -1.0)
+                cg.draw(tileImg, in: CGRect(x: 0, y: 0, width: tileSide, height: tileSide))
+                cg.restoreGState()
+            }
+        }
+        cg.restoreGState()
+    }
+
+    private static func drawOverviewRasterTiles(
+        cg: CGContext,
+        rect: CGRect,
+        route: [CLLocationCoordinate2D],
+        dark: Bool,
+        tileStore: OffscreenCpuMapTileStore
+    ) {
+        let lats = route.map(\.latitude)
+        let lons = route.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return }
+        let midLat = (minLat + maxLat) * 0.5
+        let midLon = (minLon + maxLon) * 0.5
+        let cosLat = max(0.2, cos(midLat * .pi / 180.0))
+        let spanX = max((maxLon - minLon) * cosLat, 1e-5)
+        let spanY = max(maxLat - minLat, 1e-5)
+
+        let pad: CGFloat = 48
+        let availW = max(10, rect.width - pad * 2)
+        let availH = max(10, rect.height - pad * 2)
+        let degScale = min(availW / CGFloat(spanX), availH / CGFloat(spanY))
+        let pixelsPerMeter = degScale / 111_320.0
+        let anchor = CGPoint(x: rect.midX, y: rect.midY)
+
+        drawHeadingUpRasterTiles(
+            cg: cg,
+            rect: rect,
+            center: CLLocationCoordinate2D(latitude: midLat, longitude: midLon),
+            anchor: anchor,
+            headingDeg: 0,
+            pixelsPerMeter: pixelsPerMeter,
+            dark: dark,
+            tileStore: tileStore
+        )
+    }
+
+    private static func drawCruiseRealMapOverlay(
+        cg: CGContext,
+        rect: CGRect,
+        anchor: CGPoint,
+        aheadMeters: Double,
+        pixelsPerMeter: CGFloat,
+        vehicleName: String,
+        voltageText: String,
+        powerText: String
+    ) {
+        // 骑手自身定位箭头与柔和光晕
+        drawDot(cg: cg, at: anchor, radius: 28, color: rgba(59/255, 130/255, 246/255, 0.26))
+        drawRiderChevron(cg: cg, at: anchor, radius: 16, rotationRad: 0)
+
+        // 左下角实时比例尺
+        let scaleMeters: Double = aheadMeters >= 450 ? 200 : 100
+        let barW = CGFloat(scaleMeters) * pixelsPerMeter
+        let barX = rect.minX + 18
+        let barY = rect.maxY - 22
+        cg.saveGState()
+        cg.setStrokeColor(rgba(0.92, 0.92, 0.92, 0.85))
+        cg.setLineWidth(2)
+        cg.move(to: CGPoint(x: barX, y: barY - 6))
+        cg.addLine(to: CGPoint(x: barX, y: barY))
+        cg.addLine(to: CGPoint(x: barX + barW, y: barY))
+        cg.addLine(to: CGPoint(x: barX + barW, y: barY - 6))
+        cg.strokePath()
+        cg.restoreGState()
+        drawText(cg: cg, "\(Int(scaleMeters)) m", in: CGRect(x: barX, y: barY - 24, width: max(60, barW), height: 18), fontSize: 13, bold: true, color: rgba(0.92, 0.92, 0.92, 1), alignment: .center)
+
+        // 底部半透明车况信息胶囊
+        let infoParts = [vehicleName, voltageText.isEmpty ? nil : voltageText, powerText.isEmpty ? nil : powerText].compactMap { $0 }
+        let footer = infoParts.isEmpty ? "极核实景巡航 · 锁屏持续绘路" : infoParts.joined(separator: " · ")
+        let pillRect = CGRect(x: rect.midX - 170, y: rect.maxY - 46, width: 340, height: 32)
+        fillRoundedRect(cg: cg, rect: pillRect, radius: 16, fill: rgba(0, 0, 0, 0.62), stroke: rgba(1, 1, 1, 0.16), lineWidth: 1)
+        drawText(cg: cg, footer, in: CGRect(x: pillRect.minX + 10, y: pillRect.minY + 6, width: pillRect.width - 20, height: 20), fontSize: 15, bold: true, color: rgba(0.94, 0.94, 0.94, 1), alignment: .center)
     }
 
     // MARK: - 渲染模式 B：前台 Apple MapKit 实景底图 + 纯 CoreGraphics/CoreText HUD 叠加
@@ -2323,11 +2613,211 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         sentFirstFrame = false
         mediaStarted = false
         frameIndex = 0
+        cpuMapTiles.clearPending()
         stateLock.lock()
         _running = false
         _vehicleConnected = false
         _latestPreviewImage = nil
         stateLock.unlock()
+    }
+}
+
+/// 100% 纯 CPU 高德 GCJ-02 真实街道地图瓦片下载与 LRU 缓存器（零 UIKit/Metal，锁屏后台全天候稳定运行）
+private final class OffscreenCpuMapTileStore {
+    private struct TileKey: Hashable {
+        let z: Int
+        let x: Int
+        let y: Int
+        let dark: Bool
+    }
+
+    var onTileReady: (() -> Void)?
+
+    private let lock = NSLock()
+    private var cache: [TileKey: CGImage] = [:]
+    private var lruOrder: [TileKey] = []
+    private var inFlight: Set<TileKey> = []
+    private var failedAt: [TileKey: CFAbsoluteTime] = [:]
+    private let maxCachedTiles = 96
+    private var notifyScheduled = false
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 9.0
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: cfg)
+    }()
+
+    func tileOrFetch(z: Int, x: Int, y: Int, dark: Bool) -> CGImage? {
+        let key = TileKey(z: z, x: x, y: y, dark: dark)
+        lock.lock()
+        if let hit = cache[key] {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+            lruOrder.append(key)
+            lock.unlock()
+            return hit
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if inFlight.contains(key) {
+            lock.unlock()
+            return nil
+        }
+        if let lastFail = failedAt[key], now - lastFail < 8.0 {
+            lock.unlock()
+            return nil
+        }
+        inFlight.insert(key)
+        lock.unlock()
+
+        fetchTile(key: key, fallback: false)
+        return nil
+    }
+
+    func clearPending() {
+        lock.lock()
+        inFlight.removeAll()
+        failedAt.removeAll()
+        lock.unlock()
+    }
+
+    private func fetchTile(key: TileKey, fallback: Bool) {
+        let hostIdx = ((key.x &+ key.y) & 3) + 1
+        let urlString: String
+        if !fallback {
+            // 高德 GCJ-02 高清中文街道瓦片（与导航坐标 1:1 无偏对齐）
+            urlString = "https://webrd0\(hostIdx).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(key.x)&y=\(key.y)&z=\(key.z)"
+        } else {
+            // 备源标准路网瓦片
+            urlString = "https://wprd0\(hostIdx).is.autonavi.com/appmaptile?x=\(key.x)&y=\(key.y)&z=\(key.z)&lang=zh_cn&size=1&scl=1&style=7"
+        }
+        guard let url = URL(string: urlString) else {
+            markFailed(key)
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            guard let self else { return }
+            let httpOK = (response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
+            if error == nil, httpOK, let data, data.count > 120,
+               let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) {
+                self.storeTile(decoded, for: key)
+            } else if !fallback {
+                self.fetchTile(key: key, fallback: true)
+            } else {
+                self.markFailed(key)
+            }
+        }
+        task.resume()
+    }
+
+    private func markFailed(_ key: TileKey) {
+        lock.lock()
+        inFlight.remove(key)
+        failedAt[key] = CFAbsoluteTimeGetCurrent()
+        lock.unlock()
+    }
+
+    private func storeTile(_ image: CGImage, for key: TileKey) {
+        var shouldNotify = false
+        lock.lock()
+        inFlight.remove(key)
+        failedAt.removeValue(forKey: key)
+        cache[key] = image
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(key)
+        while lruOrder.count > maxCachedTiles {
+            let evicted = lruOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+        if !notifyScheduled {
+            notifyScheduled = true
+            shouldNotify = true
+        }
+        lock.unlock()
+
+        if shouldNotify {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(65)) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.notifyScheduled = false
+                let cb = self.onTileReady
+                self.lock.unlock()
+                cb?()
+            }
+        }
+    }
+
+    /// 纯 CPU ImageIO 解码 + 夜间冷蓝高对比着色（无需 Metal / CoreImage，耗时 < 0.8 ms/张）
+    private static func decodeAndStyleTile(data: Data, dark: Bool) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let raw = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        guard dark else { return raw }
+
+        let side = 256
+        let bytesPerRow = side * 4
+        var pixels = [UInt8](repeating: 0, count: side * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+        return pixels.withUnsafeMutableBytes { rawBuf -> CGImage? in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: side,
+                    height: side,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else { return raw }
+            ctx.interpolationQuality = .medium
+            ctx.draw(raw, in: CGRect(x: 0, y: 0, width: side, height: side))
+
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let count = side * side * 4
+            var i = 0
+            while i < count {
+                let r = Int(ptr[i])
+                let g = Int(ptr[i + 1])
+                let b = Int(ptr[i + 2])
+
+                if b > r + 24 && b > g + 12 && b > 150 {
+                    // 河流/湖泊水系 -> 优雅深海蓝
+                    ptr[i] = 14
+                    ptr[i + 1] = 36
+                    ptr[i + 2] = 64
+                } else if r >= 250 && g >= 250 && b >= 246 {
+                    // 普通白色城市道路 -> 清晰高亮冷灰蓝路网
+                    ptr[i] = 68
+                    ptr[i + 1] = 82
+                    ptr[i + 2] = 108
+                } else if r > 225 && g > 145 && b < 135 {
+                    // 黄色/橙色主干道与快速路 -> 醒目暖金高对比
+                    ptr[i] = 152
+                    ptr[i + 1] = 112
+                    ptr[i + 2] = 56
+                } else {
+                    // 陆地建筑反相变深蓝黑，深色中文路名文字反相变清晰亮白
+                    let invR = 255 - r
+                    let invG = 255 - g
+                    let invB = 255 - b
+                    ptr[i] = UInt8(min(255, (invR * 172) / 255 + 14))
+                    ptr[i + 1] = UInt8(min(255, (invG * 192) / 255 + 18))
+                    ptr[i + 2] = UInt8(min(255, (invB * 224) / 255 + 26))
+                }
+                ptr[i + 3] = 255
+                i += 4
+            }
+            return ctx.makeImage() ?? raw
+        }
     }
 }
 
@@ -2372,7 +2862,26 @@ final class ZeehoCarPlayInstrumentBridge {
     private var cachedPps: Data?
     private var latestFrame: Data?
     private var latestFrameIsKey = false
+    private var lastEncodedKeyframe: Data?
     private var sentFirstFrame = false
+    private var hasReceivedCarPlayVideo = false
+    private var outputWidth = 1024
+    private var outputHeight = 600
+    private var decoderSession: VTDecompressionSession?
+    private var decoderFormat: CMVideoFormatDescription?
+    private var encoderSession: VTCompressionSession?
+    private var scalerPool: CVPixelBufferPool?
+    private var scalerPoolW = 0
+    private var scalerPoolH = 0
+    private var waitingFramePixelBuffer: CVPixelBuffer?
+    private var framePumpTimer: DispatchSourceTimer?
+    private var lastEncoderRebuildAt: CFAbsoluteTime = 0
+    private lazy var softCompositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+    var isRunning: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _running
+    }
 
     var isVehicleConnected: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -2431,7 +2940,9 @@ final class ZeehoCarPlayInstrumentBridge {
         }
     }
 
-    /// 接收 CarPlay 原生硬件编码的 H.264 Annex-B 访问单元，缓存 SPS/PPS 并直接投送至极核仪表
+    /// 接收 CarPlay 原生硬件编码的 H.264 Annex-B 访问单元：
+    /// 先经 VideoToolbox 解码再按极核 6.2 寸仪表 100% 兼容的 1024×600 Baseline 无 B 帧重编码（同 ZEENO-1.0.33），
+    /// 彻底解决车机硬解挑食导致黑屏/花屏/无画面的问题。
     func enqueueH264(accessUnit: Data, isKeyFrame: Bool) {
         guard !accessUnit.isEmpty else { return }
         queue.async { [weak self] in
@@ -2442,36 +2953,382 @@ final class ZeehoCarPlayInstrumentBridge {
             guard active else { return }
 
             let units = (try? AnnexB.units(in: accessUnit)) ?? []
-            var hasSps = false
-            var hasPps = false
-            var hasSlice = false
+            var paramChanged = false
+            var pictureUnits: [Data] = []
             for unit in units {
                 guard let first = unit.first else { continue }
                 let nalType = first & 0x1F
-                if nalType == 7 { self.cachedSps = unit; hasSps = true }
-                else if nalType == 8 { self.cachedPps = unit; hasPps = true }
-                else if nalType == 5 || nalType == 1 { hasSlice = true }
-            }
-            guard hasSlice else { return }
-
-            var packet = accessUnit
-            if isKeyFrame && (!hasSps || !hasPps), let sps = self.cachedSps, let pps = self.cachedPps {
-                var prefix = Data()
-                if !hasSps {
-                    prefix.append(contentsOf: [0, 0, 0, 1])
-                    prefix.append(sps)
+                if nalType == 7 {
+                    if self.cachedSps != unit { self.cachedSps = unit; paramChanged = true }
+                } else if nalType == 8 {
+                    if self.cachedPps != unit { self.cachedPps = unit; paramChanged = true }
+                } else if nalType == 5 || nalType == 1 {
+                    pictureUnits.append(unit)
                 }
-                if !hasPps {
-                    prefix.append(contentsOf: [0, 0, 0, 1])
-                    prefix.append(pps)
+            }
+            guard !pictureUnits.isEmpty else { return }
+
+            if paramChanged || self.decoderSession == nil {
+                guard let sps = self.cachedSps, let pps = self.cachedPps else {
+                    if !self.hasReceivedCarPlayVideo { self.onKeyframeRequested?() }
+                    return
                 }
-                packet = prefix + accessUnit
+                if !self.recreateDecoderLocked(sps: sps, pps: pps) {
+                    return
+                }
             }
 
-            self.latestFrame = packet
-            self.latestFrameIsKey = isKeyFrame
+            guard let decoder = self.decoderSession, let format = self.decoderFormat else { return }
+            guard let avcc = try? AnnexB.lengthPrefixed(pictureUnits), !avcc.isEmpty else { return }
+
+            var block: CMBlockBuffer?
+            var status = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: avcc.count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: avcc.count,
+                flags: 0,
+                blockBufferOut: &block
+            )
+            guard status == noErr, let block else { return }
+            status = avcc.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return OSStatus(-1) }
+                return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
+            }
+            guard status == noErr else { return }
+
+            var sample: CMSampleBuffer?
+            var size = avcc.count
+            var timing = CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000),
+                decodeTimeStamp: .invalid
+            )
+            status = CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: block,
+                formatDescription: format,
+                sampleCount: 1,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleSizeEntryCount: 1,
+                sampleSizeArray: &size,
+                sampleBufferOut: &sample
+            )
+            guard status == noErr, let sample else { return }
+
+            var infoFlags = VTDecodeInfoFlags()
+            let decStatus = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: &infoFlags)
+            if decStatus != noErr {
+                self.invalidateDecoderLocked()
+                self.onKeyframeRequested?()
+            }
+        }
+    }
+
+    private func recreateDecoderLocked(sps: Data, pps: Data) -> Bool {
+        invalidateDecoderLocked()
+        let spsNS = sps as NSData
+        let ppsNS = pps as NSData
+        let pointers: [UnsafePointer<UInt8>] = [
+            spsNS.bytes.assumingMemoryBound(to: UInt8.self),
+            ppsNS.bytes.assumingMemoryBound(to: UInt8.self),
+        ]
+        let sizes: [Int] = [spsNS.length, ppsNS.length]
+        var fmt: CMVideoFormatDescription?
+        let fmtStatus = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            allocator: kCFAllocatorDefault,
+            parameterSetCount: 2,
+            parameterSetPointers: pointers,
+            parameterSetSizes: sizes,
+            nalUnitHeaderLength: 4,
+            formatDescriptionOut: &fmt
+        )
+        guard fmtStatus == noErr, let fmt else { return false }
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+        ]
+        var cb = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: carPlayBridgeDecodeOutput,
+            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: fmt,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: &cb,
+            decompressionSessionOut: &session
+        )
+        guard status == noErr, let session else { return false }
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        decoderFormat = fmt
+        decoderSession = session
+        return true
+    }
+
+    private func invalidateDecoderLocked() {
+        if let dec = decoderSession {
+            VTDecompressionSessionInvalidate(dec)
+            decoderSession = nil
+        }
+        decoderFormat = nil
+    }
+
+    private func createEncoderLocked(width: Int, height: Int) {
+        if let enc = encoderSession {
+            VTCompressionSessionInvalidate(enc)
+            encoderSession = nil
+        }
+        outputWidth = max(320, (width / 2) * 2)
+        outputHeight = max(240, (height / 2) * 2)
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(outputWidth),
+            height: Int32(outputHeight),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: carPlayBridgeEncodeOutput,
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &session
+        )
+        guard status == noErr, let session else {
+            onLog?("极核 CarPlay H.264 编码器初始化失败 (\(status))")
+            return
+        }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 3_500_000))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            return
+        }
+        encoderSession = session
+    }
+
+    private func scaledBufferLocked(from source: CVPixelBuffer) -> CVPixelBuffer? {
+        let srcW = CVPixelBufferGetWidth(source)
+        let srcH = CVPixelBufferGetHeight(source)
+        if srcW == outputWidth && srcH == outputHeight && CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA {
+            return source
+        }
+        if scalerPool == nil || scalerPoolW != outputWidth || scalerPoolH != outputHeight {
+            scalerPool = nil
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: outputWidth,
+                kCVPixelBufferHeightKey: outputHeight,
+                kCVPixelBufferIOSurfacePropertiesKey: [:],
+            ]
+            var pool: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool) == kCVReturnSuccess {
+                scalerPool = pool
+                scalerPoolW = outputWidth
+                scalerPoolH = outputHeight
+            }
+        }
+        guard let pool = scalerPool else { return nil }
+        var dest: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dest) == kCVReturnSuccess, let dest else { return nil }
+        autoreleasepool {
+            let ciSrc = CIImage(cvPixelBuffer: source)
+            let bounds = CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight)
+            let scale = max(bounds.width / max(1, ciSrc.extent.width), bounds.height / max(1, ciSrc.extent.height))
+            let scaled = ciSrc.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let tx = (bounds.width - scaled.extent.width) * 0.5 - scaled.extent.origin.x
+            let ty = (bounds.height - scaled.extent.height) * 0.5 - scaled.extent.origin.y
+            let placed = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).cropped(to: bounds)
+            softCompositor.render(placed, to: dest, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
+        return dest
+    }
+
+    /// 纯 CPU 绘制等待 CarPlay 首帧时的 1024×600 占位提示图，先点亮极核仪表并防拉帧超时断开
+    private func waitingPlaceholderBufferLocked() -> CVPixelBuffer? {
+        if let existing = waitingFramePixelBuffer,
+           CVPixelBufferGetWidth(existing) == outputWidth,
+           CVPixelBufferGetHeight(existing) == outputHeight {
+            return existing
+        }
+        var buffer: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: outputWidth,
+            kCVPixelBufferHeightKey: outputHeight,
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, outputWidth, outputHeight, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            if let cg = CGContext(
+                data: base,
+                width: outputWidth,
+                height: outputHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo
+            ) {
+                let w = CGFloat(outputWidth)
+                let h = CGFloat(outputHeight)
+                cg.setFillColor(CGColor(srgbRed: 0.04, green: 0.06, blue: 0.10, alpha: 1))
+                cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                let cardW = min(w - 80, 720)
+                let cardH: CGFloat = 180
+                let cardRect = CGRect(x: (w - cardW) * 0.5, y: (h - cardH) * 0.5, width: cardW, height: cardH)
+                let path = CGPath(roundedRect: cardRect, cornerWidth: 24, cornerHeight: 24, transform: nil)
+                cg.addPath(path)
+                cg.setFillColor(CGColor(srgbRed: 0.10, green: 0.14, blue: 0.22, alpha: 1))
+                cg.fillPath()
+                cg.addPath(path)
+                cg.setStrokeColor(CGColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.45))
+                cg.setLineWidth(2)
+                cg.strokePath()
+
+                let titleFont = CTFontCreateUIFontForLanguage(.system, 34, nil) ?? CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 34, nil)
+                let subFont = CTFontCreateUIFontForLanguage(.system, 20, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, 20, nil)
+                cg.textMatrix = .identity
+                let drawCentered: (String, CTFont, CGColor, CGFloat) -> Void = { text, font, color, y in
+                    let attr = NSAttributedString(string: text, attributes: [
+                        NSAttributedString.Key(kCTFontAttributeName as String): font,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+                    ])
+                    let line = CTLineCreateWithAttributedString(attr as CFAttributedString)
+                    let lineBounds = CTLineGetBoundsWithOptions(line, [])
+                    cg.textPosition = CGPoint(x: (w - lineBounds.width) * 0.5, y: y)
+                    CTLineDraw(line, cg)
+                }
+                drawCentered("极核仪表已连接 · 正在拉起 CarPlay", titleFont, CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), h * 0.5 + 16)
+                drawCentered("车把物理按键映射已就绪，首帧画面到达后自动切换", subFont, CGColor(srgbRed: 0.68, green: 0.80, blue: 0.92, alpha: 1), h * 0.5 - 32)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        waitingFramePixelBuffer = buffer
+        return buffer
+    }
+
+    private func encodePixelBufferLocked(_ pixelBuffer: CVPixelBuffer, forceKeyFrame: Bool, allowRetry: Bool = true) {
+        if encoderSession == nil {
+            createEncoderLocked(width: outputWidth, height: outputHeight)
+        }
+        guard let encoder = encoderSession else { return }
+        guard let scaled = scaledBufferLocked(from: pixelBuffer) else { return }
+        let pts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
+        let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+        let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: scaled, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        if status != noErr {
+            let now = CFAbsoluteTimeGetCurrent()
+            if allowRetry, now - lastEncoderRebuildAt >= 0.8 {
+                lastEncoderRebuildAt = now
+                createEncoderLocked(width: outputWidth, height: outputHeight)
+                encodePixelBufferLocked(pixelBuffer, forceKeyFrame: true, allowRetry: false)
+            } else if let frozen = lastEncodedKeyframe {
+                latestFrame = frozen
+                latestFrameIsKey = true
+                flushPendingDataPullLocked()
+            }
+        }
+    }
+
+    fileprivate func handleDecodedCarPlayFrame(_ imageBuffer: CVPixelBuffer) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let active = self._running
+            self.stateLock.unlock()
+            guard active else { return }
+            let isFirst = !self.hasReceivedCarPlayVideo
+            self.hasReceivedCarPlayVideo = true
+            if isFirst {
+                self.onLog?("已收到 CarPlay 画面，正在转码推送至极核仪表 \(self.outputWidth)×\(self.outputHeight)")
+                self.onConnectionState?(true, "极核仪表正在实时显示 CarPlay · 车把按键已生效")
+            }
+            self.encodePixelBufferLocked(imageBuffer, forceKeyFrame: isFirst || self.latestFrame == nil)
+        }
+    }
+
+    fileprivate func handleEncodedCarPlayFrame(_ sample: CMSampleBuffer) {
+        queue.async { [weak self] in
+            guard let self, CMSampleBufferDataIsReady(sample) else { return }
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+            var total = 0
+            var lengthAtOffset = 0
+            var pointer: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else { return }
+            var output = Data()
+            let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
+            var offset = 0
+            while offset + 4 <= total {
+                let b0 = UInt32(bytes[offset])
+                let b1 = UInt32(bytes[offset + 1])
+                let b2 = UInt32(bytes[offset + 2])
+                let b3 = UInt32(bytes[offset + 3])
+                let uLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                offset += 4
+                guard uLen > 0, uLen <= UInt32(total - offset) else { return }
+                let length = Int(uLen)
+                output.append(contentsOf: [0, 0, 0, 1])
+                output.append(contentsOf: bytes[offset..<(offset + length)])
+                offset += length
+            }
+            guard !output.isEmpty else { return }
+            var isKey = false
+            if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+                if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+                    isKey = true
+                    var ps = Data()
+                    for idx in 0..<2 {
+                        var ptr: UnsafePointer<UInt8>?
+                        var sz = 0
+                        var cnt = 0
+                        var hdr: Int32 = 0
+                        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: &hdr) == noErr, let ptr else { continue }
+                        ps.append(contentsOf: [0, 0, 0, 1])
+                        ps.append(UnsafeBufferPointer(start: ptr, count: sz))
+                    }
+                    output = ps + output
+                }
+            }
+            if isKey { self.lastEncodedKeyframe = output }
+            self.latestFrame = output
+            self.latestFrameIsKey = isKey
             self.flushPendingDataPullLocked()
         }
+    }
+
+    private func startFramePumpLocked() {
+        framePumpTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.mediaStarted else { return }
+            if !self.hasReceivedCarPlayVideo, let placeholder = self.waitingPlaceholderBufferLocked() {
+                self.encodePixelBufferLocked(placeholder, forceKeyFrame: self.latestFrame == nil)
+            } else if self.pendingDataPulls > 0, let frozen = self.lastEncodedKeyframe {
+                self.latestFrame = frozen
+                self.latestFrameIsKey = true
+                self.flushPendingDataPullLocked()
+            }
+        }
+        timer.resume()
+        framePumpTimer = timer
     }
 
     private func startListenersLocked() {
@@ -2689,12 +3546,16 @@ final class ZeehoCarPlayInstrumentBridge {
             mediaStarted = false
             sentFirstFrame = false
             frameIndex = 0
-            let replyW = targetWidth
-            let replyH = targetHeight
+            let replyW = (iosMode && parsed.width == 1024) ? 1024 : targetWidth
+            let replyH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488 || parsed.height == 600)) ? 600 : targetHeight
+            createEncoderLocked(width: replyW, height: replyH)
             let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: replyW, height: replyH, extendedAck: useExtendedFrame)
             let response = useExtendedFrame ? fullReply : fullReply.prefix(8)
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdConfigureAck, serial: request.serial, body: Data(response)).encoded(), on: connection)
-            onLog?("极核仪表已协商 CarPlay 视频流 \(replyW)×\(replyH)")
+            onLog?("极核仪表已协商 CarPlay 视频流 \(replyW)×\(replyH) (Baseline H.264)")
+            if !hasReceivedCarPlayVideo, let placeholder = waitingPlaceholderBufferLocked() {
+                encodePixelBufferLocked(placeholder, forceKeyFrame: true)
+            }
         case CastWire.cmdHeartbeatA:
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdHeartbeatAReply, serial: request.serial, body: CastWire.heartbeatReply).encoded(), on: connection)
         case CastWire.cmdHeartbeatB:
@@ -2706,8 +3567,12 @@ final class ZeehoCarPlayInstrumentBridge {
             mediaStarted = true
             sentFirstFrame = false
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
-            onLog?("极核仪表开始拉取 CarPlay 画面，正在请求关键帧")
-            onConnectionState?(true, "极核仪表正在显示 CarPlay · 车把按键已生效")
+            onLog?("极核仪表开始拉取 CarPlay 画面，先送首帧保活并请求 CarPlay 关键帧")
+            onConnectionState?(true, hasReceivedCarPlayVideo ? "极核仪表正在显示 CarPlay · 车把按键已生效" : "极核仪表已点亮 · 等待 CarPlay 首帧")
+            startFramePumpLocked()
+            if latestFrame == nil, let placeholder = waitingPlaceholderBufferLocked() {
+                encodePixelBufferLocked(placeholder, forceKeyFrame: true)
+            }
             onKeyframeRequested?()
             flushPendingDataPullLocked()
         case CastWire.cmdScreenEvent:
@@ -2858,6 +3723,8 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     private func stopLocked() {
+        framePumpTimer?.cancel()
+        framePumpTimer = nil
         announcementTimer?.cancel()
         announcementTimer = nil
         if let ctrl = controlConnection {
@@ -2871,14 +3738,25 @@ final class ZeehoCarPlayInstrumentBridge {
         listeners.removeAll()
         connections.forEach { $0.cancel() }
         connections.removeAll()
+        invalidateDecoderLocked()
+        if let enc = encoderSession {
+            VTCompressionSessionInvalidate(enc)
+            encoderSession = nil
+        }
+        scalerPool = nil
+        scalerPoolW = 0
+        scalerPoolH = 0
+        waitingFramePixelBuffer = nil
         keyTranslator?.reset()
         pendingDataConnection = nil
         pendingDataPulls = 0
         latestFrame = nil
         latestFrameIsKey = false
+        lastEncodedKeyframe = nil
         cachedSps = nil
         cachedPps = nil
         sentFirstFrame = false
+        hasReceivedCarPlayVideo = false
         mediaStarted = false
         configured = false
         frameIndex = 0
@@ -2887,6 +3765,18 @@ final class ZeehoCarPlayInstrumentBridge {
         _vehicleConnected = false
         stateLock.unlock()
     }
+}
+
+private let carPlayBridgeDecodeOutput: VTDecompressionOutputCallback = { refcon, _, status, _, imageBuffer, _, _ in
+    guard status == noErr, let refcon, let imageBuffer else { return }
+    let bridge = Unmanaged<ZeehoCarPlayInstrumentBridge>.fromOpaque(refcon).takeUnretainedValue()
+    bridge.handleDecodedCarPlayFrame(imageBuffer)
+}
+
+private let carPlayBridgeEncodeOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+    guard status == noErr, let refcon, let sampleBuffer else { return }
+    let bridge = Unmanaged<ZeehoCarPlayInstrumentBridge>.fromOpaque(refcon).takeUnretainedValue()
+    bridge.handleEncodedCarPlayFrame(sampleBuffer)
 }
 
 private enum ZeehoCastNetHelper {

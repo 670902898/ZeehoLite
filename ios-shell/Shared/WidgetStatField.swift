@@ -24,7 +24,7 @@ public enum WidgetStatField: String, CaseIterable, Codable, Sendable {
         case .duration: return usesChinese ? "骑行时长" : "Ride duration"
         case .total: return usesChinese ? "总里程" : "Odometer"
         case .soc: return usesChinese ? "电量" : "Battery"
-        case .range: return usesChinese ? "仪表续航" : "Range"
+        case .range: return usesChinese ? "预估续航" : "Range"
         case .voltage: return usesChinese ? "电压" : "Voltage"
         case .current: return usesChinese ? "电流" : "Current"
         case .power: return usesChinese ? "功率" : "Power"
