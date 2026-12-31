@@ -6,77 +6,224 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
-/// 离线 3D GLB 模型准备、远程缓存下载与同源协议服务管理器
-enum Vehicle3DAssetManager {
-    static let customScheme = "zeeho-model"
-    static let messageHandlerName = "zeehoModelStatus"
+// MARK: - 1. GLB 冗余节点清洗器（1:1 复刻 Z-Link GLBNodeStripper：摘除悬浮充电口盖与灯点脏节点）
 
-    /// lswlc33/zeeho-3d-models 极核官方全系 3D/2D 车模库动态目录条目（100% 对齐原版 AndroidMediaCloud.kt：models/pic3d.json & pic.json）
+private enum GLBNodeStripper {
+    static let stripNames = ["C-Plug", "C-Plug2", "C-LightPoint"]
+
+    private static let magic: UInt32 = 0x46546C67 // "glTF"
+    private static let jsonChunk: UInt32 = 0x4E4F534A // "JSON"
+    private static let binChunk: UInt32 = 0x004E4942 // "BIN\0"
+
+    static func strip(_ input: Data, names: [String] = stripNames) -> Data {
+        guard input.count >= 20, !names.isEmpty else { return input }
+
+        let bytes = [UInt8](input)
+        func u32(_ offset: Int) -> UInt32 {
+            UInt32(bytes[offset])
+                | UInt32(bytes[offset + 1]) << 8
+                | UInt32(bytes[offset + 2]) << 16
+                | UInt32(bytes[offset + 3]) << 24
+        }
+        guard u32(0) == magic else { return input }
+
+        var jsonData: Data?
+        var binData = Data()
+        var offset = 12
+        while offset + 8 <= bytes.count {
+            let len = Int(u32(offset))
+            let type = u32(offset + 4)
+            guard len > 0, offset + 8 + len <= bytes.count else { break }
+            let chunk = Data(bytes[(offset + 8)..<(offset + 8 + len)])
+            if type == jsonChunk { jsonData = chunk }
+            if type == binChunk { binData = chunk }
+            offset += 8 + len
+        }
+        guard let jsonData,
+              var root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let nodes = root["nodes"] as? [[String: Any]],
+              !nodes.isEmpty else {
+            return input
+        }
+
+        let targets = Set(names)
+        var remove = Set<Int>()
+        for (i, node) in nodes.enumerated() {
+            if let name = node["name"] as? String, targets.contains(name) {
+                remove.insert(i)
+            }
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for i in remove {
+                if let kids = nodes[i]["children"] as? [Int] {
+                    for k in kids where remove.insert(k).inserted {
+                        changed = true
+                    }
+                }
+            }
+        }
+        guard !remove.isEmpty else { return input }
+
+        var oldToNew: [Int: Int] = [:]
+        var kept: [[String: Any]] = []
+        for (i, node) in nodes.enumerated() where !remove.contains(i) {
+            oldToNew[i] = kept.count
+            kept.append(node)
+        }
+
+        func remap(_ src: [Any]?) -> [Int] {
+            guard let src else { return [] }
+            var out: [Int] = []
+            for value in src {
+                guard let v = value as? Int, !remove.contains(v), let n = oldToNew[v] else { continue }
+                out.append(n)
+            }
+            return out
+        }
+
+        for i in kept.indices {
+            if kept[i]["children"] != nil {
+                kept[i]["children"] = remap(kept[i]["children"] as? [Any])
+            }
+        }
+        root["nodes"] = kept
+
+        if var scenes = root["scenes"] as? [[String: Any]] {
+            for i in scenes.indices {
+                if scenes[i]["nodes"] != nil {
+                    scenes[i]["nodes"] = remap(scenes[i]["nodes"] as? [Any])
+                }
+            }
+            root["scenes"] = scenes
+        }
+
+        if let anims = root["animations"] as? [[String: Any]] {
+            var newAnims: [[String: Any]] = []
+            for anim in anims {
+                var m = anim
+                var channels: [[String: Any]] = []
+                if let raw = m["channels"] as? [[String: Any]] {
+                    for c in raw {
+                        var cm = c
+                        if var tgt = cm["target"] as? [String: Any], let node = tgt["node"] as? Int {
+                            if remove.contains(node) { continue }
+                            guard let nn = oldToNew[node] else { continue }
+                            tgt["node"] = nn
+                            cm["target"] = tgt
+                        }
+                        channels.append(cm)
+                    }
+                }
+                if !channels.isEmpty {
+                    m["channels"] = channels
+                    newAnims.append(m)
+                }
+            }
+            root["animations"] = newAnims
+        }
+
+        if let skins = root["skins"] as? [[String: Any]] {
+            var newSkins: [[String: Any]] = []
+            var dropped = Set<Int>()
+            for (i, skin) in skins.enumerated() {
+                var m = skin
+                if m["joints"] != nil {
+                    m["joints"] = remap(m["joints"] as? [Any])
+                }
+                if let skel = m["skeleton"] as? Int {
+                    if remove.contains(skel) {
+                        m.removeValue(forKey: "skeleton")
+                    } else if let n = oldToNew[skel] {
+                        m["skeleton"] = n
+                    }
+                }
+                if let joints = m["joints"] as? [Int], joints.isEmpty {
+                    dropped.insert(i)
+                    continue
+                }
+                newSkins.append(m)
+            }
+            root["skins"] = newSkins
+            if !dropped.isEmpty {
+                for i in kept.indices {
+                    if let s = kept[i]["skin"] as? Int, dropped.contains(s) {
+                        kept[i].removeValue(forKey: "skin")
+                    }
+                }
+                root["nodes"] = kept
+            }
+        }
+
+        guard let newJSON = try? JSONSerialization.data(withJSONObject: root, options: []) else {
+            return input
+        }
+        return pack(json: newJSON, bin: binData)
+    }
+
+    private static func pack(json: Data, bin: Data) -> Data {
+        let jPad = (4 - (json.count % 4)) % 4
+        var jChunk = json
+        jChunk.append(contentsOf: Array(repeating: UInt8(0x20), count: jPad))
+
+        let bPad = (4 - (bin.count % 4)) % 4
+        var bChunk = bin
+        bChunk.append(contentsOf: Array(repeating: UInt8(0), count: bPad))
+
+        let total = 12 + 8 + jChunk.count + 8 + bChunk.count
+        var out = Data(capacity: total)
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        appendU32(magic)
+        appendU32(2)
+        appendU32(UInt32(total))
+        appendU32(UInt32(jChunk.count))
+        appendU32(jsonChunk)
+        out.append(jChunk)
+        appendU32(UInt32(bChunk.count))
+        appendU32(binChunk)
+        out.append(bChunk)
+        return out
+    }
+}
+
+// MARK: - 2. AE3 Pro 专属 3D 车模资源管理器（去除其余全部车型，仅保留 AE3 Pro 官方 GLB 与节点清洗缓存）
+
+enum Vehicle3DAssetManager {
+    static let customScheme = "jhmodel"
+    static let messageHandlerName = "orbit"
+
+    /// 唯一保留的 AE3 Pro 3D 车模条目
     struct RepoModelEntry: Identifiable, Equatable, Sendable {
         let id: String
         let name: String
         let file: String
         let origin: String
-        let is3D: Bool
+        let note: String
 
         var candidateURLs: [String] {
-            let dir = is3D ? "pic3d" : "pic"
             let encodedFile = file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file
             var list: [String] = []
             if origin.lowercased().hasPrefix("https://") { list.append(origin) }
-            list.append("https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/models/\(dir)/\(encodedFile)")
-            list.append("https://lswlc33.github.io/zeeho-3d-models/models/\(dir)/\(encodedFile)")
-            list.append("https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/models/\(dir)/\(encodedFile)")
+            list.append("https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/models/pic3d/\(encodedFile)")
+            list.append("https://lswlc33.github.io/zeeho-3d-models/models/pic3d/\(encodedFile)")
+            list.append("https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/models/pic3d/\(encodedFile)")
             return list
         }
     }
 
-    private static let catalogBases = [
-        "https://cdn.jsdelivr.net/gh/lswlc33/zeeho-3d-models@main/",
-        "https://lswlc33.github.io/zeeho-3d-models/",
-        "https://raw.githubusercontent.com/lswlc33/zeeho-3d-models/main/",
-    ]
+    static let ae3ProOfficialEntry = RepoModelEntry(
+        id: "ae3pro-zh1300dt-6",
+        name: "AE3 Pro 官方 3D 车模",
+        file: "AE3-Pro-ZH1300DT-6.glb",
+        origin: "https://oss-cfmoto.zeehoev.com/uploads/zeeho-client-pc/model3d/1787569458862.glb",
+        note: "ZH1300DT-6 · Z-Link 同款影棚光效"
+    )
 
-    /// 从 zeeho-3d-models 三路镜像拉取真实 3D (pic3d.json) 或 2D (pic.json) 车模目录
-    static func fetchRepoCatalog(is3D: Bool) async -> [RepoModelEntry] {
-        let file = is3D ? "pic3d" : "pic"
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 25
-        let session = URLSession(configuration: cfg)
-
-        for base in catalogBases {
-            guard let url = URL(string: "\(base)models/\(file).json") else { continue }
-            do {
-                let (data, resp) = try await session.data(from: url)
-                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let rows = root["items"] as? [[String: Any]] else { continue }
-                let parsed: [RepoModelEntry] = rows.compactMap { row in
-                    guard let fname = JSONValue.string(row["file"]), !fname.isEmpty, !fname.contains("..") else { return nil }
-                    let label = JSONValue.string(row["name"] ?? row["title"] ?? row["model"])
-                        ?? fname.replacingOccurrences(of: ".glb", with: "").replacingOccurrences(of: ".png", with: "")
-                    let origin = JSONValue.string(row["origin"]) ?? ""
-                    return RepoModelEntry(id: "\(file):\(fname)", name: label, file: fname, origin: origin, is3D: is3D)
-                }
-                if !parsed.isEmpty {
-                    return parsed
-                }
-            } catch {
-                continue
-            }
-        }
-        return []
-    }
-
-    static func viewerRootDirectory() throws -> URL {
-        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let root = caches.appendingPathComponent("native-model-viewer-v2", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: root.path) {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        }
-        return root
-    }
+    static let ae3ProOfficial2DURL = "https://oss-cfmoto.zeehoev.com/uploads/zeeho-client-pc/media/1776758716914.png"
 
     static func customArtDirectory() throws -> URL {
         let appSupport = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -87,416 +234,968 @@ enum Vehicle3DAssetManager {
         return dir
     }
 
-    /// 确保 Bundle 内置离线 model-viewer 引擎与 Draco/KTX2/Meshopt 解码器已就位到同源目录
-    static func ensureOfflineEngineStaged() throws -> URL {
-        let root = try viewerRootDirectory()
-        let targetEngineDir = root.appendingPathComponent("vehicle-viewer", isDirectory: true)
-        let entryJS = targetEngineDir.appendingPathComponent("model-viewer-umd.min.js")
-
-        if !FileManager.default.fileExists(atPath: entryJS.path) {
-            let bundleCandidates: [URL?] = [
-                Bundle.main.resourceURL?.appendingPathComponent("vehicle-viewer", isDirectory: true),
-                Bundle.main.resourceURL?.appendingPathComponent("Resources/vehicle-viewer", isDirectory: true),
-            ]
-            if let sourceDir = bundleCandidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("model-viewer-umd.min.js").path) }) {
-                if FileManager.default.fileExists(atPath: targetEngineDir.path) {
-                    try? FileManager.default.removeItem(at: targetEngineDir)
-                }
-                try FileManager.default.copyItem(at: sourceDir, to: targetEngineDir)
-            }
+    static func strippedModelsDirectory() throws -> URL {
+        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let dir = caches.appendingPathComponent("zlink-ae3pro-glb-v3", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        return root
+        return dir
     }
 
-    /// 解析或下载 GLB 到同源目录 `models/<hash>.glb`，返回相对路径 `models/<hash>.glb`
-    static func stageModelToViewerRoot(
-        preference: VehicleArtworkPreference,
-        official3dURL: String?,
-        vehicleModelHint: String = "AE3"
-    ) async throws -> String {
-        let root = try ensureOfflineEngineStaged()
-        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: modelsDir.path) {
-            try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-        }
+    /// 严格只返回 AE3 Pro 车模（所有其他车型与第三方玩偶已彻底移除）
+    static func ae3ProOnlyCatalog() -> [RepoModelEntry] {
+        [ae3ProOfficialEntry]
+    }
 
-        // 1. 本地导入的自定义 .glb
+    /// 准备经 GLBNodeStripper 清洗后的 AE3 Pro 本地 GLB 文件 URL（优先命中缓存，秒开不重下）
+    static func resolveCleanedAe3ProGLB(
+        preference: VehicleArtworkPreference,
+        official3dURL: String?
+    ) async throws -> URL {
+        let dir = try strippedModelsDirectory()
+
+        // 1. 用户自行导入的本地 .glb（同样自动做节点清洗）
         if !preference.localGlbFilename.isEmpty,
            let artDir = try? customArtDirectory() {
             let src = artDir.appendingPathComponent(preference.localGlbFilename)
-            if FileManager.default.fileExists(atPath: src.path) {
-                let dstName = "local-\(preference.localGlbFilename)"
-                let dst = modelsDir.appendingPathComponent(dstName)
+            if FileManager.default.fileExists(atPath: src.path),
+               let raw = try? Data(contentsOf: src),
+               raw.count > 512,
+               raw.prefix(4) == Data([0x67, 0x6C, 0x54, 0x46]) {
+                let dst = dir.appendingPathComponent("local-\(preference.localGlbFilename)-s2.glb")
                 if !FileManager.default.fileExists(atPath: dst.path) {
-                    try? FileManager.default.copyItem(at: src, to: dst)
+                    let cleaned = GLBNodeStripper.strip(raw)
+                    try cleaned.write(to: dst, options: .atomic)
                 }
-                return "models/\(dstName)"
+                return dst
             }
         }
 
-        // 2. 组装候选远程 GLB URL（用户选定的 zeeho-3d-models 文件 / 官方 vehiclePic3dUrl / 动态匹配 pic3d.json）
+        // 2. 仅保留 AE3 Pro 官方 GLB 候选链路（优先云端下发官方 3D，其次直连极核 OSS 与三路镜像）
         var urlsToTry: [String] = []
-        let custom = preference.custom3dUrlOrPreset.trimmingCharacters(in: .whitespacesAndNewlines)
-        if custom.hasPrefix("pic3d:") {
-            let fname = String(custom.dropFirst("pic3d:".count))
-            let entry = RepoModelEntry(id: custom, name: fname, file: fname, origin: "", is3D: true)
-            urlsToTry.append(contentsOf: entry.candidateURLs)
-        } else if custom.lowercased().hasPrefix("https://") || custom.lowercased().hasPrefix("http://") {
-            urlsToTry.append(custom)
-        } else if let official = official3dURL?.trimmingCharacters(in: .whitespacesAndNewlines), !official.isEmpty {
+        if let official = official3dURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           official.lowercased().hasPrefix("https://"),
+           official.lowercased().contains(".glb") {
             urlsToTry.append(official)
         }
+        for u in ae3ProOfficialEntry.candidateURLs where !urlsToTry.contains(u) {
+            urlsToTry.append(u)
+        }
 
-        // 若还没有候选或官方地址不可用，从 zeeho-3d-models/models/pic3d.json 真实目录匹配当前车型
-        let catalog = await fetchRepoCatalog(is3D: true)
-        if !catalog.isEmpty {
-            let normHint = vehicleModelHint.uppercased().replacingOccurrences(of: " ", with: "")
-            let matched = catalog.first(where: { $0.name.uppercased().replacingOccurrences(of: " ", with: "").contains(normHint) })
-                ?? catalog.first(where: { $0.name.uppercased().contains("AE3") || $0.file.uppercased().contains("AE3") })
-                ?? catalog.first
-            if let matched {
-                urlsToTry.append(contentsOf: matched.candidateURLs)
+        // 先检查是否已有任一地址对应的已清洗本地缓存（秒出模型，零等待）
+        for rawURL in urlsToTry {
+            let hash = SHA256.hash(data: Data(rawURL.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+            let dst = dir.appendingPathComponent("ae3pro-\(hash)-s2.glb")
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: dst.path),
+               let size = attrs[.size] as? NSNumber, size.intValue > 1024 {
+                return dst
             }
         }
 
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForRequest = 35
         cfg.timeoutIntervalForResource = 120
         let session = URLSession(configuration: cfg)
 
         for rawURL in urlsToTry {
             let hash = SHA256.hash(data: Data(rawURL.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-            let fileName = "cached-\(hash).glb"
-            let dst = modelsDir.appendingPathComponent(fileName)
-
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: dst.path),
-               let size = attrs[.size] as? NSNumber, size.intValue > 512 {
-                return "models/\(fileName)"
-            }
-
+            let dst = dir.appendingPathComponent("ae3pro-\(hash)-s2.glb")
             guard let url = URL(string: rawURL) else { continue }
             do {
                 let (data, response) = try await session.data(from: url)
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode),
-                      data.count > 512,
-                      data.prefix(4) == Data([0x67, 0x6C, 0x54, 0x46]) else { // "glTF" magic
+                      data.count > 1024,
+                      data.prefix(4) == Data([0x67, 0x6C, 0x54, 0x46]) else {
                     continue
                 }
-                try data.write(to: dst, options: .atomic)
-                DiagnosticsStore.log("3D", "3D 车模下载缓存完成（\(data.count / 1024) KB）", level: .ok)
-                return "models/\(fileName)"
+                let cleaned = GLBNodeStripper.strip(data)
+                try cleaned.write(to: dst, options: .atomic)
+                DiagnosticsStore.log("3D", "AE3 Pro 3D 车模清洗并缓存完成（\(cleaned.count / 1024) KB）", level: .ok)
+                return dst
             } catch {
                 continue
             }
         }
-        throw NSError(domain: "Vehicle3D", code: -1, userInfo: [NSLocalizedDescriptionKey: "3D 模型下载暂不可用"])
+        throw NSError(domain: "Vehicle3D", code: -1, userInfo: [NSLocalizedDescriptionKey: "AE3 Pro 3D 车模下载暂不可用"])
+    }
+}
+
+// MARK: - 3. Z-Link 同款 Three.js 离线引擎资源库与内存 Scheme 服务（零磁盘临时文件、零跨域）
+
+private final class ZLinkThreeBundleStore {
+    static let shared = ZLinkThreeBundleStore()
+
+    let threeData: Data?
+    let gltfLoaderData: Data?
+    let orbitControlsData: Data?
+    let roomEnvironmentData: Data?
+    let bufferUtilsData: Data?
+
+    var isReady: Bool {
+        threeData != nil && gltfLoaderData != nil && orbitControlsData != nil && roomEnvironmentData != nil
     }
 
-    /// 构造同源 HTML 宿主文件（零外部网络请求，全部通过 zeeho-model://local/... 加载）
-    static func writeHostHTML(modelRelPath: String, paintHex: String, finish: VehicleArtworkPreference.PaintFinish) throws -> URL {
-        let root = try ensureOfflineEngineStaged()
-        let htmlURL = root.appendingPathComponent("viewer-host.html")
-        let html = """
-        <!doctype html>
+    private init() {
+        func load(_ filename: String) -> Data? {
+            let candidates: [URL?] = [
+                Bundle.main.resourceURL?.appendingPathComponent("vehicle-viewer/three/\(filename)"),
+                Bundle.main.resourceURL?.appendingPathComponent("Resources/vehicle-viewer/three/\(filename)"),
+                Bundle.main.url(
+                    forResource: (filename as NSString).deletingPathExtension,
+                    withExtension: (filename as NSString).pathExtension,
+                    subdirectory: "vehicle-viewer/three"
+                ),
+            ]
+            for url in candidates.compactMap({ $0 }) {
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    return data
+                }
+            }
+            return nil
+        }
+
+        threeData = load("three.module.min.js")
+        gltfLoaderData = load("GLTFLoader.js")
+        orbitControlsData = load("OrbitControls.js")
+        roomEnvironmentData = load("RoomEnvironment.js")
+        bufferUtilsData = load("BufferGeometryUtils.js")
+    }
+
+    /// 1:1 复刻 Z-Link (ZEENO-1.0.33) Three.js 影棚渲染器：
+    /// ACESFilmic 电影级色调映射 + RoomEnvironment 金属漆反射 + 26° 黄金长焦镜头 + 3x 视网膜高清 + 按需渲染 0% 空闲耗电
+    /// 支持实时坐垫开合动画 (jhSetSeat)、深色大灯/尾灯/光锥联动 (jhSetLights)、车身改色 (jhApplyPaint)、双击平滑复位 (jhResetOrbit)
+    static func studioHTML(
+        interactive: Bool,
+        autoRotate: Bool,
+        initPaintHex: String,
+        initPaintFinish: String
+    ) -> String {
+        let escapedHex = jsEscape(initPaintHex)
+        let escapedFin = jsEscape(initPaintFinish.isEmpty ? "original" : initPaintFinish)
+        return """
+        <!DOCTYPE html>
         <html>
         <head>
         <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-        <style>
-        html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden;-webkit-user-select:none;}
-        model-viewer{width:100%;height:100%;background:transparent;--poster-color:transparent;--progress-bar-height:0px;}
-        model-viewer::part(default-progress-bar){display:none;}
-        </style>
-        <script>
-        window.ModelViewerElement = window.ModelViewerElement || {};
-        window.ModelViewerElement.dracoDecoderLocation = 'zeeho-model://local/vehicle-viewer/draco/1.5.6/';
-        window.ModelViewerElement.ktx2TranscoderLocation = 'zeeho-model://local/vehicle-viewer/basis/2021-04-15-ba1c3e4/';
-        window.ModelViewerElement.meshoptDecoderLocation = 'zeeho-model://local/vehicle-viewer/meshopt/0.18.1/meshopt_decoder.js';
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <script type="importmap">
+        {"imports": {"three": "./three.module.min.js"}}
         </script>
-        <script src="zeeho-model://local/vehicle-viewer/model-viewer-umd.min.js"></script>
+        <style>
+          html, body {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            background: transparent; overflow: hidden;
+            touch-action: none; -webkit-user-select: none;
+          }
+          #viewer { width: 100%; height: 100%; }
+          #viewer canvas { display: block; touch-action: none; }
+        </style>
         </head>
         <body>
-        <model-viewer id="mv"
-          src="zeeho-model://local/\(modelRelPath)"
-          camera-controls
-          disable-pan
-          disable-zoom
-          auto-rotate
-          auto-rotate-delay="1800"
-          rotation-per-second="10deg"
-          interaction-prompt="none"
-          shadow-intensity="0.28"
-          exposure="1.06"
-          camera-orbit="-32deg 78deg 105%"
-          min-camera-orbit="auto 55deg auto"
-          max-camera-orbit="auto 92deg auto">
-        </model-viewer>
-        <script>
-        const mv = document.getElementById('mv');
-        function post(msg){
-          try{ window.webkit.messageHandlers.\(messageHandlerName).postMessage(msg); }catch(e){}
+        <div id="viewer"></div>
+        <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from './GLTFLoader.js';
+        import { OrbitControls } from './OrbitControls.js';
+        import { RoomEnvironment } from './RoomEnvironment.js';
+
+        const INTERACTIVE = \(interactive ? "true" : "false");
+        const AUTO_ROTATE = \(autoRotate ? "true" : "false");
+        const host = document.getElementById('viewer');
+        const scene = new THREE.Scene();
+        scene.background = null;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+        renderer.setClearColor(0x000000, 0);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.06;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        host.appendChild(renderer.domElement);
+
+        // Z-Link 影棚环境反射（RoomEnvironment）+ 双主灯，金属车漆高光细腻通透
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        pmrem.dispose();
+        const hemi = new THREE.HemisphereLight(0xffffff, 0x555555, 1.6);
+        scene.add(hemi);
+        const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+        sun.position.set(5, 8, 5);
+        scene.add(sun);
+
+        // Z-Link 黄金 26° 影棚长焦视角（消除广角畸变，整车比例修长挺拔）
+        const DEFAULT_POS = new THREE.Vector3(-1.35, 0.96, 4.10);
+        const DEFAULT_TARGET = new THREE.Vector3(0.02, 0.80, 0);
+        const camera = new THREE.PerspectiveCamera(26, 1, 0.1, 100);
+        camera.position.copy(DEFAULT_POS);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.target.copy(DEFAULT_TARGET);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.enablePan = false;
+        controls.enableRotate = INTERACTIVE;
+        controls.enableZoom = INTERACTIVE;
+        const D2R = Math.PI / 180;
+        controls.minPolarAngle = 66 * D2R;
+        controls.maxPolarAngle = 96 * D2R;
+        controls.minDistance = INTERACTIVE ? 2.5 : 3.9;
+        controls.maxDistance = INTERACTIVE ? 6.4 : 4.7;
+        controls.autoRotate = AUTO_ROTATE;
+        controls.autoRotateSpeed = 2.0;
+
+        function post(msg) {
+          try {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Vehicle3DAssetManager.messageHandlerName)) {
+              window.webkit.messageHandlers.\(Vehicle3DAssetManager.messageHandlerName).postMessage(msg);
+            }
+          } catch (e) {}
         }
-        window.setVehicleSpinActive = function(active){
-          if(!mv) return;
-          if(active){ mv.setAttribute('auto-rotate', ''); }
-          else { mv.removeAttribute('auto-rotate'); }
+
+        let needsRender = true;
+        controls.addEventListener('change', () => { needsRender = true; });
+        controls.addEventListener('start', () => { if (INTERACTIVE) post({ rotated: true }); });
+
+        function resize() {
+          const w = host.clientWidth || window.innerWidth || 1;
+          const h = host.clientHeight || window.innerHeight || 1;
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 3));
+          renderer.setSize(w, h);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          needsRender = true;
+        }
+        window.addEventListener('resize', resize);
+        if (window.ResizeObserver) new ResizeObserver(resize).observe(host);
+        resize();
+
+        // ---------- 坐垫铰链动画（0.6s 缓动开合 55°） ----------
+        const OPEN_ANGLE = 55 * D2R;
+        let pivot = null;
+        let seatAnim = null;
+        let seatTarget = false;
+
+        function findSeatNode(root) {
+          const exact = root.getObjectByName('FR-Seat-T') || root.getObjectByName('SEAT-Seat-T');
+          if (exact) return exact;
+          let best = null, bestVol = 0;
+          root.traverse((o) => {
+            const n = String(o.name || '');
+            if (!/seat/i.test(n)) return;
+            if (/tex|texture|material|mat$|light/i.test(n)) return;
+            const box = new THREE.Box3().setFromObject(o);
+            if (box.isEmpty()) return;
+            const sz = box.getSize(new THREE.Vector3());
+            const vol = sz.x * sz.y * sz.z;
+            if (vol > bestVol) { bestVol = vol; best = o; }
+          });
+          return best;
+        }
+
+        function setupSeat(root) {
+          const node = findSeatNode(root);
+          if (!node) return;
+          const seat = (node.name === 'SEAT-Seat-T' && node.parent) ? node.parent : node;
+          seat.updateWorldMatrix(true, false);
+          const box = new THREE.Box3().setFromObject(seat);
+          const hingeWorld = new THREE.Vector3(box.min.x, box.min.y, (box.min.z + box.max.z) / 2);
+          pivot = new THREE.Object3D();
+          pivot.name = 'SeatPivot';
+          const parent = seat.parent;
+          if (!parent) return;
+          pivot.position.copy(parent.worldToLocal(hingeWorld.clone()));
+          parent.add(pivot);
+          parent.remove(seat);
+          pivot.add(seat);
+          seat.position.sub(pivot.position);
+        }
+
+        function applySeat(progress) {
+          if (!pivot) return;
+          const t = Math.min(Math.max(progress, 0), 1);
+          const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+          pivot.rotation.z = OPEN_ANGLE * e;
+          needsRender = true;
+        }
+
+        function driveSeat(want) {
+          if (!pivot) return;
+          const from = pivot.rotation.z / OPEN_ANGLE;
+          if ((from > 0.05) === want && !seatAnim) return;
+          seatAnim = { from: from, target: want ? 1 : 0, t: 0 };
+          needsRender = true;
+        }
+
+        window.jhSetSeat = (open) => {
+          seatTarget = !!open;
+          if (!pivot) return;
+          driveSeat(seatTarget);
         };
-        window.applyVehiclePaint = function(hex, finish){
-          if(!mv || !mv.model || !mv.model.materials) return;
-          if(!hex || hex.length < 7) return;
-          const r = parseInt(hex.slice(1,3),16)/255.0;
-          const g = parseInt(hex.slice(3,5),16)/255.0;
-          const b = parseInt(hex.slice(5,7),16)/255.0;
-          for(const mat of mv.model.materials){
-            const name = (mat.name || '').toLowerCase();
-            const isTireOrGlass = name.includes('tire') || name.includes('wheel') || name.includes('glass') || name.includes('light') || name.includes('screen') || name.includes('seat') || name.includes('black');
-            if(isTireOrGlass && mv.model.materials.length > 2) continue;
-            const pbr = mat.pbrMetallicRoughness;
-            if(!pbr) continue;
-            pbr.setBaseColorFactor([r, g, b, 1.0]);
-            if(finish === 'matte'){ pbr.setMetallicFactor(0.15); pbr.setRoughnessFactor(0.72); }
-            else if(finish === 'metallic'){ pbr.setMetallicFactor(0.82); pbr.setRoughnessFactor(0.24); }
-            else { pbr.setMetallicFactor(0.35); pbr.setRoughnessFactor(0.18); }
+
+        // ---------- 全车灯 + 柔和近远光锥（仅匹配真实灯节点，绝不误染刹车盘） ----------
+        function lampSpec(nodeName) {
+          const n = String(nodeName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          if (!n) return null;
+          if (n.charAt(0) !== 'l' && n.charAt(0) !== 'k') return null;
+          if (n.indexOf('flange') >= 0 || n.indexOf('turn') >= 0) return null;
+          if (n.indexOf('lightbar') >= 0) return [0xfff2d0, 10];
+          if (n.indexOf('brakelight') >= 0) return [0xff1a00, 14];
+          if (n.indexOf('taillight') >= 0 || n === 'klight') return [0xff1a00, 8];
+          if (n.indexOf('highbeam') >= 0) return [0xffffff, 14];
+          if (n.indexOf('lowbeam') >= 0) return [0xfff2d0, 10];
+          return null;
+        }
+
+        const NEAR_DIR = new THREE.Vector3(-1, -0.22, 0);
+        const FAR_DIR  = new THREE.Vector3(-1, -0.08, 0);
+        let beamGroup = null;
+        let beamOrigin = null;
+        const beams = {};
+        let beamSpot = null;
+
+        function makeBeamCone() {
+          const g = new THREE.ConeGeometry(1, 1, 32, 1, true);
+          g.translate(0, -0.5, 0);
+          const m = new THREE.MeshBasicMaterial({
+            color: 0xfff2d0, transparent: true, opacity: 0.18,
+            blending: THREE.NormalBlending, side: THREE.DoubleSide, depthWrite: false
+          });
+          return new THREE.Mesh(g, m);
+        }
+
+        function aimBeam(cone, from, dir, len, radius) {
+          cone.scale.set(radius, len, radius);
+          cone.position.copy(from);
+          cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir.clone().normalize());
+        }
+
+        function buildBeam(root) {
+          const lampNode = root.getObjectByName('L-HighBeam') || root.getObjectByName('L-LowBeam');
+          if (!lampNode) return;
+          root.updateMatrixWorld(true);
+          beamOrigin = new THREE.Box3().setFromObject(lampNode).getCenter(new THREE.Vector3());
+          if (beamGroup) {
+            applyBeam();
+            return;
           }
+          beamGroup = new THREE.Group();
+          beamGroup.name = 'HeadBeamFX';
+          beams.near = makeBeamCone();
+          beams.far = makeBeamCone();
+          beamGroup.add(beams.near, beams.far);
+          beamSpot = new THREE.SpotLight(0xfff2d0, 0, 12, 0.4, 0.5, 1.4);
+          beamSpot.visible = false;
+          beamGroup.add(beamSpot, beamSpot.target);
+          beamGroup.visible = false;
+          scene.add(beamGroup);
+        }
+
+        const lampMats = [];
+        let lightsState = false;
+
+        function applyBeam() {
+          needsRender = true;
+          if (!beamGroup || !beamOrigin) return;
+          beamGroup.visible = lightsState;
+          if (!lightsState) return;
+          aimBeam(beams.near, beamOrigin, NEAR_DIR, 2.8, 0.52);
+          beams.near.visible = true;
+          aimBeam(beams.far, beamOrigin, FAR_DIR, 5.5, 0.70);
+          beams.far.visible = true;
+          beamSpot.color.setHex(0xffffff);
+          beamSpot.angle = 0.32;
+          beamSpot.distance = 14;
+          beamSpot.intensity = 240;
+          beamSpot.visible = true;
+          beamSpot.position.copy(beamOrigin);
+          beamSpot.target.position.copy(beamOrigin.clone().add(FAR_DIR.clone().multiplyScalar(12)));
+          beamSpot.target.updateMatrixWorld();
+        }
+
+        function applyLights(on) {
+          for (const m of lampMats) {
+            if (on) {
+              m.emissive.setHex(m.userData.onColor);
+              m.emissiveIntensity = m.userData.onInt;
+            } else {
+              m.emissive.setHex(0x000000);
+              m.emissiveIntensity = 0;
+            }
+          }
+          applyBeam();
+        }
+
+        window.jhSetLights = (on) => {
+          lightsState = !!on;
+          applyLights(lightsState);
         };
-        mv.addEventListener('load', () => {
-          window.applyVehiclePaint('\(paintHex)', '\(finish.rawValue)');
-          post('loaded');
+
+        // ---------- 车身烤漆改色（严格保留原厂材质快照，一键完美恢复原厂车漆） ----------
+        let pendingPaint = { color: '\(escapedHex)', finish: '\(escapedFin)' };
+        let bodyMaterials = [];
+
+        function isBodyMaterial(mat, nodeName) {
+          const n = (((mat && mat.name) || '') + ' ' + (nodeName || '')).toLowerCase();
+          if (/tire|tyre|wheel|rim|glass|window|lamp|light|led|chrome|seat|saddle|rubber|brake|flange|disc|screen|dash|meter|logo|badge|bolt|screw|spring|shock|mirror|chain|belt|cable|hose|wire|stand|pedal|grip|handle|black|dark|carbon|caliper|fork/.test(n)) {
+            return false;
+          }
+          if (/body|paint|shell|fairing|carpaint|panel|cover|fender|hood|tank|side|front|rear|main|color|coat|white/.test(n)) {
+            return true;
+          }
+          if (mat.transparent && mat.opacity < 0.95) return false;
+          if (mat.color) {
+            const c = mat.color;
+            if (c.r < 0.08 && c.g < 0.08 && c.b < 0.08) return false;
+          }
+          return true;
+        }
+
+        window.jhApplyPaint = (hex, fin) => {
+          pendingPaint = { color: (hex || '').trim(), finish: (fin || 'original').trim() };
+          if (bodyMaterials.length === 0) return;
+          const clean = pendingPaint.color.replace(/^#/, '');
+          const validHex = /^[0-9a-fA-F]{6}$/.test(clean);
+          const finMode = pendingPaint.finish;
+          for (const rec of bodyMaterials) {
+            const m = rec.mat;
+            if (!validHex || finMode === 'original') {
+              m.color.copy(rec.origColor);
+              if (typeof m.metalness === 'number') m.metalness = rec.origMetalness;
+              if (typeof m.roughness === 'number') m.roughness = rec.origRoughness;
+            } else {
+              m.color.set('#' + clean);
+              if (typeof m.metalness === 'number') {
+                m.metalness = finMode === 'metallic' ? 0.72 : (finMode === 'matte' ? 0.14 : 0.30);
+              }
+              if (typeof m.roughness === 'number') {
+                m.roughness = finMode === 'matte' ? 0.66 : (finMode === 'metallic' ? 0.22 : 0.16);
+              }
+            }
+            m.needsUpdate = true;
+          }
+          needsRender = true;
+        };
+
+        // ---------- 加载清洗后的 AE3 Pro GLB ----------
+        new GLTFLoader().load('model.glb', (gltf) => {
+          scene.add(gltf.scene);
+          setupSeat(gltf.scene);
+          if (pivot && ((pivot.rotation.z / OPEN_ANGLE) > 0.05) !== seatTarget) {
+            driveSeat(seatTarget);
+          }
+
+          const seenBody = new Set();
+          gltf.scene.traverse((o) => {
+            if (!o.isMesh) return;
+            const isArray = Array.isArray(o.material);
+            const list = isArray ? o.material : [o.material];
+            let replaced = false;
+            const processed = [];
+            for (const mat of list) {
+              if (!mat) { processed.push(mat); continue; }
+              const spec = lampSpec(o.name);
+              if (spec) {
+                let m = mat;
+                if (!m.emissive) {
+                  const std = new THREE.MeshStandardMaterial({
+                    color: m.color ? m.color.getHex() : 0xffffff,
+                    map: m.map || null,
+                    transparent: !!m.transparent,
+                    opacity: m.opacity != null ? m.opacity : 1,
+                    side: m.side
+                  });
+                  std.name = m.name || '';
+                  m = std;
+                  replaced = true;
+                }
+                if (lampMats.indexOf(m) < 0) {
+                  m.toneMapped = false;
+                  m.userData.onColor = spec[0];
+                  m.userData.onInt = spec[1];
+                  m.emissive.setHex(0x000000);
+                  m.emissiveIntensity = 0;
+                  lampMats.push(m);
+                }
+                processed.push(m);
+              } else {
+                if (mat.color && !seenBody.has(mat) && isBodyMaterial(mat, o.name)) {
+                  seenBody.add(mat);
+                  bodyMaterials.push({
+                    mat: mat,
+                    origColor: mat.color.clone(),
+                    origMetalness: typeof mat.metalness === 'number' ? mat.metalness : 0.25,
+                    origRoughness: typeof mat.roughness === 'number' ? mat.roughness : 0.35
+                  });
+                }
+                processed.push(mat);
+              }
+            }
+            if (replaced) o.material = isArray ? processed : processed[0];
+          });
+
+          if (lampMats.length > 0) applyLights(lightsState);
+          if (pendingPaint.color) window.jhApplyPaint(pendingPaint.color, pendingPaint.finish);
+
+          // 居中包围盒至 (0.02, 0.74, 0)（Z-Link 原版黄金落位，保证后视镜与轮胎均不贴边裁剪）
+          const box = new THREE.Box3().setFromObject(gltf.scene);
+          const center = box.getCenter(new THREE.Vector3());
+          gltf.scene.position.x += 0.02 - center.x;
+          gltf.scene.position.z += 0 - center.z;
+          gltf.scene.position.y += 0.74 - center.y;
+
+          buildBeam(gltf.scene);
+          needsRender = true;
+          readyPending = true;
+        }, undefined, () => {
+          post({ error: true });
         });
-        mv.addEventListener('error', () => post('error'));
+
+        // ---------- 按需主循环（静止时 0 帧渲染，零 GPU/电量浪费，推页滑入零卡顿） ----------
+        const pausedBox = { value: false };
+        let readyPending = false;
+        window.jhSetPaused = (p) => {
+          pausedBox.value = !!p;
+          if (!pausedBox.value) needsRender = true;
+        };
+        const clock = new THREE.Clock();
+        function loop() {
+          requestAnimationFrame(loop);
+          const dt = clock.getDelta();
+          if (pausedBox.value) return;
+          controls.update();
+          if (seatAnim) {
+            seatAnim.t += dt / 0.6;
+            const done = seatAnim.t >= 1;
+            const raw = done ? seatAnim.target : seatAnim.from + (seatAnim.target - seatAnim.from) * seatAnim.t;
+            applySeat(raw);
+            if (done) seatAnim = null;
+          }
+          if (needsRender) {
+            renderer.render(scene, camera);
+            if (readyPending) { readyPending = false; post({ ready: true }); }
+            needsRender = controls.autoRotate;
+          }
+        }
+        loop();
+
+        // ---------- 平滑 680ms 相机复位 ----------
+        let resetFrame = 0;
+        window.jhResetOrbit = () => {
+          if (resetFrame) cancelAnimationFrame(resetFrame);
+          const startPos = camera.position.clone();
+          const startTarget = controls.target.clone();
+          const t0 = performance.now();
+          const dur = 680;
+          const tick = (now) => {
+            const t = Math.min(1, (now - t0) / dur);
+            const e = 1 - Math.pow(1 - t, 3);
+            camera.position.lerpVectors(startPos, DEFAULT_POS, e);
+            controls.target.lerpVectors(startTarget, DEFAULT_TARGET, e);
+            needsRender = true;
+            if (t < 1) { resetFrame = requestAnimationFrame(tick); return; }
+            resetFrame = 0;
+            camera.position.copy(DEFAULT_POS);
+            controls.target.copy(DEFAULT_TARGET);
+            post({ rotated: false });
+          };
+          resetFrame = requestAnimationFrame(tick);
+        };
         </script>
         </body>
         </html>
         """
-        try Data(html.utf8).write(to: htmlURL, options: .atomic)
-        return root
+    }
+
+    private static func jsEscape(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
     }
 }
 
-/// 同源 zeeho-model:// WKURLSchemeHandler（支持 Range 分段读取，完全离线无 CORS）
-private final class NativeSchemeHandler: NSObject, WKURLSchemeHandler {
-    private let rootURL: URL
-    private let taskLock = NSLock()
+private final class ZLinkModelSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let lock = NSLock()
+    private var files: [String: (data: Data, mime: String)] = [:]
     private var activeTaskIDs = Set<ObjectIdentifier>()
 
-    init(rootURL: URL) {
-        self.rootURL = rootURL.standardizedFileURL
-        super.init()
-    }
-
-    private func beginTask(_ task: WKURLSchemeTask) {
-        taskLock.lock()
-        activeTaskIDs.insert(ObjectIdentifier(task))
-        taskLock.unlock()
-    }
-
-    private func consumeActiveTask(_ task: WKURLSchemeTask) -> Bool {
-        taskLock.lock()
-        let active = activeTaskIDs.remove(ObjectIdentifier(task)) != nil
-        taskLock.unlock()
-        return active
+    func replace(glb: Data) {
+        let store = ZLinkThreeBundleStore.shared
+        lock.lock()
+        files["/model.glb"] = (glb, "model/gltf-binary")
+        files["/index.html"] = (Data(), "text/html")
+        if let d = store.threeData { files["/three.module.min.js"] = (d, "text/javascript; charset=utf-8") }
+        if let d = store.gltfLoaderData { files["/GLTFLoader.js"] = (d, "text/javascript; charset=utf-8") }
+        if let d = store.orbitControlsData { files["/OrbitControls.js"] = (d, "text/javascript; charset=utf-8") }
+        if let d = store.roomEnvironmentData { files["/RoomEnvironment.js"] = (d, "text/javascript; charset=utf-8") }
+        if let d = store.bufferUtilsData { files["/BufferGeometryUtils.js"] = (d, "text/javascript; charset=utf-8") }
+        lock.unlock()
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        beginTask(urlSchemeTask)
-        guard let url = urlSchemeTask.request.url else {
-            if consumeActiveTask(urlSchemeTask) {
-                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
-            }
-            return
-        }
-        let rel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !rel.isEmpty, !rel.contains("..") else {
-            if consumeActiveTask(urlSchemeTask) {
-                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
-            }
-            return
-        }
-        let fileURL = rootURL.appendingPathComponent(rel).standardizedFileURL
-        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        guard fileURL.path.hasPrefix(rootPrefix),
-              let data = try? Data(contentsOf: fileURL) else {
-            if consumeActiveTask(urlSchemeTask) {
-                urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
-            }
-            return
+        let tid = ObjectIdentifier(urlSchemeTask)
+        lock.lock()
+        activeTaskIDs.insert(tid)
+        let path = urlSchemeTask.request.url?.path ?? ""
+        let entry = files[path]
+        lock.unlock()
+
+        func consumeActive() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return activeTaskIDs.remove(tid) != nil
         }
 
-        let mime: String
-        switch fileURL.pathExtension.lowercased() {
-        case "html": mime = "text/html; charset=utf-8"
-        case "js": mime = "application/javascript; charset=utf-8"
-        case "wasm": mime = "application/wasm"
-        case "glb": mime = "model/gltf-binary"
-        case "json": mime = "application/json; charset=utf-8"
-        default: mime = "application/octet-stream"
+        guard let url = urlSchemeTask.request.url, let entry else {
+            if consumeActive() {
+                urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+            }
+            return
         }
-
-        let total = data.count
-        var statusCode = 200
-        var payload = data
-        var headers: [String: String] = [
-            "Content-Type": mime,
-            "Accept-Ranges": "bytes",
+        let headers = [
+            "Content-Type": entry.mime,
+            "Content-Length": "\(entry.data.count)",
             "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
+            "Cache-Control": "no-cache",
         ]
-        if let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range"),
-           rangeHeader.hasPrefix("bytes="), total > 0 {
-            let spec = rangeHeader.dropFirst("bytes=".count).split(separator: ",").first ?? ""
-            let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
-            if parts.count == 2 {
-                let start = Int(parts[0]) ?? 0
-                let end = parts[1].isEmpty ? (total - 1) : min(Int(parts[1]) ?? (total - 1), total - 1)
-                if start >= 0 && start <= end && end < total {
-                    statusCode = 206
-                    payload = data.subdata(in: start..<(end + 1))
-                    headers["Content-Range"] = "bytes \(start)-\(end)/\(total)"
-                }
-            }
-        }
-        headers["Content-Length"] = "\(payload.count)"
-
-        guard consumeActiveTask(urlSchemeTask) else { return }
-        if let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) {
+        guard consumeActive() else { return }
+        if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
             urlSchemeTask.didReceive(response)
-            urlSchemeTask.didReceive(payload)
+            urlSchemeTask.didReceive(entry.data)
             urlSchemeTask.didFinish()
         } else {
-            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown))
+            urlSchemeTask.didFailWithError(URLError(.badServerResponse))
         }
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-        _ = consumeActiveTask(urlSchemeTask)
+        lock.lock()
+        activeTaskIDs.remove(ObjectIdentifier(urlSchemeTask))
+        lock.unlock()
     }
 }
 
-private struct OfflineModelWebView: UIViewRepresentable {
-    let rootURL: URL
-    let modelRelPath: String
-    let paintHex: String
-    let finish: VehicleArtworkPreference.PaintFinish
-    let isSpinActive: Bool
-    @Binding var isLoaded: Bool
-
-    final class Coordinator: NSObject, WKScriptMessageHandler {
-        var parent: OfflineModelWebView
-        var loadedModelPath: String = ""
-        var lastPaintHex: String = ""
-        var lastFinish: VehicleArtworkPreference.PaintFinish = .original
-        var lastSpinActive: Bool = true
-        var pendingSpinWorkItem: DispatchWorkItem?
-        weak var webView: WKWebView?
-
-        init(parent: OfflineModelWebView) {
-            self.parent = parent
-        }
-
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let status = message.body as? String else { return }
-            DispatchQueue.main.async {
-                if status == "loaded" {
-                    withAnimation(.easeOut(duration: 0.3)) {
-                        self.parent.isLoaded = true
-                    }
-                }
-            }
-        }
+/// 同 VIN 复用 Three.js WKWebView 池（切页/返回瞬间保留已渲染好的 AE3 Pro 3D 画面，不重解析 GLB）
+@MainActor
+private enum ZLinkThreeViewerPool {
+    struct Entry {
+        let webView: WKWebView
+        let scheme: ZLinkModelSchemeHandler
+        var file: URL?
+        var stale: Bool = false
     }
+
+    private static var entries: [String: Entry] = [:]
+
+    static func get(_ key: String) -> Entry? {
+        guard !key.isEmpty else { return nil }
+        return entries[key]
+    }
+
+    static func store(key: String, webView: WKWebView, scheme: ZLinkModelSchemeHandler, file: URL?) {
+        guard !key.isEmpty else { return }
+        entries[key] = Entry(webView: webView, scheme: scheme, file: file, stale: false)
+    }
+
+    static func markStale(_ key: String) {
+        guard !key.isEmpty, var e = entries[key] else { return }
+        e.stale = true
+        entries[key] = e
+    }
+}
+
+// MARK: - 4. Z-Link Three.js WKWebView 桥接视图
+
+private struct ZLinkThreeModelWebView: UIViewRepresentable {
+    let glbFile: URL
+    let reuseKey: String
+    let paintHex: String
+    let paintFinish: VehicleArtworkPreference.PaintFinish
+    let active: Bool
+    let lightsOn: Bool
+    let seatOpen: Bool
+    let resetToken: Int
+    @Binding var isLoaded: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        if !WKWebView.handlesURLScheme(Vehicle3DAssetManager.customScheme) {
-            cfg.setURLSchemeHandler(NativeSchemeHandler(rootURL: rootURL), forURLScheme: Vehicle3DAssetManager.customScheme)
+        let coord = context.coordinator
+        coord.parent = self
+        coord.reuseKey = reuseKey
+        coord.desiredLightsOn = lightsOn
+        coord.desiredSeatOpen = seatOpen
+        coord.desiredPaintHex = paintHex
+        coord.desiredPaintFinish = paintFinish
+        coord.lastResetToken = resetToken
+        coord.lastActive = active
+
+        if let pooled = ZLinkThreeViewerPool.get(reuseKey) {
+            pooled.webView.removeFromSuperview()
+            coord.scheme = pooled.scheme
+            bindHandlers(on: pooled.webView, coordinator: coord)
+            if !pooled.stale, pooled.webView.url != nil, pooled.file == glbFile {
+                coord.loadedFile = glbFile
+                coord.applyDesiredState(on: pooled.webView, force: true)
+                DispatchQueue.main.async {
+                    self.isLoaded = true
+                }
+            } else {
+                coord.loadGLB(glbFile, into: pooled.webView, force: true)
+            }
+            return pooled.webView
         }
-        cfg.userContentController.add(context.coordinator, name: Vehicle3DAssetManager.messageHandlerName)
+
+        let scheme = ZLinkModelSchemeHandler()
+        coord.scheme = scheme
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.userContentController.add(coord, name: Vehicle3DAssetManager.messageHandlerName)
+        cfg.setURLSchemeHandler(scheme, forURLScheme: Vehicle3DAssetManager.customScheme)
+
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.isOpaque = false
         wv.backgroundColor = .clear
+        wv.clipsToBounds = false
         wv.scrollView.backgroundColor = .clear
+        wv.scrollView.clipsToBounds = false
         wv.scrollView.isScrollEnabled = false
-        context.coordinator.webView = wv
-        context.coordinator.loadedModelPath = modelRelPath
-        context.coordinator.lastPaintHex = paintHex
-        context.coordinator.lastFinish = finish
-        context.coordinator.lastSpinActive = isSpinActive
-        if let url = URL(string: "zeeho-model://local/viewer-host.html") {
-            wv.load(URLRequest(url: url))
-        }
+        wv.scrollView.bounces = false
+        wv.scrollView.delaysContentTouches = false
+        wv.scrollView.canCancelContentTouches = false
+        wv.navigationDelegate = coord
+        installDoubleTap(on: wv, coordinator: coord)
+
+        coord.loadGLB(glbFile, into: wv, force: true)
+        ZLinkThreeViewerPool.store(key: reuseKey, webView: wv, scheme: scheme, file: glbFile)
         return wv
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        if context.coordinator.loadedModelPath != modelRelPath {
-            context.coordinator.loadedModelPath = modelRelPath
-            context.coordinator.lastPaintHex = paintHex
-            context.coordinator.lastFinish = finish
-            context.coordinator.lastSpinActive = isSpinActive
-            if let url = URL(string: "zeeho-model://local/viewer-host.html") {
-                webView.load(URLRequest(url: url))
-            }
+        let coord = context.coordinator
+        coord.parent = self
+        coord.desiredLightsOn = lightsOn
+        coord.desiredSeatOpen = seatOpen
+        coord.desiredPaintHex = paintHex
+        coord.desiredPaintFinish = paintFinish
+
+        if coord.processDied || coord.loadedFile != glbFile {
+            coord.processDied = false
+            coord.loadGLB(glbFile, into: webView, force: true)
             return
         }
-        // 仅在车漆颜色或质感真正变化时才注入 JS，杜绝父视图刷新时反复跨进程唤醒 WebContent 造成掉帧！
-        if context.coordinator.lastPaintHex != paintHex || context.coordinator.lastFinish != finish {
-            context.coordinator.lastPaintHex = paintHex
-            context.coordinator.lastFinish = finish
-            let js = "window.applyVehiclePaint && window.applyVehiclePaint('\(paintHex)', '\(finish.rawValue)');"
-            webView.evaluateJavaScript(js, completionHandler: nil)
+
+        coord.applyDesiredState(on: webView, force: false)
+
+        if coord.lastResetToken != resetToken {
+            coord.lastResetToken = resetToken
+            webView.evaluateJavaScript("window.jhResetOrbit && window.jhResetOrbit()", completionHandler: nil)
         }
-        if context.coordinator.lastSpinActive != isSpinActive {
-            context.coordinator.lastSpinActive = isSpinActive
-            context.coordinator.pendingSpinWorkItem?.cancel()
-            let spinTarget = isSpinActive
+
+        if coord.lastActive != active {
+            coord.lastActive = active
+            coord.pendingPauseWork?.cancel()
+            let targetActive = active
             let work = DispatchWorkItem { [weak webView] in
-                let js = "window.setVehicleSpinActive && window.setVehicleSpinActive(\(spinTarget ? "true" : "false"));"
-                webView?.evaluateJavaScript(js, completionHandler: nil)
+                webView?.evaluateJavaScript(
+                    "window.jhSetPaused && window.jhSetPaused(\(targetActive ? "false" : "true"))",
+                    completionHandler: nil
+                )
             }
-            context.coordinator.pendingSpinWorkItem = work
-            // 延后 320ms 再同步 WebGL 旋转状态，彻底避免推页/退页 120Hz 动画首帧触发 WebContent 跨进程 IPC 抢占主线程！
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+            coord.pendingPauseWork = work
+            // 延后 300ms 通知 WebGL 暂停/恢复，避免 120Hz 推页动画首帧触发 WebContent 跨进程通信卡顿
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
         }
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.stopLoading()
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: Vehicle3DAssetManager.messageHandlerName)
+        coordinator.pendingPauseWork?.cancel()
+        uiView.removeFromSuperview()
+        if let scheme = coordinator.scheme {
+            ZLinkThreeViewerPool.store(key: coordinator.reuseKey, webView: uiView, scheme: scheme, file: coordinator.loadedFile)
+        }
+    }
+
+    private func bindHandlers(on view: WKWebView, coordinator: Coordinator) {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: Vehicle3DAssetManager.messageHandlerName)
+        view.configuration.userContentController.add(coordinator, name: Vehicle3DAssetManager.messageHandlerName)
+        view.navigationDelegate = coordinator
+        installDoubleTap(on: view, coordinator: coordinator)
+    }
+
+    private func installDoubleTap(on view: WKWebView, coordinator: Coordinator) {
+        view.gestureRecognizers?.forEach { rec in
+            if let tap = rec as? UITapGestureRecognizer, tap.numberOfTapsRequired == 2 {
+                view.removeGestureRecognizer(tap)
+            }
+        }
+        let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        tap.numberOfTapsRequired = 2
+        tap.cancelsTouchesInView = false
+        tap.delegate = coordinator
+        view.addGestureRecognizer(tap)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, UIGestureRecognizerDelegate, WKScriptMessageHandler {
+        var parent: ZLinkThreeModelWebView
+        var scheme: ZLinkModelSchemeHandler?
+        var reuseKey = ""
+        var loadedFile: URL?
+        var processDied = false
+        var desiredLightsOn = false
+        var desiredSeatOpen = false
+        var desiredPaintHex = ""
+        var desiredPaintFinish: VehicleArtworkPreference.PaintFinish = .original
+        var lastResetToken = 0
+        var lastActive = true
+        var pendingPauseWork: DispatchWorkItem?
+
+        private var appliedLights: Bool?
+        private var appliedSeat: Bool?
+        private var appliedPaintHex: String?
+        private var appliedPaintFinish: VehicleArtworkPreference.PaintFinish?
+
+        init(parent: ZLinkThreeModelWebView) {
+            self.parent = parent
+        }
+
+        func loadGLB(_ file: URL, into view: WKWebView, force: Bool) {
+            guard force || loadedFile != file else { return }
+            guard let glbData = try? Data(contentsOf: file), glbData.count > 1024 else { return }
+            loadedFile = file
+            appliedLights = nil
+            appliedSeat = nil
+            appliedPaintHex = nil
+            appliedPaintFinish = nil
+            scheme?.replace(glb: glbData)
+            if let scheme {
+                ZLinkThreeViewerPool.store(key: reuseKey, webView: view, scheme: scheme, file: file)
+            }
+            let html = ZLinkThreeBundleStore.studioHTML(
+                interactive: true,
+                autoRotate: false,
+                initPaintHex: desiredPaintHex,
+                initPaintFinish: desiredPaintFinish.rawValue
+            )
+            if let base = URL(string: "\(Vehicle3DAssetManager.customScheme)://local/index.html") {
+                view.loadHTMLString(html, baseURL: base)
+            }
+        }
+
+        func applyDesiredState(on view: WKWebView, force: Bool) {
+            if force || appliedLights != desiredLightsOn {
+                appliedLights = desiredLightsOn
+                view.evaluateJavaScript("window.jhSetLights && window.jhSetLights(\(desiredLightsOn ? "true" : "false"))", completionHandler: nil)
+            }
+            if force || appliedSeat != desiredSeatOpen {
+                appliedSeat = desiredSeatOpen
+                view.evaluateJavaScript("window.jhSetSeat && window.jhSetSeat(\(desiredSeatOpen ? "true" : "false"))", completionHandler: nil)
+            }
+            if force || appliedPaintHex != desiredPaintHex || appliedPaintFinish != desiredPaintFinish {
+                appliedPaintHex = desiredPaintHex
+                appliedPaintFinish = desiredPaintFinish
+                let hex = desiredPaintHex.replacingOccurrences(of: "'", with: "")
+                let fin = desiredPaintFinish.rawValue
+                view.evaluateJavaScript("window.jhApplyPaint && window.jhApplyPaint('\(hex)', '\(fin)')", completionHandler: nil)
+            }
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let view = gesture.view as? WKWebView else { return }
+            view.evaluateJavaScript("window.jhResetOrbit && window.jhResetOrbit()", completionHandler: nil)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            processDied = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self, weak webView] in
+                guard let self, let webView else { return }
+                self.applyDesiredState(on: webView, force: true)
+                if !self.lastActive {
+                    webView.evaluateJavaScript("window.jhSetPaused && window.jhSetPaused(true)", completionHandler: nil)
+                }
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            processDied = true
+            ZLinkThreeViewerPool.markStale(reuseKey)
+            webView.reload()
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == Vehicle3DAssetManager.messageHandlerName,
+                  let map = message.body as? [String: Any] else { return }
+            if map["ready"] as? Bool == true {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        self.parent.isLoaded = true
+                    }
+                    if let wv = message.webView {
+                        self.applyDesiredState(on: wv, force: true)
+                    }
+                }
+            }
+        }
     }
 }
 
-/// 首页与设置页共用的 3D/2D 车辆展台视图（3D 加载完成前平滑垫底展示 2D 高清车图，绝不白屏）
+// MARK: - 5. 首页与设置页共用的 Z-Link 影棚风 AE3 Pro 3D/2D 展台
+
 struct VehicleHeroStageView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let vehicle: Vehicle
     let preference: VehicleArtworkPreference
     var isSpinActive: Bool = true
+    var seatOpen: Bool = false
+    var lightsOverride: Bool? = nil
+    var resetToken: Int = 0
+    var reuseScope: String = "hero"
+    var showHintBadge: Bool = false
 
-    @State private var stagedRootURL: URL?
-    @State private var stagedRelPath: String?
+    @State private var cleanedGlbURL: URL?
     @State private var is3DLoaded = false
     @State private var loadError: String?
 
+    private var effectiveLightsOn: Bool {
+        lightsOverride ?? (colorScheme == .dark)
+    }
+
     var body: some View {
         ZStack {
-            // 2D 车模垫底（2D 模式常显，3D 模式在 GLB 首帧就绪后平滑淡出）
+            // Z-Link 同款影棚径向柔和聚光氛围（深色呈冷调蓝黑影棚光晕，浅色呈柔和浅蓝雾面光斑）
+            RadialGradient(
+                colors: colorScheme == .dark
+                    ? [Color(red: 0.14, green: 0.26, blue: 0.44).opacity(0.45), Color.clear]
+                    : [Color(red: 0.22, green: 0.50, blue: 0.88).opacity(0.14), Color.clear],
+                center: .center,
+                startRadius: 8,
+                endRadius: 155
+            )
+            .allowsHitTesting(false)
+
+            // 2D 车模垫底（2D 模式常显；3D 模式仅在首帧就绪前柔和过渡，就绪后完全透明）
             vehicle2DLayer
                 .opacity(preference.mode == .image2D || !is3DLoaded ? 1.0 : 0.0)
 
             if preference.mode == .model3D,
-               let root = stagedRootURL,
-               let rel = stagedRelPath {
-                OfflineModelWebView(
-                    rootURL: root,
-                    modelRelPath: rel,
+               ZLinkThreeBundleStore.shared.isReady,
+               let glbFile = cleanedGlbURL {
+                ZLinkThreeModelWebView(
+                    glbFile: glbFile,
+                    reuseKey: "\(reuseScope)-\(vehicle.vinNo)-ae3pro",
                     paintHex: preference.paintHex,
-                    finish: preference.paintFinish,
-                    isSpinActive: isSpinActive,
+                    paintFinish: preference.paintFinish,
+                    active: isSpinActive,
+                    lightsOn: effectiveLightsOn,
+                    seatOpen: seatOpen,
+                    resetToken: resetToken,
                     isLoaded: $is3DLoaded
                 )
                 .opacity(is3DLoaded ? 1.0 : 0.01)
@@ -507,34 +1206,42 @@ struct VehicleHeroStageView: View {
                     Spacer()
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text("正在加载 3D 车模…")
+                        Text("正在载入 AE3 Pro 3D 车模…")
                             .font(.caption2)
                             .foregroundStyle(Color.secondary)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 4)
+                    .padding(.bottom, 6)
                 }
+            } else if showHintBadge && preference.mode == .model3D && is3DLoaded {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: "hand.draw.fill")
+                            .font(.system(size: 10))
+                        Text("拖动旋转 · 双指缩放 · 双击复位")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 6)
+                }
+                .allowsHitTesting(false)
             }
         }
-        .task(id: "\(vehicle.vinNo)|\(preference.mode.rawValue)|\(preference.custom3dUrlOrPreset)|\(preference.localGlbFilename)") {
+        .task(id: "\(vehicle.vinNo)|\(preference.mode.rawValue)|\(preference.localGlbFilename)") {
             guard preference.mode == .model3D else { return }
-            is3DLoaded = false
             loadError = nil
             do {
-                let rel = try await Vehicle3DAssetManager.stageModelToViewerRoot(
+                let file = try await Vehicle3DAssetManager.resolveCleanedAe3ProGLB(
                     preference: preference,
-                    official3dURL: vehicle.vehiclePic3dUrl,
-                    vehicleModelHint: vehicle.modelName
+                    official3dURL: vehicle.vehiclePic3dUrl
                 )
-                let root = try Vehicle3DAssetManager.writeHostHTML(
-                    modelRelPath: rel,
-                    paintHex: preference.paintHex,
-                    finish: preference.paintFinish
-                )
-                stagedRelPath = rel
-                stagedRootURL = root
+                cleanedGlbURL = file
             } catch {
                 loadError = error.localizedDescription
             }
@@ -549,12 +1256,13 @@ struct VehicleHeroStageView: View {
             Image(uiImage: uiImg)
                 .resizable()
                 .scaledToFit()
-                .padding(.horizontal, 20)
-        } else if let picURL = vehicle.vehiclePicUrl, let url = URL(string: picURL) {
+                .padding(.horizontal, 18)
+        } else if let picURL = (vehicle.vehiclePicUrl?.isEmpty == false ? vehicle.vehiclePicUrl : Vehicle3DAssetManager.ae3ProOfficial2DURL),
+                  let url = URL(string: picURL) {
             AsyncImage(url: url) { phase in
                 switch phase {
                 case .success(let image):
-                    image.resizable().scaledToFit().padding(.horizontal, 20)
+                    image.resizable().scaledToFit().padding(.horizontal, 18)
                 default:
                     fallbackSilhouette
                 }
@@ -569,29 +1277,25 @@ struct VehicleHeroStageView: View {
             Image(systemName: "scooter")
                 .font(.system(size: 68, weight: .light))
                 .foregroundStyle(Color.accentColor.opacity(0.85))
-            Text(vehicle.modelName)
+            Text("AE3 Pro")
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
         }
     }
 }
 
-/// 3D 车模与车漆涂装个性化设置页（动态读取 zeeho-3d-models 真实官方全系 3D 库 pic3d.json）
+// MARK: - 6. AE3 Pro 专属 3D 车模与车身涂装设置页（已移除所有其余车型，仅保留 AE3 Pro）
+
 struct VehicleArtworkSettingsView: View {
     @EnvironmentObject private var appState: NativeAppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draft = VehicleArtworkPreference()
-    @State private var repoCatalog: [Vehicle3DAssetManager.RepoModelEntry] = []
-    @State private var isLoadingCatalog = false
-    @State private var searchQuery = ""
     @State private var showGlbImporter = false
     @State private var pickedPhotoItem: PhotosPickerItem?
     @State private var stageMounted = false
-
-    private var filteredCatalog: [Vehicle3DAssetManager.RepoModelEntry] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return repoCatalog }
-        return repoCatalog.filter { $0.name.lowercased().contains(q) || $0.file.lowercased().contains(q) }
-    }
+    @State private var previewLightsOn = false
+    @State private var previewSeatOpen = false
+    @State private var resetToken = 0
 
     private let paintSwatches: [(name: String, hex: String)] = [
         ("原厂默认", ""),
@@ -610,7 +1314,16 @@ struct VehicleArtworkSettingsView: View {
                 Section {
                     Group {
                         if stageMounted {
-                            VehicleHeroStageView(vehicle: vehicle, preference: draft)
+                            VehicleHeroStageView(
+                                vehicle: vehicle,
+                                preference: draft,
+                                isSpinActive: true,
+                                seatOpen: previewSeatOpen,
+                                lightsOverride: previewLightsOn,
+                                resetToken: resetToken,
+                                reuseScope: "settings-preview",
+                                showHintBadge: true
+                            )
                         } else {
                             ZStack {
                                 Color(.secondarySystemGroupedBackground)
@@ -618,9 +1331,21 @@ struct VehicleArtworkSettingsView: View {
                             }
                         }
                     }
-                    .frame(height: 220)
+                    .frame(height: 250)
                     .listRowInsets(EdgeInsets())
                     .background(Color(.secondarySystemGroupedBackground))
+                }
+
+                if draft.mode == .model3D {
+                    Section("Z-Link 实时交互试玩") {
+                        Toggle("点亮全车 LED 灯光与近远光束", isOn: $previewLightsOn)
+                        Toggle("展开 3D 坐垫动画（55° 缓动开合）", isOn: $previewSeatOpen)
+                        Button {
+                            resetToken += 1
+                        } label: {
+                            Label("平滑复位 3D 相机视角", systemImage: "arrow.counterclockwise")
+                        }
+                    }
                 }
 
                 Section("展示模式") {
@@ -633,17 +1358,29 @@ struct VehicleArtworkSettingsView: View {
                 }
 
                 if draft.mode == .model3D {
-                    Section("极核 3D 车模库（zeeho-3d-models 实时同步）") {
+                    Section("专属车模（仅保留 AE3 Pro）") {
+                        let entry = Vehicle3DAssetManager.ae3ProOfficialEntry
                         Button {
-                            draft.custom3dUrlOrPreset = ""
+                            draft.custom3dUrlOrPreset = entry.id
                             draft.localGlbFilename = ""
                             commit(for: vehicle.vinNo)
                         } label: {
-                            HStack {
-                                Label("自动跟随云端官方车模", systemImage: "icloud.and.arrow.down")
+                            HStack(spacing: 10) {
+                                Image(systemName: "scooter")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.name)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                    Text(entry.note)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.secondary)
+                                }
                                 Spacer()
-                                if draft.custom3dUrlOrPreset.isEmpty && draft.localGlbFilename.isEmpty {
-                                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                if draft.localGlbFilename.isEmpty {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(Color.accentColor)
                                 }
                             }
                         }
@@ -652,43 +1389,9 @@ struct VehicleArtworkSettingsView: View {
                             showGlbImporter = true
                         } label: {
                             Label(
-                                draft.localGlbFilename.isEmpty ? "从「文件」导入本地 .glb 车模" : "已导入本地模型：\(draft.localGlbFilename)",
+                                draft.localGlbFilename.isEmpty ? "导入自定义本地 AE3 Pro .glb 车模" : "已使用本地车模：\(draft.localGlbFilename)",
                                 systemImage: "cube.transparent.fill"
                             )
-                        }
-
-                        TextField("筛选车型（如 AE3 / AE4 / AE5 / AE8）…", text: $searchQuery)
-
-                        if isLoadingCatalog && repoCatalog.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("正在从 zeeho-3d-models 加载官方车模目录…")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.secondary)
-                            }
-                        } else if filteredCatalog.isEmpty {
-                            Text("暂未拉取到在线目录（可先自动使用云端官方车模或导入本地 .glb）")
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        } else {
-                            ForEach(filteredCatalog.prefix(40)) { entry in
-                                Button {
-                                    draft.custom3dUrlOrPreset = entry.id
-                                    draft.localGlbFilename = ""
-                                    commit(for: vehicle.vinNo)
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(entry.name).foregroundStyle(Color.primary)
-                                            Text(entry.file).font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
-                                        }
-                                        Spacer()
-                                        if draft.custom3dUrlOrPreset == entry.id && draft.localGlbFilename.isEmpty {
-                                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
 
@@ -713,7 +1416,11 @@ struct VehicleArtworkSettingsView: View {
                                 } label: {
                                     VStack(spacing: 6) {
                                         Circle()
-                                            .fill(item.hex.isEmpty ? AnyShapeStyle(AngularGradient(colors: [.gray, .white, .orange, .blue, .gray], center: .center)) : AnyShapeStyle(Color(hexString: item.hex)))
+                                            .fill(
+                                                item.hex.isEmpty
+                                                    ? AnyShapeStyle(AngularGradient(colors: [.gray, .white, .orange, .blue, .gray], center: .center))
+                                                    : AnyShapeStyle(Color(hexString: item.hex))
+                                            )
                                             .frame(width: 34, height: 34)
                                             .overlay(
                                                 Circle().stroke(selected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: selected ? 3 : 1)
@@ -732,14 +1439,14 @@ struct VehicleArtworkSettingsView: View {
                 } else {
                     Section("自定义 2D 车辆立绘") {
                         PhotosPicker(selection: $pickedPhotoItem, matching: .images) {
-                            Label("从相册选择透明 PNG / 车辆照片", systemImage: "photo.on.rectangle.angled")
+                            Label("从相册选择透明 PNG / AE3 Pro 实拍图", systemImage: "photo.on.rectangle.angled")
                         }
                         if !draft.localImageFilename.isEmpty {
                             Button(role: .destructive) {
                                 draft.localImageFilename = ""
                                 commit(for: vehicle.vinNo)
                             } label: {
-                                Label("恢复官方默认 2D 车图", systemImage: "arrow.counterclockwise")
+                                Label("恢复 AE3 Pro 官方默认 2D 车图", systemImage: "arrow.counterclockwise")
                             }
                         }
                     }
@@ -748,20 +1455,23 @@ struct VehicleArtworkSettingsView: View {
                 Text("请先登录并选择车辆").foregroundStyle(Color.secondary)
             }
         }
-        .navigationTitle("3D 车模与车漆涂装")
+        .navigationTitle("AE3 Pro 3D 车模")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            previewLightsOn = (colorScheme == .dark)
             if let v = appState.selectedVehicle {
                 draft = appState.artworkPreference(for: v.vinNo)
+                previewSeatOpen = (v.isSeatClosed == false)
+                // 自动清理历史遗留的非 AE3 Pro 预设 ID
+                if !draft.custom3dUrlOrPreset.isEmpty && draft.custom3dUrlOrPreset != Vehicle3DAssetManager.ae3ProOfficialEntry.id {
+                    draft.custom3dUrlOrPreset = Vehicle3DAssetManager.ae3ProOfficialEntry.id
+                    commit(for: v.vinNo)
+                }
             }
         }
         .task {
-            // 延后 240ms 再初始化 WKWebView 3D 展台，避免设置页 push 动画首帧掉帧
-            try? await Task.sleep(nanoseconds: 240_000_000)
+            try? await Task.sleep(nanoseconds: 220_000_000)
             stageMounted = true
-            isLoadingCatalog = true
-            repoCatalog = await Vehicle3DAssetManager.fetchRepoCatalog(is3D: true)
-            isLoadingCatalog = false
         }
         .onChange(of: draft.mode) { _, _ in
             if let v = appState.selectedVehicle { commit(for: v.vinNo) }
@@ -799,7 +1509,7 @@ struct VehicleArtworkSettingsView: View {
                 draft.localGlbFilename = fname
                 draft.mode = .model3D
                 commit(for: v.vinNo)
-                appState.showToast("本地 3D 车模已导入")
+                appState.showToast("本地 AE3 Pro 3D 车模已导入")
             } else {
                 appState.showToast("所选文件不是有效的二进制 GLB 模型")
             }

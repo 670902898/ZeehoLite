@@ -187,13 +187,15 @@ struct HomeTabView: View {
         VStack(spacing: 14) {
             HomeHeroStatusPillsView(vehicle: vehicle)
 
-            // 3D 离线车模 / 2D 立绘展台（切离首页或进入二级页时延后平滑暂停 WebGL 旋转，不抢占推页首帧）
+            // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，坐垫实时联动 55° 开合，切离自动暂停省电）
             VehicleHeroStageView(
                 vehicle: vehicle,
                 preference: appState.artworkPreference(for: vehicle.vinNo),
-                isSpinActive: isTabActive && path.isEmpty
+                isSpinActive: isTabActive && path.isEmpty,
+                seatOpen: vehicle.isSeatClosed == false,
+                reuseScope: "hero"
             )
-            .frame(height: 205)
+            .frame(height: 232)
 
             HomeHeroMetricsFooterView(vehicle: vehicle, path: $path)
         }
