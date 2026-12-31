@@ -551,7 +551,14 @@ private struct MonthHeatDotsView: View {
     let tireFactor: Double
     let onTapDate: (String) -> Void
 
-    var body: some View {
+    private struct MonthGridData {
+        let year: Int
+        let month: Int
+        let weeks: [[Int]]
+        let kmByDate: [String: Double]
+    }
+
+    private func buildGrid() -> MonthGridData {
         let parts = monthDash.split(separator: "-")
         let year = parts.count == 2 ? (Int(parts[0]) ?? 2026) : 2026
         let month = parts.count == 2 ? (Int(parts[1]) ?? 1) : 1
@@ -568,6 +575,11 @@ private struct MonthHeatDotsView: View {
         cells.append(contentsOf: 1...daysInMonth)
         while cells.count % 7 != 0 { cells.append(0) }
         let weeks = stride(from: 0, to: cells.count, by: 7).map { Array(cells[$0..<min($0 + 7, cells.count)]) }
+        return MonthGridData(year: year, month: month, weeks: weeks, kmByDate: kmByDate)
+    }
+
+    var body: some View {
+        let grid = buildGrid()
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
@@ -585,7 +597,7 @@ private struct MonthHeatDotsView: View {
             }
 
             VStack(spacing: 5) {
-                ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
+                ForEach(Array(grid.weeks.enumerated()), id: \.offset) { _, week in
                     HStack(spacing: 5) {
                         ForEach(Array(week.enumerated()), id: \.offset) { _, dayNum in
                             if dayNum == 0 {
@@ -593,8 +605,8 @@ private struct MonthHeatDotsView: View {
                                     .frame(maxWidth: .infinity)
                                     .aspectRatio(1, contentMode: .fit)
                             } else {
-                                let dateStr = String(format: "%04d-%02d-%02d", year, month, dayNum)
-                                let km = kmByDate[dateStr] ?? 0
+                                let dateStr = String(format: "%04d-%02d-%02d", grid.year, grid.month, dayNum)
+                                let km = grid.kmByDate[dateStr] ?? 0
                                 let alpha = RidesHistoryTabView.heatAlpha(forKm: km)
                                 let isFuture = dateStr > todayDash
                                 let fillColor: Color = (alpha > 0 && !isFuture)
