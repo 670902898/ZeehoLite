@@ -613,12 +613,19 @@ final class NativeAppState: ObservableObject {
         let serviceTask = Task<VehicleServiceStatus, Never> {
             await ZeehoCloudClient.shared.fetchVehicleServiceStatus(vin: vin, token: token, userId: userId)
         }
+        let msgTask = Task<[MessageItem], Never> {
+            await ZeehoCloudClient.shared.fetchMessages(kind: 3, page: 1, token: token, userId: userId)
+        }
 
         let detail = await detailTask.value
         let bat = await batteryTask.value
         let tire = await tireTask.value
         let rSum = await rideSummaryTask.value
         let svc = await serviceTask.value
+        let latestVehicleMsgs = await msgTask.value
+        if !latestVehicleMsgs.isEmpty {
+            messages = latestVehicleMsgs
+        }
 
         var merged = vehicle
         if let detail {
@@ -1019,6 +1026,15 @@ final class NativeAppState: ObservableObject {
     }
 
     func showToast(_ text: String) {
+        if text.contains("失败") || text.contains("错误") || text.contains("异常") || text.contains("无法") || text.contains("未发现") || text.contains("过期") {
+            AppleHaptics.error()
+        } else if text.contains("请") || text.contains("提示") || text.contains("确认") {
+            AppleHaptics.warning()
+        } else if text.contains("成功") || text.contains("已") || text.contains("完成") || text.contains("保存") {
+            AppleHaptics.success()
+        } else {
+            AppleHaptics.light()
+        }
         toastMessage = text
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_800_000_000)

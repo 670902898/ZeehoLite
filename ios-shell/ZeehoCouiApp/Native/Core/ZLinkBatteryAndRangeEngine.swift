@@ -640,7 +640,15 @@ final class BatteryAndRangeStore: ObservableObject {
     private func loadPreferencesFromDisk(key: String, vin: String, accountId: String, ownerAccountId: String) -> VehicleBatteryPreferences {
         var loaded = VehicleBatteryPreferences()
         if let data = UserDefaults.standard.data(forKey: prefsPrefix + key),
-           let decoded = try? JSONDecoder().decode(VehicleBatteryPreferences.self, from: data) {
+           var decoded = try? JSONDecoder().decode(VehicleBatteryPreferences.self, from: data) {
+            // 自动自愈旧版本因 ANT 化学体系误判导致的 20S 误写 64V 异常（仅在用户未手动锁定时恢复为 72V 三元锂）
+            if !decoded.userLockedNominalVoltage
+                && decoded.autoSyncedFromBms
+                && decoded.seriesCells == 20
+                && abs(decoded.nominalVoltageV - 64.0) < 0.25 {
+                decoded.nominalVoltageV = 72.0
+                decoded.chemistry = "三元锂"
+            }
             loaded = decoded
         } else {
             // 兼容读取旧版 KMP zeehocoui.ios.battery_spec.v2.* 与 range_pref.v2.*
@@ -689,7 +697,7 @@ final class BatteryAndRangeStore: ObservableObject {
     }
 
     /// 连接蓝牙保护板（如 ANT~BLE24EKCB-3A8L）获取到真实串数与总容量后，初次自动同步并持久化；
-    /// 已同步过的同一块电池或用户手动保存过的额定电压绝不被反复覆写跳变！
+    /// 已同步过的同一块电池或用户手动编辑/保存过的额定电压绝不再被反复覆写跳变！
     func autoOverwriteFromLiveBmsIfNeeded(
         vin: String,
         cellCount: Int,
@@ -710,17 +718,32 @@ final class BatteryAndRangeStore: ObservableObject {
         let signature = "\(cellCount)|\(String(format: "%.1f", roundedAh))"
 
         var cur = preferences(for: key)
-        // 若同一块电池已同步过，绝不再因化学体系推断波动或用户手调电压而反复覆盖！
-        if cur.autoSyncedFromBms && cur.bmsSyncedSignature == signature {
+
+        // 自动修复历史版本误将 20S 三元锂写成 64V 的持久化数据（并立即落盘）
+        let rawStoredWas64V: Bool = {
+            guard let data = UserDefaults.standard.data(forKey: prefsPrefix + key),
+                  let raw = try? JSONDecoder().decode(VehicleBatteryPreferences.self, from: data) else { return false }
+            return !raw.userLockedNominalVoltage && raw.seriesCells == 20 && abs(raw.nominalVoltageV - 64.0) < 0.25
+        }()
+        let needsHeal64V = !cur.userLockedNominalVoltage
+            && cellCount == 20
+            && chemistryName == "三元锂"
+            && (abs(cur.nominalVoltageV - 64.0) < 0.25 || rawStoredWas64V)
+
+        // 若同一块电池已同步过且不需要修复 64V 误判，直接返回，绝不覆写用户额定电压
+        if cur.autoSyncedFromBms && cur.bmsSyncedSignature == signature && !needsHeal64V {
             return
         }
 
         var changed = false
-        if !cur.userLockedNominalVoltage && abs(cur.nominalVoltageV - derivedNominalV) >= 0.2 {
+        if needsHeal64V {
+            cur.nominalVoltageV = 72.0
+            changed = true
+        } else if !cur.userLockedNominalVoltage && !cur.autoSyncedFromBms && abs(cur.nominalVoltageV - derivedNominalV) >= 0.2 {
             cur.nominalVoltageV = derivedNominalV
             changed = true
         }
-        if abs(cur.capacityAh - roundedAh) >= 0.2 {
+        if !cur.userLockedNominalVoltage && abs(cur.capacityAh - roundedAh) >= 0.2 {
             cur.capacityAh = roundedAh
             changed = true
         }
@@ -740,7 +763,7 @@ final class BatteryAndRangeStore: ObservableObject {
         guard changed else { return }
 
         savePreferences(cur, for: key)
-        DiagnosticsStore.log("BMS", "已按保护板初次同步并锁定电池规格：\(cellCount)串(\(chemistryName)) · \(cur.nominalVoltageV)V × \(roundedAh)Ah", level: .ok)
+        DiagnosticsStore.log("BMS", "已按保护板同步并锁定电池规格：\(cellCount)串(\(chemistryName)) · \(cur.nominalVoltageV)V × \(roundedAh)Ah", level: .ok)
     }
 
     private func loadRecordsFromDisk(key: String, vin: String, accountId: String, ownerAccountId: String) -> ([NativeBatteryRecord], Bool) {

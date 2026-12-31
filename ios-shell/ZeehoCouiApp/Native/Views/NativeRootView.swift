@@ -31,6 +31,51 @@ enum NativeRoute: Hashable {
     case diagnosticsLog
 }
 
+/// Apple HIG 标准全局触控反馈引擎（预热 Taptic Engine，严格对齐系统轻/中/硬/选择/通知反馈规范）
+@MainActor
+enum AppleHaptics {
+    private static let lightGen = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumGen = UIImpactFeedbackGenerator(style: .medium)
+    private static let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
+    private static let selectionGen = UISelectionFeedbackGenerator()
+    private static let notificationGen = UINotificationFeedbackGenerator()
+
+    static func light() {
+        lightGen.prepare()
+        lightGen.impactOccurred()
+    }
+
+    static func medium() {
+        mediumGen.prepare()
+        mediumGen.impactOccurred()
+    }
+
+    static func rigid() {
+        rigidGen.prepare()
+        rigidGen.impactOccurred()
+    }
+
+    static func selection() {
+        selectionGen.prepare()
+        selectionGen.selectionChanged()
+    }
+
+    static func success() {
+        notificationGen.prepare()
+        notificationGen.notificationOccurred(.success)
+    }
+
+    static func warning() {
+        notificationGen.prepare()
+        notificationGen.notificationOccurred(.warning)
+    }
+
+    static func error() {
+        notificationGen.prepare()
+        notificationGen.notificationOccurred(.error)
+    }
+}
+
 /// 纯 SwiftUI 根视图：
 /// - 主页面使用 iOS 26/27 官方原生 `TabView` + `.tabBarMinimizeBehavior(.onScrollDown)`（上滑自动收起为原生液态玻璃底栏）；
 /// - 四个 Tab 拆分为独立拥有本地 `@State path` 的宿主子视图，任意页面推页/退页绝不触发其余三个 Tab 重绘；
@@ -61,7 +106,11 @@ struct NativeRootView: View {
             appState.applyAppearanceModeToWindows()
         }
         .onChange(of: appState.appearanceMode) { _, _ in
+            AppleHaptics.selection()
             appState.applyAppearanceModeToWindows()
+        }
+        .onChange(of: selectedTab) { _, _ in
+            AppleHaptics.selection()
         }
         .task {
             await appState.bootstrapIfNeeded()
@@ -82,13 +131,13 @@ struct NativeRootView: View {
                     HomeTabStackHost(isTabActive: selectedTab == 0)
                 }
                 Tab("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill", value: 1) {
-                    RidesTabStackHost()
+                    RidesTabStackHost(isTabActive: selectedTab == 1)
                 }
                 Tab("参数", systemImage: "square.grid.2x2.fill", value: 2) {
-                    ParametersTabStackHost()
+                    ParametersTabStackHost(isTabActive: selectedTab == 2)
                 }
                 Tab("设置", systemImage: "gearshape.fill", value: 3) {
-                    SettingsTabStackHost()
+                    SettingsTabStackHost(isTabActive: selectedTab == 3)
                 }
             }
             .tabBarMinimizeBehavior(.onScrollDown)
@@ -107,15 +156,15 @@ struct NativeRootView: View {
                 .tabItem { Label("车辆", systemImage: "car.fill") }
                 .tag(0)
 
-            RidesTabStackHost()
+            RidesTabStackHost(isTabActive: selectedTab == 1)
                 .tabItem { Label("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill") }
                 .tag(1)
 
-            ParametersTabStackHost()
+            ParametersTabStackHost(isTabActive: selectedTab == 2)
                 .tabItem { Label("参数", systemImage: "square.grid.2x2.fill") }
                 .tag(2)
 
-            SettingsTabStackHost()
+            SettingsTabStackHost(isTabActive: selectedTab == 3)
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
                 .tag(3)
         }
@@ -132,60 +181,91 @@ private struct HomeTabStackHost: View {
     var body: some View {
         NavigationStack(path: $path) {
             HomeTabView(path: $path, isTabActive: isTabActive)
-                .toolbar(.visible, for: .tabBar)
+                .background(TabRootChromeBridge(isSubpageOpen: !path.isEmpty, isTabActive: isTabActive))
                 .navigationDestination(for: NativeRoute.self) { route in
                     NativeRouteDestinationView(route: route, path: $path)
-                        .toolbar(.hidden, for: .tabBar)
+                        .hideTabBarForSubpage()
                         .background(SubpageTabBarTransitionAnchor())
                 }
+        }
+        .onChange(of: path.count) { oldCount, newCount in
+            if newCount > oldCount { AppleHaptics.light() }
+            else if newCount < oldCount { AppleHaptics.selection() }
         }
     }
 }
 
 private struct RidesTabStackHost: View {
+    let isTabActive: Bool
     @State private var path: [NativeRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             RidesHistoryTabView(path: $path, embeddedInTab: true)
-                .toolbar(.visible, for: .tabBar)
+                .background(TabRootChromeBridge(isSubpageOpen: !path.isEmpty, isTabActive: isTabActive))
                 .navigationDestination(for: NativeRoute.self) { route in
                     NativeRouteDestinationView(route: route, path: $path)
-                        .toolbar(.hidden, for: .tabBar)
+                        .hideTabBarForSubpage()
                         .background(SubpageTabBarTransitionAnchor())
                 }
+        }
+        .onChange(of: path.count) { oldCount, newCount in
+            if newCount > oldCount { AppleHaptics.light() }
+            else if newCount < oldCount { AppleHaptics.selection() }
         }
     }
 }
 
 private struct ParametersTabStackHost: View {
+    let isTabActive: Bool
     @State private var path: [NativeRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             ParametersTabView(path: $path)
-                .toolbar(.visible, for: .tabBar)
+                .background(TabRootChromeBridge(isSubpageOpen: !path.isEmpty, isTabActive: isTabActive))
                 .navigationDestination(for: NativeRoute.self) { route in
                     NativeRouteDestinationView(route: route, path: $path)
-                        .toolbar(.hidden, for: .tabBar)
+                        .hideTabBarForSubpage()
                         .background(SubpageTabBarTransitionAnchor())
                 }
+        }
+        .onChange(of: path.count) { oldCount, newCount in
+            if newCount > oldCount { AppleHaptics.light() }
+            else if newCount < oldCount { AppleHaptics.selection() }
         }
     }
 }
 
 private struct SettingsTabStackHost: View {
+    let isTabActive: Bool
     @State private var path: [NativeRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             SettingsTabView(path: $path)
-                .toolbar(.visible, for: .tabBar)
+                .background(TabRootChromeBridge(isSubpageOpen: !path.isEmpty, isTabActive: isTabActive))
                 .navigationDestination(for: NativeRoute.self) { route in
                     NativeRouteDestinationView(route: route, path: $path)
-                        .toolbar(.hidden, for: .tabBar)
+                        .hideTabBarForSubpage()
                         .background(SubpageTabBarTransitionAnchor())
                 }
+        }
+        .onChange(of: path.count) { oldCount, newCount in
+            if newCount > oldCount { AppleHaptics.light() }
+            else if newCount < oldCount { AppleHaptics.selection() }
+        }
+    }
+}
+
+private extension View {
+    /// 二级页统一隐藏底部栏（iOS 18+/26+ 优先使用 toolbarVisibility，向下兼容 iOS 17）
+    @ViewBuilder
+    func hideTabBarForSubpage() -> some View {
+        if #available(iOS 18.0, *) {
+            self.toolbarVisibility(.hidden, for: .tabBar)
+        } else {
+            self.toolbar(.hidden, for: .tabBar)
         }
     }
 }
@@ -231,6 +311,7 @@ private struct NativeWidgetConfirmAlertHost: View {
                 }
                 Button("确认执行") {
                     guard let cmd = appState.pendingWidgetCommand else { return }
+                    AppleHaptics.rigid()
                     appState.pendingWidgetCommand = nil
                     Task {
                         switch cmd {
@@ -322,9 +403,114 @@ private struct NativeRouteDestinationView: View {
     }
 }
 
-/// 一次性将二级页 UIHostingController.hidesBottomBarWhenPushed 设为 true，
-/// 使 UINavigationController 在退栈时由原生过渡协调器平滑滑出底部导航栏；
-/// updateUIViewController 留空，绝不在动画或重绘期间重复遍历控制器树。
+/// 各 Tab 一级主页面专属的 UIKit 导航栏与液态玻璃底栏同步桥：
+/// - 在 iOS 18+/26+/27+ 上通过官方 `UITabBarController.setTabBarHidden(_:animated:)` 随路由栈深度彻底隐藏/恢复整条底栏（含收起后的悬浮圆球）；
+/// - 返回一级页面时同步兜底复位 `navigationBar.overrideUserInterfaceStyle = .unspecified`，杜绝深色二级页退出后顶部导航栏残留黑底；
+/// - 仅在状态真正变化时执行，滚动或常规重绘期间零开销。
+private struct TabRootChromeBridge: UIViewControllerRepresentable {
+    let isSubpageOpen: Bool
+    let isTabActive: Bool
+
+    func makeUIViewController(context: Context) -> BridgeViewController {
+        BridgeViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: BridgeViewController, context: Context) {
+        uiViewController.sync(isSubpageOpen: isSubpageOpen, isTabActive: isTabActive)
+    }
+
+    final class BridgeViewController: UIViewController {
+        private weak var cachedTabBarController: UITabBarController?
+        private weak var cachedNavigationController: UINavigationController?
+        private var lastAppliedHidden: Bool?
+        private var latestSubpageOpen = false
+        private var latestTabActive = false
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            resolveControllers()
+            if latestTabActive {
+                applyTabBarHidden(latestSubpageOpen, animated: false)
+            }
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            resolveControllers()
+            restoreRootNavigationBarIfNeeded()
+            if latestTabActive && !latestSubpageOpen {
+                applyTabBarHidden(false, animated: animated)
+            }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            resolveControllers()
+            restoreRootNavigationBarIfNeeded()
+            if latestTabActive && !latestSubpageOpen {
+                applyTabBarHidden(false, animated: false)
+            }
+        }
+
+        func sync(isSubpageOpen: Bool, isTabActive: Bool) {
+            let becameActive = isTabActive && !latestTabActive
+            let subpageChanged = isSubpageOpen != latestSubpageOpen
+            latestSubpageOpen = isSubpageOpen
+            latestTabActive = isTabActive
+            guard isTabActive else { return }
+            guard subpageChanged || becameActive || lastAppliedHidden != isSubpageOpen else { return }
+            resolveControllers()
+            if !isSubpageOpen {
+                restoreRootNavigationBarIfNeeded()
+            }
+            applyTabBarHidden(isSubpageOpen, animated: subpageChanged)
+        }
+
+        private func resolveControllers() {
+            if cachedTabBarController == nil || cachedNavigationController == nil {
+                var cursor: UIViewController? = self
+                while let vc = cursor {
+                    if cachedNavigationController == nil, let nav = vc.navigationController {
+                        cachedNavigationController = nav
+                    }
+                    if cachedTabBarController == nil, let tbc = vc.tabBarController {
+                        cachedTabBarController = tbc
+                    }
+                    if cachedTabBarController != nil && cachedNavigationController != nil {
+                        break
+                    }
+                    cursor = vc.parent
+                }
+            }
+        }
+
+        private func restoreRootNavigationBarIfNeeded() {
+            guard let nav = cachedNavigationController else { return }
+            if nav.navigationBar.overrideUserInterfaceStyle != .unspecified {
+                nav.navigationBar.overrideUserInterfaceStyle = .unspecified
+            }
+        }
+
+        private func applyTabBarHidden(_ hidden: Bool, animated: Bool) {
+            guard let tbc = cachedTabBarController else { return }
+            lastAppliedHidden = hidden
+            if #available(iOS 18.0, *) {
+                if tbc.isTabBarHidden != hidden {
+                    tbc.setTabBarHidden(hidden, animated: animated)
+                }
+            } else {
+                if tbc.tabBar.isHidden != hidden {
+                    tbc.tabBar.isHidden = hidden
+                }
+            }
+        }
+    }
+}
+
+/// 二级页底部导航栏防残留锚点：
+/// - 配合 `TabRootChromeBridge` 在推页 `viewWillAppear` / `viewDidAppear` 二次确认 `setTabBarHidden(true)`，
+///   彻底杜绝 iOS 26/27 液态玻璃底栏在孪生仪表等顶部不滚动页面重新弹出，或在电池参数等页残留左下角悬浮圆球；
+/// - 侧滑返回取消时保持隐藏，确认退回一级页时平滑滑出；`updateUIViewController` 留空以保持 120Hz 零开销。
 private struct SubpageTabBarTransitionAnchor: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AnchorViewController {
         AnchorViewController()
@@ -333,30 +519,83 @@ private struct SubpageTabBarTransitionAnchor: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {}
 
     final class AnchorViewController: UIViewController {
-        private var didConfigure = false
+        private weak var cachedTabBarController: UITabBarController?
+        private weak var cachedNavController: UINavigationController?
 
         override func willMove(toParent parent: UIViewController?) {
             super.willMove(toParent: parent)
-            configureOnce(candidateParent: parent)
+            resolveControllers(candidateParent: parent)
+            applyHide(animated: false)
         }
 
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            configureOnce(candidateParent: parent)
+            resolveControllers(candidateParent: parent)
+            applyHide(animated: false)
         }
 
-        private func configureOnce(candidateParent: UIViewController?) {
-            guard !didConfigure else { return }
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            resolveControllers(candidateParent: parent)
+            applyHide(animated: animated)
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            resolveControllers(candidateParent: parent)
+            applyHide(animated: false)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if let coordinator = transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                    guard let self, let tbc = self.cachedTabBarController else { return }
+                    if context.isCancelled {
+                        self.setTabBarHidden(true, on: tbc, animated: false)
+                    } else if let nav = self.cachedNavController, nav.viewControllers.count <= 1 {
+                        self.setTabBarHidden(false, on: tbc, animated: true)
+                    }
+                }
+            } else if let nav = cachedNavController, nav.viewControllers.count <= 1, let tbc = cachedTabBarController {
+                setTabBarHidden(false, on: tbc, animated: animated)
+            }
+        }
+
+        private func resolveControllers(candidateParent: UIViewController?) {
             var cursor = candidateParent ?? parent
             while let vc = cursor {
+                if cachedTabBarController == nil, let tbc = vc.tabBarController {
+                    cachedTabBarController = tbc
+                }
                 if let nav = vc.navigationController, nav.viewControllers.first !== vc {
+                    cachedNavController = nav
                     if !vc.hidesBottomBarWhenPushed {
                         vc.hidesBottomBarWhenPushed = true
                     }
-                    didConfigure = true
+                    if cachedTabBarController == nil {
+                        cachedTabBarController = nav.tabBarController
+                    }
                     break
                 }
                 cursor = vc.parent
+            }
+        }
+
+        private func applyHide(animated: Bool) {
+            guard let tbc = cachedTabBarController else { return }
+            setTabBarHidden(true, on: tbc, animated: animated)
+        }
+
+        private func setTabBarHidden(_ hidden: Bool, on tbc: UITabBarController, animated: Bool) {
+            if #available(iOS 18.0, *) {
+                if tbc.isTabBarHidden != hidden {
+                    tbc.setTabBarHidden(hidden, animated: animated)
+                }
+            } else {
+                if tbc.tabBar.isHidden != hidden {
+                    tbc.tabBar.isHidden = hidden
+                }
             }
         }
     }

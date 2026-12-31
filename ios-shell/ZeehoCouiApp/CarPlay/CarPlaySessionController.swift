@@ -13,8 +13,11 @@ final class CarPlaySessionController {
     var onLog: ((String) -> Void)?
     var onPreviewState: ((Bool) -> Void)?
     var onInstrumentVideo: ((Data, VideoCodec, Bool) -> Void)?
+    var onDashboardState: ((Bool, String) -> Void)?
     private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.carplay")
     private let keepAlive = BackgroundKeepAlive()
+    private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
+    private var dashboardCastEnabled = true
     private var listener: NWListener?
     private var connections: [UUID: NWConnection] = [:]
     private var probe: SameDeviceProbe?
@@ -57,6 +60,9 @@ final class CarPlaySessionController {
                 }
             }
         }
+        previewView.onTouches = { [weak self] points in
+            self?.sendLocalTouches(points)
+        }
         previewView.onKeyframeNeeded = { [weak self] reason in
             guard let self else { return }
             self.log(reason)
@@ -80,9 +86,39 @@ final class CarPlaySessionController {
         let codec: VideoCodec = options["codec"] == "h265" ? .h265 : .h264
         let ssid = options["ssid"] ?? ""
         let password = options["password"] ?? ((try? WiFiCredentials.password(for: ssid)) ?? "")
-        let config = ReceiverConfiguration(name: options["name"] ?? "Zeeho CarPlay", address: address, ssid: ssid, password: password, port: UInt16(options["port"] ?? "7000") ?? 7000, width: Int(options["width"] ?? "1280") ?? 1280, height: Int(options["height"] ?? "720") ?? 720, maxFPS: Int(options["fps"] ?? "60") ?? 60, videoCodec: codec, wifiChannel: UInt8(options["channel"] ?? "36") ?? 36, audioEnabled: options["audio"] != "false", browserAudio: false, externalMapEnabled: false, usesLocalIOS16Compatibility: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17, widthPhysicalMM: 200, rightHandDrive: false, viewArea: .full, deviceID: options["deviceID"] ?? ReceiverConfiguration.persistentDeviceID())
+        let castToDashboard = options["castToDashboard"] != "false"
+        dashboardCastEnabled = castToDashboard
+        let width = Int(options["width"] ?? "1024") ?? 1024
+        let height = Int(options["height"] ?? "600") ?? 600
+        let config = ReceiverConfiguration(name: options["name"] ?? "Zeeho CarPlay", address: address, ssid: ssid, password: password, port: UInt16(options["port"] ?? "7000") ?? 7000, width: width, height: height, maxFPS: Int(options["fps"] ?? "60") ?? 60, videoCodec: codec, wifiChannel: UInt8(options["channel"] ?? "36") ?? 36, audioEnabled: options["audio"] != "false", browserAudio: false, externalMapEnabled: false, usesLocalIOS16Compatibility: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17, widthPhysicalMM: 200, rightHandDrive: false, viewArea: .full, deviceID: options["deviceID"] ?? ReceiverConfiguration.persistentDeviceID())
         keepAlive.onLog = { [weak self] in self?.log($0) }
         _ = keepAlive.start()
+        if castToDashboard {
+            let targetIP = options["targetIP"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ZeehoCarPlayInstrumentBridge.shared.start(
+                width: width,
+                height: height,
+                targetIPOverride: (targetIP?.isEmpty == false) ? targetIP : nil,
+                onLog: { [weak self] msg in self?.log(msg) },
+                onConnectionState: { [weak self] linked, detail in
+                    DispatchQueue.main.async {
+                        self?.onDashboardState?(linked, detail)
+                    }
+                },
+                onKeyframeRequested: { [weak self] in
+                    self?.requestKeyFrame()
+                },
+                onControl: { [weak self] control in
+                    self?.press(control)
+                }
+            )
+            if codec == .h265 {
+                log("提示：极核仪表硬件解码仅支持 H.264，建议将编码切回 H.264 以便仪表同步显示")
+            }
+        } else {
+            ZeehoCarPlayInstrumentBridge.shared.stop()
+            onDashboardState?(false, "仅本机预览（未开启极核仪表投屏）")
+        }
         queue.async { [weak self] in self?.begin(configuration: config, identity: identity) }
         return true
     }
@@ -145,8 +181,69 @@ final class CarPlaySessionController {
         switch action {
         case "stop": return stop()
         case "keyframe": requestKeyFrame(); return true
-        default: return false
+        default:
+            if let control = CarPlayControl(rawValue: action) {
+                press(control)
+                return true
+            }
+            return false
         }
+    }
+
+    /// 发送 CarPlay HID 控制键（车把物理按键与界面快捷按钮均走此通道）
+    func press(_ control: CarPlayControl) {
+        queue.async { [weak self] in
+            guard let self, let media = self.sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else {
+                self?.log("CarPlay 事件通道未就绪，暂无法执行「\(control.title)」")
+                return
+            }
+            let knobUp = CarPlayInfo.knobReport()
+            switch control {
+            case .home:
+                media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(home: true), release: knobUp)
+            case .back:
+                media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(back: true), release: knobUp)
+            case .select:
+                media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(select: true), release: knobUp)
+            case .knobPrevious:
+                media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: -1), release: knobUp)
+            case .knobNext:
+                media.pressHID(CarPlayInfo.HID.knob, CarPlayInfo.knobReport(wheel: 1), release: knobUp)
+            case .previous:
+                media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.previous.rawValue]), release: Data([0]))
+            case .playPause:
+                media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.playPause.rawValue]), release: Data([0]))
+            case .next:
+                media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.next.rawValue]), release: Data([0]))
+            case .siri:
+                media.requestSiri()
+            case .hookSwitch:
+                media.pressHID(CarPlayInfo.HID.telephony, Data([CarPlayInfo.TelephonyKey.hookSwitch.rawValue]), release: Data([0]))
+            }
+        }
+    }
+
+    /// 将 H264Surface 本机多点触控/滑动坐标映射为 CarPlay HID 触控报告（0…width, 0…height）
+    private func sendLocalTouches(_ points: [TouchPoint]) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let width = max(1, self.config?.width ?? 1024)
+            let height = max(1, self.config?.height ?? 600)
+            let slots = self.touchSlots.update(source: "local", points: points)
+            guard !slots.isEmpty,
+                  let media = self.sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else { return }
+            let contacts: [CarPlayInfo.TouchContact] = slots.map { item in
+                let px = UInt16(min(max(Int((item.x * Double(width)).rounded()), 0), width))
+                let py = UInt16(min(max(Int((item.y * Double(height)).rounded()), 0), height))
+                return CarPlayInfo.TouchContact(slot: item.slot, x: px, y: py, down: item.down)
+            }
+            media.touch(contacts)
+        }
+    }
+
+    func updateHandlebarKeyMap(_ keyMap: ZeehoHandlebarKeyMap) {
+        keyMap.save()
+        ZeehoCarPlayInstrumentBridge.shared.updateKeyMap(keyMap)
     }
 
     private func requestKeyFrame() { queue.async { [weak self] in self?.sessions.values.forEach { _ = $0.media?.requestKeyFrame() } } }
@@ -319,11 +416,14 @@ final class CarPlaySessionController {
     }
 
     private func deliverVideo(_ data: Data, codec: VideoCodec, generation: UUID) {
+        let randomAccess = (try? AnnexB.units(in: data).contains(where: codec.isRandomAccess)) ?? false
+        if dashboardCastEnabled && codec == .h264 {
+            ZeehoCarPlayInstrumentBridge.shared.enqueueH264(accessUnit: data, isKeyFrame: randomAccess)
+        }
         let consume = { [weak self] in
             guard let self, self.isCurrent(generation) else { return }
             do { try self.previewView.enqueue(accessUnit: data, codec: codec) }
             catch { self.log("本机预览无法加载视频帧：\(error.localizedDescription)") }
-            let randomAccess = (try? AnnexB.units(in: data).contains(where: codec.isRandomAccess)) ?? false
             self.onInstrumentVideo?(data, codec, randomAccess)
         }
         if Thread.isMainThread { consume() } else { DispatchQueue.main.async(execute: consume) }
@@ -331,6 +431,8 @@ final class CarPlaySessionController {
     @discardableResult
     private func stopOnQueue(emitIdle: Bool = true, generation token: UUID? = nil) -> UUID {
         let stoppedGeneration = token ?? advanceGeneration()
+        touchSlots.reset()
+        ZeehoCarPlayInstrumentBridge.shared.stop()
         probe?.stop()
         probe = nil
         listener?.cancel()
@@ -347,6 +449,7 @@ final class CarPlaySessionController {
             guard let self, self.isCurrent(stoppedGeneration) else { return }
             self.previewView.reset()
             self.onPreviewState?(false)
+            self.onDashboardState?(false, "未连接极核仪表")
             if emitIdle { self.setPhase(.idle, "已停止", generation: stoppedGeneration) }
         }
         return stoppedGeneration

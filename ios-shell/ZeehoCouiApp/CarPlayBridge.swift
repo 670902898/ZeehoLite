@@ -12,6 +12,7 @@ final class NativeCarPlayDelegate: NSObject, IosCarPlayDelegate {
     var onState: ((String, String) -> Void)?
     var onLog: ((String) -> Void)?
     var onPreviewState: ((String) -> Void)?
+    var onDashboardState: ((Bool, String) -> Void)?
 
     private override init() {
         super.init()
@@ -23,6 +24,9 @@ final class NativeCarPlayDelegate: NSObject, IosCarPlayDelegate {
         }
         controller.onPreviewState = { [weak self] ready in
             self?.onPreviewState?(ready ? "true" : "false")
+        }
+        controller.onDashboardState = { [weak self] linked, detail in
+            self?.onDashboardState?(linked, detail)
         }
     }
 
@@ -39,6 +43,18 @@ final class NativeCarPlayDelegate: NSObject, IosCarPlayDelegate {
     @discardableResult
     func action(action: String) -> Bool {
         controller.action(action)
+    }
+
+    func press(_ control: CarPlayControl) {
+        controller.press(control)
+    }
+
+    func updateHandlebarKeyMap(_ keyMap: ZeehoHandlebarKeyMap) {
+        controller.updateHandlebarKeyMap(keyMap)
+    }
+
+    var isDashboardLinked: Bool {
+        ZeehoCarPlayInstrumentBridge.shared.isVehicleConnected
     }
 
     func wifiPassword(ssid: String) -> String {

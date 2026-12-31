@@ -70,9 +70,13 @@ struct RidesHistoryTabView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("行程")
         .navigationBarTitleDisplayMode(embeddedInTab ? .large : .inline)
+        .onChange(of: periodMode) { _, _ in
+            AppleHaptics.selection()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    AppleHaptics.light()
                     Task { await refreshCurrentPeriod() }
                 } label: {
                     if isReloadingMonth || appState.isLoadingYearRides {

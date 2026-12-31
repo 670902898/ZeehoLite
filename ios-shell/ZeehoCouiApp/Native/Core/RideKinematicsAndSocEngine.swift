@@ -1301,7 +1301,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         if let plan = activePlan {
             payload["destination"] = ["lat": plan.destinationCoordinate.latitude, "lon": plan.destinationCoordinate.longitude]
-            payload["route"] = plan.fullPolyline.map { ["lat": $0.latitude, "lon": $0.longitude] }
+            payload["route"] = Self.downsamplePolylineForCast(plan.fullPolyline).map { ["lat": $0.latitude, "lon": $0.longitude] }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else { return false }
@@ -1334,7 +1334,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         if includeRoute, let plan = activePlan {
             payload["destination"] = ["lat": plan.destinationCoordinate.latitude, "lon": plan.destinationCoordinate.longitude]
-            payload["route"] = plan.fullPolyline.map { ["lat": $0.latitude, "lon": $0.longitude] }
+            payload["route"] = Self.downsamplePolylineForCast(plan.fullPolyline).map { ["lat": $0.latitude, "lon": $0.longitude] }
         }
 
         if let data = try? JSONSerialization.data(withJSONObject: payload),
@@ -1494,6 +1494,19 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         if let n = raw as? NSNumber { return n.intValue }
         if let s = raw as? String { return Int(s) ?? Int(Double(s) ?? -1) }
         return nil
+    }
+
+    /// 对超长导航路线做等距抽稀（上限 480 点），确保离屏矢量推流 JSON 序列化与 CoreGraphics 绘制极速且内存平稳
+    private static func downsamplePolylineForCast(_ coords: [CLLocationCoordinate2D], maxCount: Int = 480) -> [CLLocationCoordinate2D] {
+        guard coords.count > maxCount, maxCount >= 2 else { return coords }
+        var out: [CLLocationCoordinate2D] = []
+        out.reserveCapacity(maxCount)
+        let step = Double(coords.count - 1) / Double(maxCount - 1)
+        for i in 0..<maxCount {
+            let idx = min(coords.count - 1, Int((Double(i) * step).rounded()))
+            out.append(coords[idx])
+        }
+        return out
     }
 
     private static func parseAmapPolyline(_ raw: String) -> [CLLocationCoordinate2D] {

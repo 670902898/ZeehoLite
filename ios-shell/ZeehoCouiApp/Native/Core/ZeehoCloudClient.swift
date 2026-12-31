@@ -1624,26 +1624,99 @@ final class ZeehoCloudClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - 6. 消息通知（含单条已读/删除）、完整 OTA 与历史、每日签到/盲盒/任务/成长等级
+    // MARK: - 6. 消息通知（1:1 对齐原版 0.26.8 messageVOList / extra / messageKind 1=系统 2=互动 3=车辆 4=交易 / unread 语义）
 
-    func fetchMessages(kind: Int = 3, token: String, userId: String) async -> [MessageItem] {
-        guard !userId.isEmpty,
-              let res = try? await sendApp(
-                  method: "GET",
-                  path: "/v1.0/mine/cfmotoservermine/app/Message/list_v2",
-                  query: ["messageKind": "\(kind)", "page": "1", "pageSize": "30", "userId": userId],
-                  body: nil,
-                  token: token,
-                  userId: userId
-              ) else { return [] }
-        return Self.unwrapRowArray(res["data"]).enumerated().map { idx, row in
-            let id = JSONValue.string(row["messageId"] ?? row["id"]) ?? "msg-\(idx)"
-            let title = JSONValue.string(row["title"] ?? row["messageTitle"]) ?? "车辆消息"
-            let content = JSONValue.string(row["content"] ?? row["messageContent"] ?? row["describe"]) ?? ""
-            let time = JSONValue.string(row["createTime"] ?? row["sendTime"]) ?? ""
-            let read = JSONValue.int(row["readStatus"] ?? row["isRead"] ?? row["unread"]) == 1
-            let cat = JSONValue.string(row["typeName"] ?? row["category"]) ?? "车况提醒"
-            return MessageItem(id: id, title: title, content: content, timeText: time, isRead: read, category: cat)
+    func fetchMessages(kind: Int = 3, page: Int = 1, token: String, userId: String) async -> [MessageItem] {
+        guard !userId.isEmpty else { return [] }
+        do {
+            let res = try await sendApp(
+                method: "GET",
+                path: "/v1.0/mine/cfmotoservermine/app/Message/list_v2",
+                query: [
+                    "messageKind": "\(kind)",
+                    "page": "\(max(1, page))",
+                    "pageSize": "20",
+                    "userId": userId,
+                ],
+                body: nil,
+                token: token,
+                userId: userId
+            )
+            let code = JSONValue.string(res["code"]) ?? ""
+            if !code.isEmpty && code != "10000" && code != "200" && code != "0" {
+                let errMsg = JSONValue.string(res["message"] ?? res["msg"]) ?? code
+                DiagnosticsStore.log("MSG", "拉取消息(kind=\(kind), page=\(page))异常：\(errMsg)", level: .warn)
+            }
+            let rows: [[String: Any]] = {
+                if let dict = res["data"] as? [String: Any],
+                   let voList = dict["messageVOList"] as? [[String: Any]] {
+                    return voList
+                }
+                return Self.unwrapRowArray(res["data"])
+            }()
+            let catFallback: String = {
+                switch kind {
+                case 3: return "车辆消息"
+                case 1: return "系统通知"
+                case 2: return "社区互动"
+                case 4: return "交易消息"
+                default: return "消息通知"
+                }
+            }()
+            return rows.enumerated().map { idx, row in
+                let id = JSONValue.string(row["messageId"] ?? row["id"] ?? row["msgId"]) ?? "msg-\(kind)-\(page)-\(idx)"
+                // extra 可能是 JSON 对象或序列化后的 JSON 字符串（对齐 CouiMessageChannel.kt）
+                let extraDict: [String: Any] = {
+                    if let d = row["extra"] as? [String: Any] { return d }
+                    if let s = row["extra"] as? String,
+                       let data = s.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        return parsed
+                    }
+                    return [:]
+                }()
+                let rawTitle = JSONValue.string(row["title"] ?? row["msgTitle"] ?? row["messageTitle"] ?? row["content"]) ?? catFallback
+                let rawBody = JSONValue.string(
+                    extraDict["detail"] ?? extraDict["content"] ?? extraDict["messageInfo"] ?? extraDict["comment"] ?? extraDict["topicContent"]
+                        ?? row["detail"] ?? row["content"] ?? row["msgContent"] ?? row["messageContent"] ?? row["body"] ?? row["describe"]
+                ) ?? ""
+                let displayBody = (rawBody == rawTitle) ? "" : rawBody
+
+                let timeStr: String = {
+                    let rawVal = row["time"] ?? row["timeShort"] ?? row["messageTime"] ?? row["createDate"] ?? row["createTime"] ?? row["sendTime"]
+                    if let num = JSONValue.double(rawVal), num > 1_000_000_000 {
+                        let sec = num > 1e12 ? (num / 1000.0) : num
+                        return Self.formatDate(Date(timeIntervalSince1970: sec), "yyyy-MM-dd HH:mm")
+                    }
+                    return JSONValue.string(rawVal) ?? ""
+                }()
+
+                // 原版 0.26.8 list_v2 约定：unread 整数字段 0=未读、1=已读；布尔字段 unread==true 表示未读
+                let isRead: Bool = {
+                    if let unreadRaw = row["unread"] {
+                        if let b = unreadRaw as? Bool { return !b }
+                        if let i = JSONValue.int(unreadRaw) { return i != 0 }
+                    }
+                    if let rs = JSONValue.int(row["readStatus"] ?? row["isRead"] ?? row["readFlag"]) {
+                        return rs != 0
+                    }
+                    if let b = JSONValue.bool(row["isRead"]) { return b }
+                    return false
+                }()
+
+                let cat = JSONValue.string(row["typeName"] ?? row["category"] ?? extraDict["vinNo"]) ?? catFallback
+                return MessageItem(
+                    id: id,
+                    title: rawTitle,
+                    content: displayBody,
+                    timeText: timeStr,
+                    isRead: isRead,
+                    category: cat
+                )
+            }
+        } catch {
+            DiagnosticsStore.log("MSG", "拉取消息(kind=\(kind))请求失败：\(error.localizedDescription)", level: .warn)
+            return []
         }
     }
 
@@ -2324,7 +2397,8 @@ final class ZeehoCloudClient: @unchecked Sendable {
     static func unwrapRowArray(_ raw: Any?) -> [[String: Any]] {
         if let arr = raw as? [[String: Any]] { return arr }
         if let dict = raw as? [String: Any] {
-            return (dict["list"] as? [[String: Any]])
+            return (dict["messageVOList"] as? [[String: Any]])
+                ?? (dict["list"] as? [[String: Any]])
                 ?? (dict["records"] as? [[String: Any]])
                 ?? (dict["rows"] as? [[String: Any]])
                 ?? (dict["dayList"] as? [[String: Any]])

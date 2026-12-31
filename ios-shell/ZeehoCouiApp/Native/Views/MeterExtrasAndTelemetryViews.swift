@@ -900,7 +900,6 @@ struct VehicleLocationFullMapView: View {
     @State private var focus: CameraFocus = .vehicle
     @State private var useSatellite = false
     @State private var currentSpanDelta: Double = 0.008
-    @State private var showNavSheet = false
     @State private var isRefreshingLoc = false
     @State private var isMapMounted = false
     @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
@@ -1042,8 +1041,18 @@ struct VehicleLocationFullMapView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button {
-                        showNavSheet = true
+                    Menu {
+                        if let vc = vehicleCoordinate {
+                            let destName = appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置"
+                            ForEach(installedMapApps) { app in
+                                Button {
+                                    AppleHaptics.light()
+                                    InstalledMapNavigator.openNavigation(appId: app.id, coordinate: vc, destinationName: destName)
+                                } label: {
+                                    Label(app.title, systemImage: app.icon)
+                                }
+                            }
+                        }
                     } label: {
                         Label("导航到车辆位置", systemImage: "arrow.triangle.turn.up.right.circle.fill")
                             .font(.subheadline.weight(.semibold))
@@ -1053,6 +1062,7 @@ struct VehicleLocationFullMapView: View {
                     .disabled(vehicleCoordinate == nil)
 
                     Button {
+                        AppleHaptics.light()
                         Task {
                             isRefreshingLoc = true
                             await appState.refreshCurrentVehicleDetail(silent: false)
@@ -1094,21 +1104,13 @@ struct VehicleLocationFullMapView: View {
         .onChange(of: cameraTriggerKey) { _, _ in
             recenterCamera(animated: true)
         }
-        .confirmationDialog("选择已安装的导航应用", isPresented: $showNavSheet, titleVisibility: .visible) {
-            if let vc = vehicleCoordinate {
-                let destName = appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置"
-                ForEach(installedMapApps) { app in
-                    Button(app.title) {
-                        InstalledMapNavigator.openNavigation(appId: app.id, coordinate: vc, destinationName: destName)
-                    }
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
     }
 
     private func mapToolButton(icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            AppleHaptics.light()
+            action()
+        } label: {
             Image(systemName: icon)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Color.primary)

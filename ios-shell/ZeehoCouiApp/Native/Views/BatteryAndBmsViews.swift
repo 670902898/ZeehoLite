@@ -463,6 +463,7 @@ struct BatteryParametersAndLedgerView: View {
     @State private var cellsText = "20"
     @State private var customRangeText = "120"
     @State private var showClearConfirm = false
+    @State private var hasLoaded = false
 
     var body: some View {
         let est = appState.currentRangeEstimate
@@ -482,7 +483,11 @@ struct BatteryParametersAndLedgerView: View {
                                 .foregroundStyle(Color.secondary)
                         }
                         Spacer()
-                        Text(draft.autoSyncedFromBms ? "BMS 已自动校准" : "额定能量")
+                        Text(
+                            draft.userLockedNominalVoltage
+                                ? (draft.autoSyncedFromBms ? "BMS 已同步 · 电压锁定" : "额定电压已锁定")
+                                : (draft.autoSyncedFromBms ? "BMS 已自动校准" : "额定能量")
+                        )
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -687,10 +692,59 @@ struct BatteryParametersAndLedgerView: View {
         .onAppear {
             loadFromStore()
         }
-        .onChange(of: draft.rangeMode) { _, _ in saveImmediately() }
-        .onChange(of: draft.dualBatteryDisplay) { _, _ in saveImmediately() }
-        .onChange(of: draft.chargeCorrectionEnabled) { _, _ in saveImmediately() }
-        .onChange(of: draft.chargeTimeScale) { _, _ in saveImmediately() }
+        .onChange(of: voltageText) { _, newValue in
+            guard hasLoaded else { return }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let v = Double(trimmed), (12.0...200.0).contains(v),
+                  abs(v - draft.nominalVoltageV) >= 0.05 else { return }
+            draft.nominalVoltageV = v
+            draft.userLockedNominalVoltage = true
+            saveImmediately()
+        }
+        .onChange(of: capacityText) { _, newValue in
+            guard hasLoaded else { return }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let ah = Double(trimmed), (5.0...400.0).contains(ah),
+                  abs(ah - draft.capacityAh) >= 0.05 else { return }
+            draft.capacityAh = ah
+            saveImmediately()
+        }
+        .onChange(of: cellsText) { _, newValue in
+            guard hasLoaded else { return }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let c = Int(trimmed), (1...40).contains(c),
+                  c != draft.seriesCells else { return }
+            draft.seriesCells = c
+            saveImmediately()
+        }
+        .onChange(of: customRangeText) { _, newValue in
+            guard hasLoaded else { return }
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let cr = Double(trimmed), (15.0...500.0).contains(cr),
+                  abs(cr - draft.customFullRangeKm) >= 0.05 else { return }
+            draft.customFullRangeKm = cr
+            saveImmediately()
+        }
+        .onChange(of: draft.rangeMode) { _, _ in
+            guard hasLoaded else { return }
+            AppleHaptics.selection()
+            saveImmediately()
+        }
+        .onChange(of: draft.dualBatteryDisplay) { _, _ in
+            guard hasLoaded else { return }
+            AppleHaptics.light()
+            saveImmediately()
+        }
+        .onChange(of: draft.chargeCorrectionEnabled) { _, _ in
+            guard hasLoaded else { return }
+            AppleHaptics.light()
+            saveImmediately()
+        }
+        .onChange(of: draft.chargeTimeScale) { _, _ in
+            guard hasLoaded else { return }
+            AppleHaptics.selection()
+            saveImmediately()
+        }
         .alert("确认清空电池参数？", isPresented: $showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("清空并恢复默认", role: .destructive) {
@@ -715,30 +769,44 @@ struct BatteryParametersAndLedgerView: View {
     }
 
     private func loadFromStore() {
+        hasLoaded = false
         let p = appState.currentBatteryPrefs
         draft = p
         voltageText = String(format: p.nominalVoltageV.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", p.nominalVoltageV)
         capacityText = String(format: p.capacityAh.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.1f", p.capacityAh)
         cellsText = p.seriesCells.map(String.init) ?? ""
         customRangeText = String(format: "%.0f", p.customFullRangeKm)
+        DispatchQueue.main.async {
+            hasLoaded = true
+        }
     }
 
     private func applyTextInputsAndSave(vin: String) {
         guard !vin.isEmpty else { return }
-        if let v = Double(voltageText), (12.0...200.0).contains(v) {
+        AppleHaptics.medium()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if let v = Double(voltageText.trimmingCharacters(in: .whitespacesAndNewlines)), (12.0...200.0).contains(v) {
             draft.nominalVoltageV = v
             draft.userLockedNominalVoltage = true
         }
-        if let ah = Double(capacityText), (5.0...400.0).contains(ah) { draft.capacityAh = ah }
-        if let c = Int(cellsText), (1...40).contains(c) { draft.seriesCells = c }
-        if let cr = Double(customRangeText), (15.0...500.0).contains(cr) { draft.customFullRangeKm = cr }
+        if let ah = Double(capacityText.trimmingCharacters(in: .whitespacesAndNewlines)), (5.0...400.0).contains(ah) {
+            draft.capacityAh = ah
+        }
+        if let c = Int(cellsText.trimmingCharacters(in: .whitespacesAndNewlines)), (1...40).contains(c) {
+            draft.seriesCells = c
+        }
+        if let cr = Double(customRangeText.trimmingCharacters(in: .whitespacesAndNewlines)), (15.0...500.0).contains(cr) {
+            draft.customFullRangeKm = cr
+        }
         saveImmediately()
-        appState.showToast("电池参数已保存锁定，不会被蓝牙自动改写")
+        appState.showToast("电池参数已保存并锁定，不会被蓝牙改写")
     }
 
     private func saveImmediately() {
         guard let v = appState.selectedVehicle else { return }
-        if let cr = Double(customRangeText), (15.0...500.0).contains(cr) { draft.customFullRangeKm = cr }
+        if let cr = Double(customRangeText.trimmingCharacters(in: .whitespacesAndNewlines)), (15.0...500.0).contains(cr) {
+            draft.customFullRangeKm = cr
+        }
         batteryStore.savePreferences(draft, for: v.vinNo, currentEstimate: appState.currentRangeEstimate)
         appState.recomputeDerivedMetrics()
         appState.synchronizeWidgetsAndLiveActivity()

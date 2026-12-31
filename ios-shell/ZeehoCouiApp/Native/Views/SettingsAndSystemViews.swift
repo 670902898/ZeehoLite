@@ -79,6 +79,8 @@ struct SettingsTabView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("设置")
+        .toolbarColorScheme(appState.appearanceMode.colorScheme, for: .navigationBar)
+        .toolbarBackground(.automatic, for: .navigationBar)
     }
 
     private var accountSummaryContent: some View {
@@ -1147,57 +1149,93 @@ struct PointsAndSignInView: View {
     }
 }
 
-// MARK: - 5. 消息通知中心页（支持 4 分类切换、点击单条已读、滑动删除、全部已读与清空）
+// MARK: - 5. 消息通知中心页（1:1 对齐原版 0.26.8 官方 4 分类：3=车辆 / 1=系统 / 2=互动 / 4=交易 + 分页加载 + 单条已读与滑动删除）
 
 struct MessageCenterView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @State private var selectedKind = 3 // 1=互动 2=系统 3=车辆提醒 4=活动
+    @State private var selectedKind = 3 // 3=车辆, 1=系统, 2=互动, 4=交易（严格对齐官方 list_v2 messageKind）
+    @State private var rows: [MessageItem] = []
+    @State private var currentPage = 1
+    @State private var canLoadMore = false
     @State private var isLoading = true
 
     var body: some View {
         List {
             Section {
                 Picker("消息类型", selection: $selectedKind) {
-                    Text("车辆提醒").tag(3)
-                    Text("系统通知").tag(2)
-                    Text("社区互动").tag(1)
-                    Text("活动推送").tag(4)
+                    Text("车辆").tag(3)
+                    Text("系统").tag(1)
+                    Text("互动").tag(2)
+                    Text("交易").tag(4)
                 }
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             }
 
-            if isLoading && appState.messages.isEmpty {
+            if isLoading && rows.isEmpty {
                 ProgressView("正在同步消息…")
-            } else if appState.messages.isEmpty {
-                ContentUnavailableView("该分类暂无消息", systemImage: "bell.slash")
+            } else if rows.isEmpty {
+                ContentUnavailableView("该分类暂无消息", systemImage: "bell.slash", description: Text("可下拉刷新重新拉取极核云端通知。"))
             } else {
-                ForEach(appState.messages) { msg in
+                ForEach(rows) { msg in
                     Button {
+                        AppleHaptics.light()
                         markOneRead(msg)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                            HStack(alignment: .top, spacing: 6) {
                                 if !msg.isRead {
-                                    Circle().fill(Color.red).frame(width: 7, height: 7)
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 7, height: 7)
+                                        .padding(.top, 5)
                                 }
-                                Text(msg.title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
-                                Spacer()
-                                Text(msg.timeText).font(.caption2).foregroundStyle(Color.secondary)
+                                Text(msg.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                Spacer(minLength: 6)
+                                Text(msg.timeText)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Color.secondary)
                             }
-                            Text(msg.content).font(.footnote).foregroundStyle(Color.secondary)
+                            if !msg.content.isEmpty {
+                                Text(msg.content)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.secondary)
+                            }
                         }
                         .padding(.vertical, 4)
                     }
                     .buttonStyle(.plain)
                     .swipeActions {
                         Button(role: .destructive) {
+                            AppleHaptics.medium()
                             deleteOne(msg)
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
                     }
+                }
+
+                if canLoadMore {
+                    Button {
+                        AppleHaptics.light()
+                        Task { await loadNextPage() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isLoading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("加载更多历史消息")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isLoading)
                 }
             }
         }
@@ -1206,24 +1244,34 @@ struct MessageCenterView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu("操作") {
                     Button("全部标为已读") {
+                        AppleHaptics.medium()
                         guard let acc = appState.activeAccount else { return }
                         Task {
                             await ZeehoCloudClient.shared.markAllMessagesRead(kind: selectedKind, token: acc.token, userId: acc.userId)
                             await reload()
+                            appState.showToast("当前分类已全部标为已读")
                         }
                     }
                     Button("清空当前分类消息", role: .destructive) {
+                        AppleHaptics.rigid()
                         guard let acc = appState.activeAccount else { return }
                         Task {
                             await ZeehoCloudClient.shared.deleteAllMessages(kind: selectedKind, token: acc.token, userId: acc.userId)
                             await reload()
+                            appState.showToast("当前分类消息已清空")
                         }
                     }
                 }
             }
         }
+        .onChange(of: selectedKind) { _, _ in
+            AppleHaptics.selection()
+        }
         .task(id: selectedKind) { await reload() }
-        .refreshable { await reload() }
+        .refreshable {
+            AppleHaptics.light()
+            await reload()
+        }
     }
 
     private func reload() async {
@@ -1231,24 +1279,58 @@ struct MessageCenterView: View {
             isLoading = false
             return
         }
+        if selectedKind == 3 && rows.isEmpty && !appState.messages.isEmpty {
+            rows = appState.messages
+        }
         isLoading = true
-        appState.messages = await ZeehoCloudClient.shared.fetchMessages(kind: selectedKind, token: acc.token, userId: acc.userId)
+        currentPage = 1
+        let fetched = await ZeehoCloudClient.shared.fetchMessages(kind: selectedKind, page: 1, token: acc.token, userId: acc.userId)
+        rows = fetched
+        canLoadMore = fetched.count >= 20
+        if selectedKind == 3 {
+            appState.messages = fetched
+        }
+        isLoading = false
+    }
+
+    private func loadNextPage() async {
+        guard let acc = appState.activeAccount, !isLoading else { return }
+        isLoading = true
+        let next = currentPage + 1
+        let more = await ZeehoCloudClient.shared.fetchMessages(kind: selectedKind, page: next, token: acc.token, userId: acc.userId)
+        let existingIds = Set(rows.map(\.id))
+        let fresh = more.filter { !existingIds.contains($0.id) }
+        if !fresh.isEmpty {
+            rows.append(contentsOf: fresh)
+            currentPage = next
+            canLoadMore = more.count >= 20
+        } else {
+            canLoadMore = false
+        }
         isLoading = false
     }
 
     private func markOneRead(_ msg: MessageItem) {
         guard !msg.isRead, let acc = appState.activeAccount else { return }
+        if let idx = rows.firstIndex(where: { $0.id == msg.id }) {
+            rows[idx].isRead = true
+        }
+        if selectedKind == 3 {
+            appState.messages = rows
+        }
         Task {
             await ZeehoCloudClient.shared.markMessageRead(messageId: msg.id, kind: selectedKind, token: acc.token, userId: acc.userId)
-            await reload()
         }
     }
 
     private func deleteOne(_ msg: MessageItem) {
         guard let acc = appState.activeAccount else { return }
+        rows.removeAll { $0.id == msg.id }
+        if selectedKind == 3 {
+            appState.messages = rows
+        }
         Task {
             await ZeehoCloudClient.shared.deleteMessage(messageId: msg.id, kind: selectedKind, token: acc.token, userId: acc.userId)
-            await reload()
         }
     }
 }

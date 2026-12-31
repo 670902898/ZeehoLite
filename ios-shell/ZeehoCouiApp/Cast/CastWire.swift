@@ -6,6 +6,8 @@ public enum CastWire {
     public static let portData = 10920
     public static let portMedia = 10921
     public static let portControl = 10922
+    public static let portIosData = 10710
+    public static let portIosMedia = 10711
     public static let portStatus = 10930
     public static let fallbackGoIP = "192.168.0.1"
 
@@ -35,8 +37,10 @@ public enum CastWire {
     public static let msgMirrorControl: Int32 = 0x00020590
     public static let msgClientInfoRequest: Int32 = 0x00010010
     public static let msgClientInfo: Int32 = 0x00010011
+    public static let msgButtonEvent: Int32 = 0x00010350
     public static let msgSerialCheck: Int32 = 0x000103E0
     public static let msgSerialAck: Int32 = 0x000103E1
+    public static let msgSwitchFront: Int32 = 0x00010490
     public static let msgSerialResult: Int32 = 0x000201C0
     public static let msgQuerySpeed: Int32 = 0x00010690
     public static let msgRunningLog: Int32 = 0x00010780
@@ -50,6 +54,7 @@ public enum CastWire {
 
     public static let cmdConfigure = 16
     public static let cmdConfigureAck = 17
+    public static let cmdScreenEvent = 32
     public static let cmdHeartbeatA = 48
     public static let cmdHeartbeatAReply = 49
     public static let cmdHeartbeatB = 64
@@ -113,9 +118,13 @@ public enum CastWire {
         public let encoder: Int32
         public let bitrate: Int32
         public let extended: Bool
+        public init(width: Int, height: Int, fps: Int32, encoder: Int32, bitrate: Int32, extended: Bool) {
+            self.width = width; self.height = height; self.fps = fps; self.encoder = encoder; self.bitrate = bitrate; self.extended = extended
+        }
         public var supportsEnhancedPerformance: Bool { encoder == Int32(codecAVC) && fps == 60 && bitrate == 3 * Int32(defaultBitrate) }
 
-        public static func parse(_ body: Data) throws -> CaptureConfig {
+        public static func parse(_ rawBody: Data) throws -> CaptureConfig {
+            let body = rawBody.startIndex == 0 ? rawBody : Data(rawBody)
             guard body.count >= captureConfigMinBytes else { throw CodecError.captureConfigurationTooShort }
             let width = Int(body.readU16LE(at: 0)); let height = Int(body.readU16LE(at: 2))
             guard width >= 16 && height >= 16 else { throw CodecError.invalidCaptureDimensions(width, height) }
@@ -151,12 +160,13 @@ public enum CastWire {
     /// Returns nil for clean EOF (empty Data); throws when a packet is incomplete. Trailing bytes are ignored.
     public static func decodeControlFrame(_ bytes: Data) throws -> ControlFrame? {
         if bytes.isEmpty { return nil }
-        guard bytes.count >= controlHeader else { throw CodecError.truncatedFrameHeader }
-        let type = bytes.readI32LE(at: 0); let length = bytes.readI32LE(at: 4); let checksum = bytes.readI32LE(at: 8); let code = bytes.readI32LE(at: 12)
+        let buf = bytes.startIndex == 0 ? bytes : Data(bytes)
+        guard buf.count >= controlHeader else { throw CodecError.truncatedFrameHeader }
+        let type = buf.readI32LE(at: 0); let length = buf.readI32LE(at: 4); let checksum = buf.readI32LE(at: 8); let code = buf.readI32LE(at: 12)
         guard length >= controlMin && length <= controlMax else { throw CodecError.invalidControlLength(Int(length)) }
         guard (length ^ type) == checksum else { throw CodecError.invalidControlChecksum }
-        guard bytes.count >= Int(length) else { throw CodecError.truncatedFrameBody }
-        return ControlFrame(type: type, code: code, body: bytes.subdata(in: controlHeader..<Int(length)))
+        guard buf.count >= Int(length) else { throw CodecError.truncatedFrameBody }
+        return ControlFrame(type: type, code: code, body: buf.subdata(in: controlHeader..<Int(length)))
     }
 
     public static func encodeMediaFrame(_ frame: MediaFrame) -> Data {
@@ -168,11 +178,12 @@ public enum CastWire {
     /// Returns nil for clean EOF (empty Data); throws when a packet is incomplete. Trailing bytes are ignored.
     public static func decodeMediaFrame(_ bytes: Data) throws -> MediaFrame? {
         if bytes.isEmpty { return nil }
-        guard bytes.count >= mediaHeader else { throw CodecError.truncatedFrameHeader }
-        let command = Int(bytes.readU16LE(at: 0)); let bodyLength = Int(bytes.readU16LE(at: 2)); let serial = bytes.readI32LE(at: 4)
+        let buf = bytes.startIndex == 0 ? bytes : Data(bytes)
+        guard buf.count >= mediaHeader else { throw CodecError.truncatedFrameHeader }
+        let command = Int(buf.readU16LE(at: 0)); let bodyLength = Int(buf.readU16LE(at: 2)); let serial = buf.readI32LE(at: 4)
         guard bodyLength <= mediaBodyMax else { throw CodecError.invalidMediaLength(bodyLength) }
-        guard bytes.count >= mediaHeader + bodyLength else { throw CodecError.truncatedFrameBody }
-        return try MediaFrame(command: command, serial: serial, body: bytes.subdata(in: mediaHeader..<mediaHeader + bodyLength))
+        guard buf.count >= mediaHeader + bodyLength else { throw CodecError.truncatedFrameBody }
+        return try MediaFrame(command: command, serial: serial, body: buf.subdata(in: mediaHeader..<mediaHeader + bodyLength))
     }
 
     public static func encodeFramePacket(_ frame: Data?, index: Int32, extended: Bool) -> Data {
@@ -185,21 +196,28 @@ public enum CastWire {
     }
 
     public static func decodeFramePacket(_ bytes: Data, extended: Bool) throws -> FramePacket {
-        guard bytes.count >= 4 else { throw CodecError.truncatedFramePacket }
-        let length = bytes.readI32LE(at: 0)
+        let buf = bytes.startIndex == 0 ? bytes : Data(bytes)
+        guard buf.count >= 4 else { throw CodecError.truncatedFramePacket }
+        let length = buf.readI32LE(at: 0)
         guard length >= 0 && length <= maxFrameBytes else { throw CodecError.invalidFrameLength(length) }
         if length == 0 { return FramePacket(length: 0, index: -1, frame: Data()) }
-        guard bytes.count >= 4 + Int(length) else { throw CodecError.truncatedFrameBody }
-        if !extended { return FramePacket(length: length, index: -1, frame: bytes.subdata(in: 4..<4 + Int(length))) }
+        guard buf.count >= 4 + Int(length) else { throw CodecError.truncatedFrameBody }
+        if !extended { return FramePacket(length: length, index: -1, frame: buf.subdata(in: 4..<4 + Int(length))) }
         let frameLength = Int(length) - 4
         guard frameLength >= 0 else { throw CodecError.truncatedFrameBody }
-        return FramePacket(length: length, index: bytes.readI32LE(at: 4), frame: bytes.subdata(in: 8..<8 + frameLength))
+        return FramePacket(length: length, index: buf.readI32LE(at: 4), frame: buf.subdata(in: 8..<8 + frameLength))
     }
 }
 
 private extension Data {
-    func readU16LE(at offset: Int) -> UInt16 { UInt16(self[offset]) | UInt16(self[offset + 1]) << 8 }
-    func readI32LE(at offset: Int) -> Int32 { Int32(bitPattern: UInt32(self[offset]) | UInt32(self[offset + 1]) << 8 | UInt32(self[offset + 2]) << 16 | UInt32(self[offset + 3]) << 24) }
+    func readU16LE(at offset: Int) -> UInt16 {
+        let i = startIndex + offset
+        return UInt16(self[i]) | UInt16(self[i + 1]) << 8
+    }
+    func readI32LE(at offset: Int) -> Int32 {
+        let i = startIndex + offset
+        return Int32(bitPattern: UInt32(self[i]) | UInt32(self[i + 1]) << 8 | UInt32(self[i + 2]) << 16 | UInt32(self[i + 3]) << 24)
+    }
     mutating func appendU16LE(_ value: UInt16) { append(UInt8(truncatingIfNeeded: value)); append(UInt8(truncatingIfNeeded: value >> 8)) }
     mutating func appendI32LE(_ value: Int32) { let raw = UInt32(bitPattern: value); append(UInt8(truncatingIfNeeded: raw)); append(UInt8(truncatingIfNeeded: raw >> 8)); append(UInt8(truncatingIfNeeded: raw >> 16)); append(UInt8(truncatingIfNeeded: raw >> 24)) }
     mutating func writeU16LE(_ value: UInt16, at offset: Int) { self[offset] = UInt8(truncatingIfNeeded: value); self[offset + 1] = UInt8(truncatingIfNeeded: value >> 8) }

@@ -1,7 +1,9 @@
 import CoreGraphics
 import CoreLocation
 import CoreMedia
+import CoreText
 import CoreVideo
+import Darwin
 import Foundation
 import MapKit
 import Network
@@ -414,13 +416,13 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var speedUnit = "km/h"
     private var speedOverrideText: String? = nil
 
-    // 地图快照与渲染缓存
-    private var activeSnapshotter: MKMapSnapshotter?
+    // 地图快照与渲染缓存（mainSnapshotter 仅允许在主线程创建/启动/取消）
+    private var mainSnapshotter: MKMapSnapshotter?
+    private var snapshotRequestId: Int64 = 0
     private var lastSnapshot: MKMapSnapshotter.Snapshot?
     private var lastSnapshotOrigin: CLLocationCoordinate2D?
     private var lastSnapshotHeading: Double = 0
     private var lastSnapshotAt: CFAbsoluteTime = 0
-    private var lastComposedImage: UIImage?
     private var lastPixelBuffer: CVPixelBuffer?
     private var pixelPool: CVPixelBufferPool?
     private var poolWidth = 0
@@ -430,10 +432,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var frameDirty = true
     private var lastEncoderRebuildAt: CFAbsoluteTime = 0
 
-    // CastWire TCP 服务端与 H.264 编码器
+    // CastWire / 极核 PXC TCP 服务端（10922/10711/10710 + 10921/10920 + 10930 主动探针）与 H.264 编码器
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
-    private var keepaliveTimers: [DispatchSourceTimer] = []
+    private var controlConnection: NWConnection?
+    private var keepaliveTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    private var announcementTimer: DispatchSourceTimer?
+    private var reverseStarted = false
+    private var isIosMediaMode = false
     private var config: CastWire.CaptureConfig?
     private var encoder: VTCompressionSession?
     private var rsaPrivateKey: SecKey?
@@ -499,6 +505,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             appendLog("导航参数解析失败")
             return false
         }
+        // 启动离屏导航推流前释放 CarPlay 仪表桥接端口，避免 10922/10711/10710 冲突
+        ZeehoCarPlayInstrumentBridge.shared.stop()
+
         var ok = false
         queue.sync {
             self.stopLocked()
@@ -508,22 +517,27 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 ok = false
                 return
             }
-            self.ensureSessionKeyPair()
             self.startListenersLocked()
+            self.startAnnouncementProbeLocked()
             self.stateLock.lock()
             self._running = true
             self.stateLock.unlock()
             self.appendLog("离屏地图推流已启动 (\(self.canvasWidth)x\(self.canvasHeight) · \(self.renderStyle == "vector" ? "OLED 矢量" : "智能双模"))")
-            self.drawAndPushFrameLocked(forceKeyFrame: true)
-            if !self.isAppInBackground && self.renderStyle != "vector" {
-                self.requestMapSnapshotLocked(force: true)
-            }
-            self.startFramePumpLocked()
             ok = true
         }
         if ok {
+            // 严禁在主线程 queue.sync 内渲染或创建 MKMapSnapshotter（防止死锁与主线程阻塞）；异步拉起首帧与保活
             DispatchQueue.main.async { [weak self] in
                 self?.startMainThreadServices()
+            }
+            queue.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.ensureSessionKeyPair()
+                self.drawAndPushFrameLocked(forceKeyFrame: true)
+                if !self.isAppInBackground && self.renderStyle != "vector" {
+                    self.requestMapSnapshotLocked(force: true)
+                }
+                self.startFramePumpLocked()
             }
         } else {
             DispatchQueue.main.async { [weak self] in
@@ -604,8 +618,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                     }
                 }
             } else if self.renderStyle == "vector" {
-                self.activeSnapshotter?.cancel()
-                self.activeSnapshotter = nil
+                self.cancelMapSnapshotLocked()
             }
             self.drawAndPushFrameLocked(forceKeyFrame: false)
         }
@@ -614,6 +627,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     func stop() -> Bool {
         DispatchQueue.main.async { [weak self] in
             self?.stopMainThreadServices()
+            self?.mainSnapshotter?.cancel()
+            self?.mainSnapshotter = nil
             self?._previewView?.image = nil
         }
         queue.sync {
@@ -677,8 +692,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
             if inBackground {
-                self.activeSnapshotter?.cancel()
-                self.activeSnapshotter = nil
+                self.cancelMapSnapshotLocked()
                 self.appendLog("\(reason)：自动切换纯 CPU 锁屏矢量渲染持续推流")
                 self.frameDirty = true
                 self.drawAndPushFrameLocked(forceKeyFrame: true)
@@ -898,7 +912,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         }
     }
 
-    // MARK: - MKMapSnapshotter 离屏地图渲染（仅前台启用）+ 纯 CPU Z-Link OLED 矢量渲染（锁屏无缝接管）
+    // MARK: - MKMapSnapshotter 离屏地图渲染（严格主线程创建/启动/取消，仅前台启用）+ 纯 CPU CoreGraphics/CoreText 矢量渲染（锁屏无缝接管）
+
+    private func cancelMapSnapshotLocked() {
+        snapshotRequestId &+= 1
+        DispatchQueue.main.async { [weak self] in
+            self?.mainSnapshotter?.cancel()
+            self?.mainSnapshotter = nil
+        }
+    }
 
     private func requestMapSnapshotLocked(force: Bool) {
         guard !isAppInBackground, renderStyle != "vector" else { return }
@@ -906,74 +928,98 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let now = CFAbsoluteTimeGetCurrent()
         if !force && now - lastSnapshotAt < 1.2 { return }
         lastSnapshotAt = now
-        activeSnapshotter?.cancel()
 
-        let w = CGFloat(canvasWidth)
-        let h = CGFloat(canvasHeight)
+        snapshotRequestId &+= 1
+        let reqId = snapshotRequestId
+        let w = CGFloat(max(64, canvasWidth))
+        let h = CGFloat(max(64, canvasHeight))
         let heading = overview ? 0.0 : desiredBearingLocked()
+        let isDark = dark
+        let isCruise = cruise
+        let isOverview = overview
+        let routeSnap = routeGcj
+        let destSnap = destinationGcj
         currentHeading = heading
         lastSnapshotOrigin = origin
         lastSnapshotHeading = heading
 
-        let options = MKMapSnapshotter.Options()
-        options.size = CGSize(width: w, height: h)
-        options.scale = 1.0
-        options.mapType = .standard
-        options.showsBuildings = true
-        options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        // Apple MapKit 要求 MKMapSnapshotter 与 UITraitCollection 必须在主线程创建/启动/取消，否则易在 iOS 18/26/27 触发断言闪退
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRunning, !self.isAppInBackground else { return }
+            self.mainSnapshotter?.cancel()
+            self.mainSnapshotter = nil
 
-        if overview && routeGcj.count >= 2 {
-            var minLat = origin.latitude
-            var maxLat = origin.latitude
-            var minLon = origin.longitude
-            var maxLon = origin.longitude
-            for p in routeGcj {
-                minLat = min(minLat, p.latitude)
-                maxLat = max(maxLat, p.latitude)
-                minLon = min(minLon, p.longitude)
-                maxLon = max(maxLon, p.longitude)
-            }
-            if let d = destinationGcj {
-                minLat = min(minLat, d.latitude)
-                maxLat = max(maxLat, d.latitude)
-                minLon = min(minLon, d.longitude)
-                maxLon = max(maxLon, d.longitude)
-            }
-            let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2.0, longitude: (minLon + maxLon) / 2.0)
-            let span = MKCoordinateSpan(
-                latitudeDelta: max(0.005, (maxLat - minLat) * 1.55),
-                longitudeDelta: max(0.005, (maxLon - minLon) * 1.55)
-            )
-            options.region = MKCoordinateRegion(center: center, span: span)
-        } else {
-            options.camera = MKMapCamera(
-                lookingAtCenter: origin,
-                fromDistance: cruise ? 480 : 380,
-                pitch: 45,
-                heading: heading
-            )
-        }
+            let options = MKMapSnapshotter.Options()
+            options.size = CGSize(width: w, height: h)
+            options.scale = 1.0
+            options.mapType = .standard
+            options.showsBuildings = true
+            options.traitCollection = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
 
-        let snapshotter = MKMapSnapshotter(options: options)
-        activeSnapshotter = snapshotter
-        snapshotter.start(with: queue) { [weak self] snapshot, error in
-            guard let self, self.activeSnapshotter === snapshotter else { return }
-            self.activeSnapshotter = nil
-            if let snapshot {
-                self.lastSnapshot = snapshot
-                self.frameDirty = true
-                self.drawAndPushFrameLocked(forceKeyFrame: false)
-            } else if let error {
-                self.appendLog("实景地图暂不可用，自动使用纯 CPU 矢量图: \(error.localizedDescription)")
-                self.frameDirty = true
-                self.drawAndPushFrameLocked(forceKeyFrame: false)
+            if isOverview && routeSnap.count >= 2 {
+                var minLat = origin.latitude
+                var maxLat = origin.latitude
+                var minLon = origin.longitude
+                var maxLon = origin.longitude
+                for p in routeSnap {
+                    minLat = min(minLat, p.latitude)
+                    maxLat = max(maxLat, p.latitude)
+                    minLon = min(minLon, p.longitude)
+                    maxLon = max(maxLon, p.longitude)
+                }
+                if let d = destSnap {
+                    minLat = min(minLat, d.latitude)
+                    maxLat = max(maxLat, d.latitude)
+                    minLon = min(minLon, d.longitude)
+                    maxLon = max(maxLon, d.longitude)
+                }
+                let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2.0, longitude: (minLon + maxLon) / 2.0)
+                let span = MKCoordinateSpan(
+                    latitudeDelta: min(120.0, max(0.005, (maxLat - minLat) * 1.55)),
+                    longitudeDelta: min(160.0, max(0.005, (maxLon - minLon) * 1.55))
+                )
+                options.region = MKCoordinateRegion(center: center, span: span)
+            } else {
+                options.camera = MKMapCamera(
+                    lookingAtCenter: origin,
+                    fromDistance: isCruise ? 480 : 380,
+                    pitch: 45,
+                    heading: heading
+                )
+            }
+
+            let snapshotter = MKMapSnapshotter(options: options)
+            self.mainSnapshotter = snapshotter
+            snapshotter.start(with: self.queue) { [weak self] snapshot, error in
+                guard let self, self.isRunning, self.snapshotRequestId == reqId else { return }
+                DispatchQueue.main.async { [weak self] in
+                    if self?.mainSnapshotter === snapshotter {
+                        self?.mainSnapshotter = nil
+                    }
+                }
+                if let snapshot {
+                    self.lastSnapshot = snapshot
+                    self.frameDirty = true
+                    self.drawAndPushFrameLocked(forceKeyFrame: false)
+                } else if let error {
+                    self.appendLog("实景地图暂不可用，自动使用纯 CPU 矢量图: \(error.localizedDescription)")
+                    self.frameDirty = true
+                    self.drawAndPushFrameLocked(forceKeyFrame: false)
+                }
             }
         }
     }
 
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    private static func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
+        CGColor(srgbRed: r, green: g, blue: b, alpha: a)
+    }
+
     private func drawAndPushFrameLocked(forceKeyFrame: Bool) {
-        let size = CGSize(width: canvasWidth, height: canvasHeight)
-        guard size.width >= 64, size.height >= 64 else { return }
+        let targetW = max(64, min(3840, ((config?.width ?? canvasWidth) / 2) * 2))
+        let targetH = max(64, min(2160, ((config?.height ?? canvasHeight) / 2) * 2))
+        let size = CGSize(width: targetW, height: targetH)
 
         let df = DateFormatter()
         df.dateFormat = "HH:mm"
@@ -998,7 +1044,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             return moved > 55.0
         }()
 
-        // 锁屏/后台、用户选择纯黑 OLED 矢量模式、或实景快照不可用/滞后时，无缝使用 100% 纯 CPU CoreGraphics 矢量渲染
+        // 锁屏/后台、用户选择纯黑 OLED 矢量模式、或实景快照不可用/滞后时，使用 100% 纯 CPU CoreGraphics + CoreText 渲染
         let useVectorMode = (renderStyle == "vector") || inBackground || snapshotStale
 
         let speedVal = currentSpeedKph
@@ -1011,56 +1057,76 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             speedText = "--"
         }
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        // 直接在 CVPixelBuffer CPU 内存中通过纯 CoreGraphics + CoreText 单次绘制，彻底杜绝后台线程调用 UIKit/TextKit/UIGraphicsImageRenderer 导致的闪退与后台 GPU 杀进程
+        guard let buffer = acquirePixelBufferLocked(width: targetW, height: targetH) else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        var previewCGImage: CGImage? = nil
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            if let cg = CGContext(
+                data: base,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                space: Self.rgbColorSpace,
+                bitmapInfo: bitmapInfo
+            ) {
+                cg.setAllowsAntialiasing(true)
+                cg.setShouldAntialias(true)
+                // 翻转坐标系使 (0,0) 位于左上角、y 轴向下，与屏幕坐标 1:1 对齐
+                cg.translateBy(x: 0, y: CGFloat(targetH))
+                cg.scaleBy(x: 1.0, y: -1.0)
 
-        let image = renderer.image { ctx in
-            let cg = ctx.cgContext
-            if useVectorMode {
-                drawZLinkOledVectorFrame(
-                    cg: cg,
-                    size: size,
-                    clockStr: clockStr,
-                    speedText: speedText,
-                    speedVal: max(0, speedVal),
-                    origin: origin,
-                    destination: destination,
-                    route: route,
-                    heading: heading,
-                    inBackground: inBackground
-                )
-            } else if let snapshot {
-                drawMapKitSnapshotFrame(
-                    cg: cg,
-                    size: size,
-                    snapshot: snapshot,
-                    clockStr: clockStr,
-                    speedText: speedText,
-                    origin: origin,
-                    destination: destination,
-                    route: route,
-                    heading: heading
-                )
+                if useVectorMode {
+                    drawZLinkOledVectorFrame(
+                        cg: cg,
+                        size: size,
+                        clockStr: clockStr,
+                        speedText: speedText,
+                        speedVal: max(0, speedVal),
+                        origin: origin,
+                        destination: destination,
+                        route: route,
+                        heading: heading,
+                        inBackground: inBackground
+                    )
+                } else if let snapshot {
+                    drawMapKitSnapshotFrame(
+                        cg: cg,
+                        size: size,
+                        snapshot: snapshot,
+                        clockStr: clockStr,
+                        speedText: speedText,
+                        origin: origin,
+                        destination: destination,
+                        route: route,
+                        heading: heading
+                    )
+                }
+
+                if !inBackground {
+                    previewCGImage = cg.makeImage()
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        if let previewCGImage, !inBackground {
+            let previewImage = UIImage(cgImage: previewCGImage)
+            stateLock.lock()
+            _latestPreviewImage = previewImage
+            stateLock.unlock()
+            DispatchQueue.main.async { [weak self] in
+                self?._previewView?.image = previewImage
             }
         }
 
-        lastComposedImage = image
-        stateLock.lock()
-        _latestPreviewImage = image
-        stateLock.unlock()
-        DispatchQueue.main.async { [weak self] in
-            self?._previewView?.image = image
-        }
-
-        if let cgImage = image.cgImage, let buffer = makePixelBufferLocked(from: cgImage, width: config?.width ?? canvasWidth, height: config?.height ?? canvasHeight) {
-            lastPixelBuffer = buffer
-            encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || latestFrame == nil)
-        }
+        lastPixelBuffer = buffer
+        encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || latestFrame == nil)
     }
 
-    // MARK: - 渲染模式 A：Z-Link 纯黑 OLED 双栏矢量仪表（100% 纯 CPU CoreGraphics，锁屏永不断更）
+    // MARK: - 渲染模式 A：Z-Link 纯黑 OLED 双栏矢量仪表（100% 纯 CPU CoreGraphics + CoreText，锁屏永不断更、零 UIKit 跨线程风险）
 
     private func drawZLinkOledVectorFrame(
         cg: CGContext,
@@ -1075,21 +1141,22 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         inBackground: Bool
     ) {
         let rect = CGRect(origin: .zero, size: size)
-        UIColor.black.setFill()
+        cg.setFillColor(Self.rgba(0, 0, 0, 1))
         cg.fill(rect)
 
-        // 统一以 1024×600 逻辑坐标系按画幅等比自适应（兼容 1600×770 / 1280×720 / 1024×600 / 800×480）
         let logicalW: CGFloat = 1024
         let logicalH: CGFloat = max(480, min(640, logicalW * (size.height / max(1, size.width))))
         cg.saveGState()
         cg.scaleBy(x: size.width / logicalW, y: size.height / logicalH)
 
-        let cardBg = UIColor(red: 16/255, green: 20/255, blue: 28/255, alpha: 1)
-        let cardStroke = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.30)
-        let cyan = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
-        let blue = UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1)
-        let green = UIColor(red: 34/255, green: 197/255, blue: 94/255, alpha: 1)
-        let amber = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+        let white = Self.rgba(1, 1, 1, 1)
+        let cardBg = Self.rgba(16/255, 20/255, 28/255, 1)
+        let cardStroke = Self.rgba(56/255, 189/255, 248/255, 0.30)
+        let cyan = Self.rgba(56/255, 189/255, 248/255, 1)
+        let blue = Self.rgba(59/255, 130/255, 246/255, 1)
+        let green = Self.rgba(34/255, 197/255, 94/255, 1)
+        let amber = Self.rgba(245/255, 158/255, 11/255, 1)
+        let red = Self.rgba(239/255, 68/255, 68/255, 1)
 
         let pad: CGFloat = 20
         let leftW: CGFloat = 398
@@ -1098,12 +1165,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         Self.fillRoundedRect(cg: cg, rect: leftRect, radius: 24, fill: cardBg, stroke: cardStroke, lineWidth: 1.5)
 
         // 顶部状态栏：车型名 + 锁屏矢量标记 + 时间
-        Self.drawText(vehicleName, in: CGRect(x: leftRect.minX + 22, y: leftRect.minY + 18, width: 170, height: 28), font: .systemFont(ofSize: 21, weight: .bold), color: .white)
+        Self.drawText(cg: cg, vehicleName, in: CGRect(x: leftRect.minX + 22, y: leftRect.minY + 18, width: 170, height: 28), fontSize: 21, bold: true, color: white)
         let modeBadge = inBackground ? "锁屏保活" : "OLED 矢量"
         let badgeRect = CGRect(x: leftRect.minX + 196, y: leftRect.minY + 18, width: 92, height: 26)
-        Self.fillRoundedRect(cg: cg, rect: badgeRect, radius: 13, fill: (inBackground ? green : cyan).withAlphaComponent(0.18), stroke: (inBackground ? green : cyan).withAlphaComponent(0.55), lineWidth: 1)
-        Self.drawText(modeBadge, in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 4, width: badgeRect.width, height: 18), font: .systemFont(ofSize: 13, weight: .bold), color: inBackground ? green : cyan, alignment: .center)
-        Self.drawText(clockStr, in: CGRect(x: leftRect.maxX - 96, y: leftRect.minY + 18, width: 76, height: 28), font: .monospacedDigitSystemFont(ofSize: 21, weight: .semibold), color: UIColor(white: 0.78, alpha: 1), alignment: .right)
+        let badgeBase = inBackground ? Self.rgba(34/255, 197/255, 94/255, 0.18) : Self.rgba(56/255, 189/255, 248/255, 0.18)
+        let badgeBorder = inBackground ? Self.rgba(34/255, 197/255, 94/255, 0.55) : Self.rgba(56/255, 189/255, 248/255, 0.55)
+        Self.fillRoundedRect(cg: cg, rect: badgeRect, radius: 13, fill: badgeBase, stroke: badgeBorder, lineWidth: 1)
+        Self.drawText(cg: cg, modeBadge, in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 4, width: badgeRect.width, height: 18), fontSize: 13, bold: true, color: inBackground ? green : cyan, alignment: .center)
+        Self.drawText(cg: cg, clockStr, in: CGRect(x: leftRect.maxX - 96, y: leftRect.minY + 18, width: 76, height: 28), fontSize: 21, bold: true, color: Self.rgba(0.78, 0.78, 0.78, 1), alignment: .right)
 
         let footerHeight: CGFloat = 92
         let contentTop = leftRect.minY + 60
@@ -1112,42 +1181,31 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         let hasRouteNav = !cruise && (destination != nil || route.count >= 2)
         if hasRouteNav {
-            // 转向大图标（优先 SF Symbol，保持与 Z-Link 一致）
             let iconRect = CGRect(x: leftRect.minX + 22, y: contentTop + 8, width: 96, height: 96)
-            let symCfg = UIImage.SymbolConfiguration(pointSize: 68, weight: .bold)
-            if let sym = UIImage(systemName: turnSymbol, withConfiguration: symCfg)?.withTintColor(cyan, renderingMode: .alwaysOriginal) {
-                let sz = sym.size
-                sym.draw(in: CGRect(x: iconRect.midX - sz.width * 0.5, y: iconRect.midY - sz.height * 0.5, width: sz.width, height: sz.height))
-            } else {
-                Self.drawManeuverArrow(in: cg, rect: iconRect, action: guidanceAction, color: cyan)
-            }
+            Self.drawManeuverArrow(in: cg, rect: iconRect, action: guidanceAction, color: cyan)
 
-            // 距下一路口距离 + 当前/下一道路名
             let distStr = guidanceDistance.isEmpty ? "前方" : guidanceDistance
-            Self.drawText(distStr, in: CGRect(x: leftRect.minX + 132, y: contentTop + 12, width: leftRect.width - 152, height: 56), font: .monospacedDigitSystemFont(ofSize: 44, weight: .bold), color: .white)
+            Self.drawText(cg: cg, distStr, in: CGRect(x: leftRect.minX + 132, y: contentTop + 12, width: leftRect.width - 152, height: 56), fontSize: 44, bold: true, color: white)
             let roadLabel = roadName.isEmpty ? "前方路口" : roadName
-            Self.drawText(roadLabel, in: CGRect(x: leftRect.minX + 132, y: contentTop + 70, width: leftRect.width - 152, height: 28), font: .systemFont(ofSize: 19, weight: .semibold), color: cyan)
+            Self.drawText(cg: cg, roadLabel, in: CGRect(x: leftRect.minX + 132, y: contentTop + 70, width: leftRect.width - 152, height: 28), fontSize: 19, bold: true, color: cyan)
 
-            // 中文转向提示（最多 2 行）
             let hintY = contentTop + min(114, contentH * 0.42)
-            Self.drawText(guidanceTitle, in: CGRect(x: leftRect.minX + 22, y: hintY, width: leftRect.width - 44, height: 74), font: .systemFont(ofSize: 24, weight: .semibold), color: .white, lines: 2)
+            Self.drawText(cg: cg, guidanceTitle, in: CGRect(x: leftRect.minX + 22, y: hintY, width: leftRect.width - 44, height: 74), fontSize: 24, bold: true, color: white, lines: 2)
 
-            // 剩余里程/ETA + 终点名
             let remainLabel = !remainingText.isEmpty ? remainingText : (!tripDetail.isEmpty ? tripDetail : "正在导航中")
-            Self.drawText(remainLabel, in: CGRect(x: leftRect.minX + 22, y: contentBottom - 62, width: leftRect.width - 44, height: 28), font: .monospacedDigitSystemFont(ofSize: 21, weight: .semibold), color: green)
-            Self.drawText("终点：\(tripTitle)", in: CGRect(x: leftRect.minX + 22, y: contentBottom - 30, width: leftRect.width - 44, height: 24), font: .systemFont(ofSize: 16, weight: .regular), color: UIColor(white: 0.65, alpha: 1))
+            Self.drawText(cg: cg, remainLabel, in: CGRect(x: leftRect.minX + 22, y: contentBottom - 62, width: leftRect.width - 44, height: 28), fontSize: 21, bold: true, color: green)
+            Self.drawText(cg: cg, "终点：\(tripTitle)", in: CGRect(x: leftRect.minX + 22, y: contentBottom - 30, width: leftRect.width - 44, height: 24), fontSize: 16, bold: false, color: Self.rgba(0.65, 0.65, 0.65, 1))
         } else {
-            // 自由巡航态：超大实时车速 + 车机连线提示
             let bigY = contentTop + max(10, (contentH - 190) * 0.35)
-            Self.drawText(speedText, in: CGRect(x: leftRect.minX + 20, y: bigY, width: leftRect.width - 40, height: 112), font: .monospacedDigitSystemFont(ofSize: 100, weight: .bold), color: .white, alignment: .center)
-            Self.drawText(speedUnit, in: CGRect(x: leftRect.minX + 20, y: bigY + 108, width: leftRect.width - 40, height: 26), font: .systemFont(ofSize: 21, weight: .semibold), color: cyan, alignment: .center)
+            Self.drawText(cg: cg, speedText, in: CGRect(x: leftRect.minX + 20, y: bigY, width: leftRect.width - 40, height: 112), fontSize: 96, bold: true, color: white, alignment: .center)
+            Self.drawText(cg: cg, speedUnit, in: CGRect(x: leftRect.minX + 20, y: bigY + 108, width: leftRect.width - 40, height: 26), fontSize: 21, bold: true, color: cyan, alignment: .center)
             let stateHint = isVehicleConnected ? "极核仪表巡航推流已连接" : "等待极核车机 Wi-Fi 接入"
-            Self.drawText(stateHint, in: CGRect(x: leftRect.minX + 20, y: bigY + 144, width: leftRect.width - 40, height: 26), font: .systemFont(ofSize: 18, weight: .semibold), color: isVehicleConnected ? green : amber, alignment: .center)
+            Self.drawText(cg: cg, stateHint, in: CGRect(x: leftRect.minX + 20, y: bigY + 144, width: leftRect.width - 40, height: 26), fontSize: 18, bold: true, color: isVehicleConnected ? green : amber, alignment: .center)
         }
 
         // 左卡底部 3 联车况条：车速 / 电量 / 软件续航
         let dividerY = leftRect.maxY - footerHeight
-        cg.setStrokeColor(UIColor(white: 1, alpha: 0.12).cgColor)
+        cg.setStrokeColor(Self.rgba(1, 1, 1, 0.12))
         cg.setLineWidth(1)
         cg.move(to: CGPoint(x: leftRect.minX + 22, y: dividerY))
         cg.addLine(to: CGPoint(x: leftRect.maxX - 22, y: dividerY))
@@ -1156,18 +1214,20 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let colW = (leftRect.width - 36) / 3.0
         let colY = dividerY + 14
         let socInt = Int(socText.filter { $0.isNumber }) ?? 80
-        let socColor = socInt <= 20 ? UIColor.systemRed : (socInt <= 45 ? amber : green)
-        Self.drawMetricColumn(title: "车速", value: speedText, unit: "km/h", x: leftRect.minX + 18, y: colY, width: colW, valueColor: .white)
-        Self.drawMetricColumn(title: "电量", value: socText, unit: "", x: leftRect.minX + 18 + colW, y: colY, width: colW, valueColor: socColor)
-        Self.drawMetricColumn(title: "预估续航", value: rangeText, unit: "", x: leftRect.minX + 18 + colW * 2, y: colY, width: colW, valueColor: blue)
+        let socColor = socInt <= 20 ? red : (socInt <= 45 ? amber : green)
+        Self.drawMetricColumn(cg: cg, title: "车速", value: speedText, unit: "km/h", x: leftRect.minX + 18, y: colY, width: colW, valueColor: white)
+        Self.drawMetricColumn(cg: cg, title: "电量", value: socText, unit: "", x: leftRect.minX + 18 + colW, y: colY, width: colW, valueColor: socColor)
+        Self.drawMetricColumn(cg: cg, title: "预估续航", value: rangeText, unit: "", x: leftRect.minX + 18 + colW * 2, y: colY, width: colW, valueColor: blue)
 
         // 右侧矢量导航地图面板
         let mapX = leftRect.maxX + 18
         let mapRect = CGRect(x: mapX, y: pad, width: logicalW - mapX - pad, height: cardH)
-        Self.fillRoundedRect(cg: cg, rect: mapRect, radius: 24, fill: UIColor(red: 10/255, green: 14/255, blue: 22/255, alpha: 1), stroke: UIColor(white: 1, alpha: 0.10), lineWidth: 1)
+        Self.fillRoundedRect(cg: cg, rect: mapRect, radius: 24, fill: Self.rgba(10/255, 14/255, 22/255, 1), stroke: Self.rgba(1, 1, 1, 0.10), lineWidth: 1)
 
         cg.saveGState()
-        UIBezierPath(roundedRect: mapRect, cornerRadius: 24).addClip()
+        let clipR = min(24, min(mapRect.width, mapRect.height) * 0.5)
+        cg.addPath(CGPath(roundedRect: mapRect, cornerWidth: clipR, cornerHeight: clipR, transform: nil))
+        cg.clip()
         Self.drawMapGrid(cg: cg, rect: mapRect)
 
         if !cruise && route.count >= 2 {
@@ -1203,15 +1263,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         // 右上角罗盘 / 朝向胶囊
         let compassRect = CGRect(x: mapRect.maxX - 134, y: mapRect.minY + 14, width: 118, height: 30)
-        Self.fillRoundedRect(cg: cg, rect: compassRect, radius: 15, fill: UIColor.black.withAlphaComponent(0.62), stroke: UIColor(white: 1, alpha: 0.16), lineWidth: 1)
+        Self.fillRoundedRect(cg: cg, rect: compassRect, radius: 15, fill: Self.rgba(0, 0, 0, 0.62), stroke: Self.rgba(1, 1, 1, 0.16), lineWidth: 1)
         let headingLabel = overview ? "路线全览" : (headingMode == "North" ? "正北朝上" : "车头朝上")
-        Self.drawText("N · \(headingLabel)", in: CGRect(x: compassRect.minX + 6, y: compassRect.minY + 6, width: compassRect.width - 12, height: 18), font: .systemFont(ofSize: 13, weight: .semibold), color: UIColor(white: 0.88, alpha: 1), alignment: .center)
+        Self.drawText(cg: cg, "N · \(headingLabel)", in: CGRect(x: compassRect.minX + 6, y: compassRect.minY + 6, width: compassRect.width - 12, height: 18), fontSize: 13, bold: true, color: Self.rgba(0.88, 0.88, 0.88, 1), alignment: .center)
 
         cg.restoreGState()
         cg.restoreGState()
     }
 
-    // MARK: - 渲染模式 B：前台 Apple MapKit 实景地图 + Z-Link 增强 HUD 叠加
+    // MARK: - 渲染模式 B：前台 Apple MapKit 实景底图 + 纯 CoreGraphics/CoreText HUD 叠加
 
     private func drawMapKitSnapshotFrame(
         cg: CGContext,
@@ -1226,34 +1286,40 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     ) {
         let rect = CGRect(origin: .zero, size: size)
         let isDark = dark
-        snapshot.image.draw(in: rect)
+        let snapSize = snapshot.image.size
+        let sx = snapSize.width > 1 ? (size.width / snapSize.width) : 1.0
+        let sy = snapSize.height > 1 ? (size.height / snapSize.height) : 1.0
+
+        if let mapCG = snapshot.image.cgImage {
+            cg.saveGState()
+            cg.translateBy(x: 0, y: size.height)
+            cg.scaleBy(x: 1.0, y: -1.0)
+            cg.draw(mapCG, in: rect)
+            cg.restoreGState()
+        } else {
+            cg.setFillColor(Self.rgba(0.05, 0.08, 0.13, 1))
+            cg.fill(rect)
+        }
+
+        func scaledSnapPoint(_ c: CLLocationCoordinate2D) -> CGPoint {
+            let p = snapshot.point(for: c)
+            return CGPoint(x: p.x * sx, y: p.y * sy)
+        }
 
         // 路线与起终点标记
         if !cruise && route.count >= 2 {
-            let path = UIBezierPath()
-            for (idx, pt) in route.enumerated() {
-                let p = snapshot.point(for: pt)
-                if idx == 0 { path.move(to: p) } else { path.addLine(to: p) }
-            }
-            path.lineJoinStyle = .round
-            path.lineCapStyle = .round
-            UIColor(red: 0.0, green: 0.22, blue: 0.48, alpha: 0.88).setStroke()
-            path.lineWidth = max(10, min(size.width, size.height) * 0.022)
-            path.stroke()
-            UIColor(red: 0.14, green: 0.76, blue: 1.0, alpha: 1.0).setStroke()
-            path.lineWidth = max(6, min(size.width, size.height) * 0.013)
-            path.stroke()
+            let pts = route.map(scaledSnapPoint)
+            Self.strokePolyline(cg: cg, points: pts, color: Self.rgba(0.0, 0.22, 0.48, 0.88), lineWidth: max(10, min(size.width, size.height) * 0.022))
+            Self.strokePolyline(cg: cg, points: pts, color: Self.rgba(0.14, 0.76, 1.0, 1.0), lineWidth: max(6, min(size.width, size.height) * 0.013))
         }
         if !cruise, let dest = destination {
-            let dp = snapshot.point(for: dest)
+            let dp = scaledSnapPoint(dest)
             let r = max(8, min(size.width, size.height) * 0.018)
-            UIColor.white.setFill()
-            cg.fillEllipse(in: CGRect(x: dp.x - r - 3, y: dp.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
-            UIColor(red: 1.0, green: 0.34, blue: 0.20, alpha: 1).setFill()
-            cg.fillEllipse(in: CGRect(x: dp.x - r, y: dp.y - r, width: r * 2, height: r * 2))
+            Self.drawDot(cg: cg, at: dp, radius: r + 3, color: Self.rgba(1, 1, 1, 1))
+            Self.drawDot(cg: cg, at: dp, radius: r, color: Self.rgba(1.0, 0.34, 0.20, 1))
         }
         if let orig = origin {
-            let op = snapshot.point(for: orig)
+            let op = scaledSnapPoint(orig)
             let r = max(12, min(size.width, size.height) * 0.024)
             let relAngle: CGFloat = overview ? CGFloat(heading * .pi / 180.0) : 0
             Self.drawRiderChevron(cg: cg, at: op, radius: r, rotationRad: relAngle)
@@ -1269,60 +1335,72 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let tripH = 122.0 * scale
         let speedD = 124.0 * scale
 
-        let panelBg = isDark ? UIColor(red: 0.04, green: 0.09, blue: 0.15, alpha: 0.90) : UIColor(white: 1.0, alpha: 0.94)
-        let panelBorder = isDark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 0.0, alpha: 0.08)
-        let fgColor = isDark ? UIColor.white : UIColor(red: 0.04, green: 0.08, blue: 0.13, alpha: 1.0)
-        let mutedColor = isDark ? UIColor(red: 0.71, green: 0.78, blue: 0.87, alpha: 1.0) : UIColor(red: 0.28, green: 0.34, blue: 0.42, alpha: 1.0)
-        let accentColor = isDark ? UIColor(red: 0.35, green: 0.89, blue: 0.99, alpha: 1.0) : UIColor(red: 0.0, green: 0.42, blue: 0.71, alpha: 1.0)
+        let panelBg = isDark ? Self.rgba(0.04, 0.09, 0.15, 0.90) : Self.rgba(1.0, 1.0, 1.0, 0.94)
+        let panelBorder = isDark ? Self.rgba(1.0, 1.0, 1.0, 0.14) : Self.rgba(0.0, 0.0, 0.0, 0.08)
+        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(0.04, 0.08, 0.13, 1.0)
+        let mutedColor = isDark ? Self.rgba(0.71, 0.78, 0.87, 1.0) : Self.rgba(0.28, 0.34, 0.42, 1.0)
+        let accentColor = isDark ? Self.rgba(0.35, 0.89, 0.99, 1.0) : Self.rgba(0.0, 0.42, 0.71, 1.0)
 
-        // 左上：转向引导卡
         let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
         Self.fillRoundedRect(cg: cg, rect: guidanceRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
 
         let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 36 * scale, width: 72 * scale, height: 72 * scale)
-        let symCfg = UIImage.SymbolConfiguration(pointSize: max(24, 52 * scale), weight: .bold)
-        if let sym = UIImage(systemName: turnSymbol, withConfiguration: symCfg)?.withTintColor(accentColor, renderingMode: .alwaysOriginal) {
-            let sz = sym.size
-            sym.draw(in: CGRect(x: iconBox.midX - sz.width * 0.5, y: iconBox.midY - sz.height * 0.5, width: sz.width, height: sz.height))
-        } else {
-            Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
-        }
+        Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
 
         let textX = iconBox.maxX + 14 * scale
         let textW = guidanceRect.maxX - textX - 16 * scale
         let distStr = guidanceDistance.isEmpty ? (cruise ? "自由巡航" : "前方") : guidanceDistance
-        Self.drawText(distStr, in: CGRect(x: textX, y: guidanceRect.minY + 18 * scale, width: textW, height: 46 * scale), font: .monospacedDigitSystemFont(ofSize: max(18, 36 * scale), weight: .bold), color: fgColor)
+        Self.drawText(cg: cg, distStr, in: CGRect(x: textX, y: guidanceRect.minY + 18 * scale, width: textW, height: 46 * scale), fontSize: max(18, 36 * scale), bold: true, color: fgColor)
         if !roadName.isEmpty {
-            Self.drawText(roadName, in: CGRect(x: textX, y: guidanceRect.minY + 64 * scale, width: textW, height: 24 * scale), font: .systemFont(ofSize: max(12, 18 * scale), weight: .semibold), color: accentColor)
+            Self.drawText(cg: cg, roadName, in: CGRect(x: textX, y: guidanceRect.minY + 64 * scale, width: textW, height: 24 * scale), fontSize: max(12, 18 * scale), bold: true, color: accentColor)
         }
-        Self.drawText(guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 76 : 92) * scale, width: textW, height: 70 * scale), font: .systemFont(ofSize: max(14, 22 * scale), weight: .semibold), color: mutedColor, lines: 2)
+        Self.drawText(cg: cg, guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 76 : 92) * scale, width: textW, height: 70 * scale), fontSize: max(14, 22 * scale), bold: true, color: mutedColor, lines: 2)
 
-        // 左下：行程摘要 + 电量续航 + 时钟
         let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
         Self.fillRoundedRect(cg: cg, rect: tripRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
 
         let topLine = !remainingText.isEmpty ? remainingText : tripTitle
-        Self.drawText(topLine, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 16 * scale, width: tripRect.width - 104 * scale, height: 38 * scale), font: .systemFont(ofSize: max(16, 28 * scale), weight: .bold), color: fgColor)
-        Self.drawText(clockStr, in: CGRect(x: tripRect.maxX - 88 * scale, y: tripRect.minY + 18 * scale, width: 68 * scale, height: 32 * scale), font: .monospacedDigitSystemFont(ofSize: max(13, 21 * scale), weight: .semibold), color: mutedColor, alignment: .right)
+        Self.drawText(cg: cg, topLine, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 16 * scale, width: tripRect.width - 104 * scale, height: 38 * scale), fontSize: max(16, 28 * scale), bold: true, color: fgColor)
+        Self.drawText(cg: cg, clockStr, in: CGRect(x: tripRect.maxX - 88 * scale, y: tripRect.minY + 18 * scale, width: 68 * scale, height: 32 * scale), fontSize: max(13, 21 * scale), bold: true, color: mutedColor, alignment: .right)
 
         let vehicleLine = "\(vehicleName) · 电量 \(socText) · 续航 \(rangeText)"
         let subText = tripDetail.isEmpty ? vehicleLine : "\(tripDetail) · \(socText) · \(rangeText)"
-        Self.drawText(subText, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 62 * scale, width: tripRect.width - 40 * scale, height: 36 * scale), font: .systemFont(ofSize: max(12, 19 * scale), weight: .medium), color: mutedColor)
+        Self.drawText(cg: cg, subText, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 62 * scale, width: tripRect.width - 40 * scale, height: 36 * scale), fontSize: max(12, 19 * scale), bold: false, color: mutedColor)
 
-        // 右上：实时车速圆环
         let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
-        let sPath = UIBezierPath(ovalIn: speedRect)
-        panelBg.setFill(); sPath.fill()
-        panelBorder.setStroke(); sPath.lineWidth = max(1, 1.4 * scale); sPath.stroke()
+        cg.saveGState()
+        cg.setFillColor(panelBg)
+        cg.fillEllipse(in: speedRect)
+        cg.setStrokeColor(panelBorder)
+        cg.setLineWidth(max(1, 1.4 * scale))
+        cg.strokeEllipse(in: speedRect)
+        cg.restoreGState()
 
-        Self.drawText(speedText, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), font: .monospacedDigitSystemFont(ofSize: max(18, 38 * scale), weight: .bold), color: fgColor, alignment: .center)
-        Self.drawText(speedUnit, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), font: .systemFont(ofSize: max(10, 16 * scale), weight: .medium), color: mutedColor, alignment: .center)
+        Self.drawText(cg: cg, speedText, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), fontSize: max(18, 38 * scale), bold: true, color: fgColor, alignment: .center)
+        Self.drawText(cg: cg, speedUnit, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), fontSize: max(10, 16 * scale), bold: false, color: mutedColor, alignment: .center)
     }
 
-    // MARK: - 纯 CPU 矢量路线与车头朝上旋转绘制
+    // MARK: - 纯 CPU CoreGraphics / CoreText 矢量绘制辅助（100% 线程安全）
+
+    private static func strokePolyline(cg: CGContext, points: [CGPoint], color: CGColor, lineWidth: CGFloat) {
+        guard points.count >= 2 else { return }
+        cg.saveGState()
+        cg.setStrokeColor(color)
+        cg.setLineWidth(lineWidth)
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        cg.beginPath()
+        cg.move(to: points[0])
+        for i in 1..<points.count {
+            cg.addLine(to: points[i])
+        }
+        cg.strokePath()
+        cg.restoreGState()
+    }
 
     private static func drawMapGrid(cg: CGContext, rect: CGRect) {
-        cg.setStrokeColor(UIColor(white: 1, alpha: 0.045).cgColor)
+        cg.saveGState()
+        cg.setStrokeColor(rgba(1, 1, 1, 0.045))
         cg.setLineWidth(1)
         var x = rect.minX + 36
         while x < rect.maxX {
@@ -1337,6 +1415,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             y += 52
         }
         cg.strokePath()
+        cg.restoreGState()
     }
 
     private static func drawHeadingUpVectorRoute(
@@ -1347,17 +1426,16 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         destination: CLLocationCoordinate2D?,
         headingDeg: Double,
         speedKph: Double,
-        cyan: UIColor,
-        green: UIColor,
-        amber: UIColor,
-        blue: UIColor
+        cyan: CGColor,
+        green: CGColor,
+        amber: CGColor,
+        blue: CGColor
     ) {
         let cosLat = max(0.2, cos(rider.latitude * .pi / 180.0))
         let theta = headingDeg * .pi / 180.0
         let sinT = sin(theta)
         let cosT = cos(theta)
 
-        // 按车速动态调整视野半径（低速 280m 看清近路口，高速 520m 提前看清远弯道）
         let aheadMeters = max(280.0, min(560.0, 280.0 + speedKph * 4.5))
         let pixelsPerMeter = (rect.height * 0.62) / CGFloat(aheadMeters)
         let anchor = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.68)
@@ -1373,7 +1451,6 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             )
         }
 
-        // 查找离骑手最近的轨迹点索引，将已走路段与待走路段分层渲染
         var closestIdx = 0
         var minDistSq = Double.greatestFiniteMagnitude
         for (idx, pt) in route.enumerated() {
@@ -1388,64 +1465,44 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         let projected = route.map(project)
 
-        // 1) 已驶过路段（暗灰蓝）
         if closestIdx > 0 {
-            let passed = UIBezierPath()
-            passed.move(to: projected[0])
-            for i in 1...closestIdx { passed.addLine(to: projected[i]) }
-            passed.lineCapStyle = .round
-            passed.lineJoinStyle = .round
-            passed.lineWidth = 7
-            UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.45).setStroke()
-            passed.stroke()
+            strokePolyline(cg: cg, points: Array(projected[0...closestIdx]), color: rgba(100/255, 116/255, 139/255, 0.45), lineWidth: 7)
         }
 
-        // 2) 待行驶路线（外层青色辉光 + 核心高亮路径）
         if closestIdx < projected.count - 1 {
-            let upcoming = UIBezierPath()
-            upcoming.move(to: projected[closestIdx])
-            for i in (closestIdx + 1)..<projected.count { upcoming.addLine(to: projected[i]) }
-            upcoming.lineCapStyle = .round
-            upcoming.lineJoinStyle = .round
-
-            upcoming.lineWidth = 22
-            cyan.withAlphaComponent(0.24).setStroke()
-            upcoming.stroke()
-
-            upcoming.lineWidth = 8.5
-            cyan.setStroke()
-            upcoming.stroke()
+            let upcomingPts = Array(projected[closestIdx..<projected.count])
+            strokePolyline(cg: cg, points: upcomingPts, color: rgba(56/255, 189/255, 248/255, 0.24), lineWidth: 22)
+            strokePolyline(cg: cg, points: upcomingPts, color: cyan, lineWidth: 8.5)
         }
 
-        // 3) 起终点标记（落入视野内时绘制）
         if let firstPt = projected.first, rect.insetBy(dx: -20, dy: -20).contains(firstPt) {
             drawDot(cg: cg, at: firstPt, radius: 7.5, color: green)
         }
         if let dest = destination {
             let dp = project(dest)
             if rect.insetBy(dx: -20, dy: -20).contains(dp) {
-                drawDot(cg: cg, at: dp, radius: 13, color: UIColor.white)
+                drawDot(cg: cg, at: dp, radius: 13, color: rgba(1, 1, 1, 1))
                 drawDot(cg: cg, at: dp, radius: 9.5, color: amber)
             }
         }
 
-        // 4) 骑手方向箭头（固定朝上）
-        drawDot(cg: cg, at: anchor, radius: 28, color: blue.withAlphaComponent(0.22))
+        drawDot(cg: cg, at: anchor, radius: 28, color: rgba(59/255, 130/255, 246/255, 0.22))
         drawRiderChevron(cg: cg, at: anchor, radius: 16, rotationRad: 0)
 
-        // 5) 左下角比例尺
         let scaleMeters: Double = aheadMeters >= 450 ? 200 : 100
         let barW = CGFloat(scaleMeters) * pixelsPerMeter
         let barX = rect.minX + 18
         let barY = rect.maxY - 22
-        cg.setStrokeColor(UIColor(white: 0.78, alpha: 0.75).cgColor)
+        cg.saveGState()
+        cg.setStrokeColor(rgba(0.78, 0.78, 0.78, 0.75))
         cg.setLineWidth(2)
         cg.move(to: CGPoint(x: barX, y: barY - 6))
         cg.addLine(to: CGPoint(x: barX, y: barY))
         cg.addLine(to: CGPoint(x: barX + barW, y: barY))
         cg.addLine(to: CGPoint(x: barX + barW, y: barY - 6))
         cg.strokePath()
-        drawText("\(Int(scaleMeters)) m", in: CGRect(x: barX, y: barY - 24, width: max(60, barW), height: 18), font: .monospacedDigitSystemFont(ofSize: 13, weight: .semibold), color: UIColor(white: 0.80, alpha: 1), alignment: .center)
+        cg.restoreGState()
+        drawText(cg: cg, "\(Int(scaleMeters)) m", in: CGRect(x: barX, y: barY - 24, width: max(60, barW), height: 18), fontSize: 13, bold: true, color: rgba(0.80, 0.80, 0.80, 1), alignment: .center)
     }
 
     private static func drawOverviewVectorRoute(
@@ -1453,10 +1510,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         rect: CGRect,
         route: [CLLocationCoordinate2D],
         rider: CLLocationCoordinate2D?,
-        cyan: UIColor,
-        green: UIColor,
-        amber: UIColor,
-        blue: UIColor
+        cyan: CGColor,
+        green: CGColor,
+        amber: CGColor,
+        blue: CGColor
     ) {
         let lats = route.map(\.latitude)
         let lons = route.map(\.longitude)
@@ -1469,8 +1526,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let spanY = max(maxLat - minLat, 1e-5)
 
         let pad: CGFloat = 48
-        let availW = rect.width - pad * 2
-        let availH = rect.height - pad * 2
+        let availW = max(10, rect.width - pad * 2)
+        let availH = max(10, rect.height - pad * 2)
         let scale = min(availW / CGFloat(spanX), availH / CGFloat(spanY))
         let drawW = CGFloat(spanX) * scale
         let drawH = CGFloat(spanY) * scale
@@ -1484,19 +1541,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         }
 
         let pts = route.map(mapPoint)
-        let path = UIBezierPath()
-        path.move(to: pts[0])
-        for p in pts.dropFirst() { path.addLine(to: p) }
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-
-        path.lineWidth = 18
-        cyan.withAlphaComponent(0.25).setStroke()
-        path.stroke()
-
-        path.lineWidth = 6.5
-        cyan.setStroke()
-        path.stroke()
+        strokePolyline(cg: cg, points: pts, color: rgba(56/255, 189/255, 248/255, 0.25), lineWidth: 18)
+        strokePolyline(cg: cg, points: pts, color: cyan, lineWidth: 6.5)
 
         drawDot(cg: cg, at: pts[0], radius: 8, color: green)
         drawDot(cg: cg, at: pts[pts.count - 1], radius: 9.5, color: amber)
@@ -1504,8 +1550,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         if let rider {
             let rp = mapPoint(rider)
             if rect.insetBy(dx: 8, dy: 8).contains(rp) {
-                drawDot(cg: cg, at: rp, radius: 16, color: blue.withAlphaComponent(0.32))
-                drawDot(cg: cg, at: rp, radius: 8.5, color: .white)
+                drawDot(cg: cg, at: rp, radius: 16, color: rgba(59/255, 130/255, 246/255, 0.32))
+                drawDot(cg: cg, at: rp, radius: 8.5, color: rgba(1, 1, 1, 1))
                 drawDot(cg: cg, at: rp, radius: 5.5, color: blue)
             }
         }
@@ -1518,107 +1564,160 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         vehicleName: String,
         voltageText: String,
         powerText: String,
-        cyan: UIColor,
-        blue: UIColor
+        cyan: CGColor,
+        blue: CGColor
     ) {
         let center = CGPoint(x: rect.midX, y: rect.midY - 8)
+        cg.saveGState()
+        cg.setStrokeColor(rgba(56/255, 189/255, 248/255, 0.20))
+        cg.setLineWidth(1.5)
         for r in [66.0, 124.0, 182.0] {
-            let circle = UIBezierPath(arcCenter: center, radius: CGFloat(r), startAngle: 0, endAngle: .pi * 2, clockwise: true)
-            circle.lineWidth = 1.5
-            cyan.withAlphaComponent(0.20).setStroke()
-            circle.stroke()
+            let rad = CGFloat(r)
+            cg.strokeEllipse(in: CGRect(x: center.x - rad, y: center.y - rad, width: rad * 2, height: rad * 2))
         }
-        // 正北方向指针点（随车头旋转）
+        cg.restoreGState()
+
         let theta = headingDeg * .pi / 180.0
         let northX = center.x - CGFloat(sin(theta)) * 182
         let northY = center.y - CGFloat(cos(theta)) * 182
-        drawDot(cg: cg, at: CGPoint(x: northX, y: northY), radius: 11, color: UIColor.systemRed.withAlphaComponent(0.88))
-        drawText("N", in: CGRect(x: northX - 9, y: northY - 9, width: 18, height: 18), font: .systemFont(ofSize: 12, weight: .bold), color: .white, alignment: .center)
+        drawDot(cg: cg, at: CGPoint(x: northX, y: northY), radius: 11, color: rgba(239/255, 68/255, 68/255, 0.88))
+        drawText(cg: cg, "N", in: CGRect(x: northX - 9, y: northY - 8, width: 18, height: 18), fontSize: 12, bold: true, color: rgba(1, 1, 1, 1), alignment: .center)
 
-        drawDot(cg: cg, at: center, radius: 24, color: blue.withAlphaComponent(0.26))
+        drawDot(cg: cg, at: center, radius: 24, color: rgba(59/255, 130/255, 246/255, 0.26))
         drawRiderChevron(cg: cg, at: center, radius: 15, rotationRad: 0)
 
         let infoParts = [vehicleName, voltageText.isEmpty ? nil : voltageText, powerText.isEmpty ? nil : powerText].compactMap { $0 }
         let footer = infoParts.isEmpty ? "极核实时巡航 · 锁屏后台持续更新" : infoParts.joined(separator: " · ")
-        drawText(footer, in: CGRect(x: rect.minX + 16, y: rect.maxY - 44, width: rect.width - 32, height: 26), font: .monospacedDigitSystemFont(ofSize: 18, weight: .semibold), color: UIColor(white: 0.74, alpha: 1), alignment: .center)
+        drawText(cg: cg, footer, in: CGRect(x: rect.minX + 16, y: rect.maxY - 44, width: rect.width - 32, height: 26), fontSize: 18, bold: true, color: rgba(0.74, 0.74, 0.74, 1), alignment: .center)
     }
 
     private static func drawRiderChevron(cg: CGContext, at pt: CGPoint, radius: CGFloat, rotationRad: CGFloat) {
         cg.saveGState()
         cg.translateBy(x: pt.x, y: pt.y)
         cg.rotate(by: rotationRad)
-        let path = UIBezierPath()
-        path.move(to: CGPoint(x: 0, y: -radius))
-        path.addLine(to: CGPoint(x: radius * 0.76, y: radius * 0.85))
-        path.addLine(to: CGPoint(x: 0, y: radius * 0.42))
-        path.addLine(to: CGPoint(x: -radius * 0.76, y: radius * 0.85))
-        path.close()
-        UIColor(red: 0.08, green: 0.62, blue: 1.0, alpha: 1.0).setFill()
-        path.fill()
-        UIColor.white.setStroke()
-        path.lineWidth = max(2.2, radius * 0.16)
-        path.lineJoinStyle = .round
-        path.stroke()
+        cg.beginPath()
+        cg.move(to: CGPoint(x: 0, y: -radius))
+        cg.addLine(to: CGPoint(x: radius * 0.76, y: radius * 0.85))
+        cg.addLine(to: CGPoint(x: 0, y: radius * 0.42))
+        cg.addLine(to: CGPoint(x: -radius * 0.76, y: radius * 0.85))
+        cg.closePath()
+        cg.setFillColor(rgba(0.08, 0.62, 1.0, 1.0))
+        cg.setStrokeColor(rgba(1, 1, 1, 1))
+        cg.setLineWidth(max(2.2, radius * 0.16))
+        cg.setLineJoin(.round)
+        cg.drawPath(using: .fillStroke)
         cg.restoreGState()
     }
 
-    private static func fillRoundedRect(cg: CGContext, rect: CGRect, radius: CGFloat, fill: UIColor, stroke: UIColor? = nil, lineWidth: CGFloat = 1) {
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
-        fill.setFill()
-        path.fill()
+    private static func fillRoundedRect(cg: CGContext, rect: CGRect, radius: CGFloat, fill: CGColor, stroke: CGColor? = nil, lineWidth: CGFloat = 1) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let r = max(0, min(radius, min(rect.width, rect.height) * 0.5))
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        cg.saveGState()
+        cg.addPath(path)
+        cg.setFillColor(fill)
+        cg.fillPath()
         if let stroke {
-            stroke.setStroke()
-            path.lineWidth = lineWidth
-            path.stroke()
+            cg.addPath(path)
+            cg.setStrokeColor(stroke)
+            cg.setLineWidth(lineWidth)
+            cg.strokePath()
         }
+        cg.restoreGState()
     }
 
-    private static func drawDot(cg: CGContext, at pt: CGPoint, radius: CGFloat, color: UIColor) {
-        color.setFill()
+    private static func drawDot(cg: CGContext, at pt: CGPoint, radius: CGFloat, color: CGColor) {
+        cg.saveGState()
+        cg.setFillColor(color)
         cg.fillEllipse(in: CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2))
+        cg.restoreGState()
     }
 
-    private static func drawMetricColumn(title: String, value: String, unit: String, x: CGFloat, y: CGFloat, width: CGFloat, valueColor: UIColor) {
+    private static func drawMetricColumn(cg: CGContext, title: String, value: String, unit: String, x: CGFloat, y: CGFloat, width: CGFloat, valueColor: CGColor) {
         let combined = unit.isEmpty ? value : "\(value) \(unit)"
-        drawText(combined, in: CGRect(x: x, y: y, width: width, height: 32), font: .monospacedDigitSystemFont(ofSize: 22, weight: .bold), color: valueColor, alignment: .center)
-        drawText(title, in: CGRect(x: x, y: y + 34, width: width, height: 20), font: .systemFont(ofSize: 14, weight: .regular), color: UIColor(white: 0.58, alpha: 1), alignment: .center)
+        drawText(cg: cg, combined, in: CGRect(x: x, y: y, width: width, height: 32), fontSize: 22, bold: true, color: valueColor, alignment: .center)
+        drawText(cg: cg, title, in: CGRect(x: x, y: y + 34, width: width, height: 20), fontSize: 14, bold: false, color: rgba(0.58, 0.58, 0.58, 1), alignment: .center)
+    }
+
+    private static func makeCTFont(size: CGFloat, bold: Bool) -> CTFont {
+        let sz = max(8, size)
+        let base = CTFontCreateUIFontForLanguage(.system, sz, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, sz, nil)
+        if bold, let boldFont = CTFontCreateCopyWithSymbolicTraits(base, sz, nil, .traitBold, .traitBold) {
+            return boldFont
+        }
+        return base
     }
 
     private static func drawText(
+        cg: CGContext,
         _ text: String,
         in rect: CGRect,
-        font: UIFont,
-        color: UIColor,
-        alignment: NSTextAlignment = .left,
+        fontSize: CGFloat,
+        bold: Bool = false,
+        color: CGColor,
+        alignment: CTTextAlignment = .left,
         lines: Int = 1
     ) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = alignment
-        style.lineBreakMode = .byTruncatingTail
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: style,
-        ]
-        if lines > 1 {
-            (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs, context: nil)
-        } else {
-            (text as NSString).draw(in: rect, withAttributes: attrs)
+        guard !text.isEmpty, rect.width > 1, rect.height > 1 else { return }
+        let font = makeCTFont(size: fontSize, bold: bold)
+        var align = alignment
+        var lineBreak: CTLineBreakMode = (lines > 1) ? .byWordWrapping : .byTruncatingTail
+        let paragraphStyle = withUnsafePointer(to: &align) { alignPtr in
+            withUnsafePointer(to: &lineBreak) { breakPtr in
+                var settings = [
+                    CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: alignPtr),
+                    CTParagraphStyleSetting(spec: .lineBreakMode, valueSize: MemoryLayout<CTLineBreakMode>.size, value: breakPtr),
+                ]
+                return CTParagraphStyleCreate(&settings, settings.count)
+            }
         }
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraphStyle,
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let framesetter = CTFramesetterCreateWithAttributedString(attrStr as CFAttributedString)
+
+        cg.saveGState()
+        cg.translateBy(x: rect.minX, y: rect.maxY)
+        cg.scaleBy(x: 1.0, y: -1.0)
+        let localRect = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
+        let path = CGPath(rect: localRect, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        CTFrameDraw(frame, cg)
+        cg.restoreGState()
     }
 
-    private static func drawManeuverArrow(in cg: CGContext, rect: CGRect, action: String, color: UIColor) {
+    private static func drawManeuverArrow(in cg: CGContext, rect: CGRect, action: String, color: CGColor) {
         cg.saveGState()
-        color.setStroke()
-        color.setFill()
-        cg.setLineWidth(max(4, rect.width * 0.12))
+        cg.setStrokeColor(color)
+        cg.setFillColor(color)
+        cg.setLineWidth(max(4, rect.width * 0.11))
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
         let cx = rect.midX
         let cy = rect.midY
         let r = min(rect.width, rect.height) * 0.36
         let upper = action.uppercased()
-        if upper.contains("LEFT") {
+        if upper.contains("SLIGHT_LEFT") || upper.contains("左前") {
+            cg.move(to: CGPoint(x: cx + r * 0.35, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx - r * 0.55, y: cy - r * 0.75))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx - r * 0.65, y: cy - r * 0.10))
+            cg.addLine(to: CGPoint(x: cx - r * 0.55, y: cy - r * 0.75))
+            cg.addLine(to: CGPoint(x: cx + r * 0.10, y: cy - r * 0.60))
+            cg.strokePath()
+        } else if upper.contains("SLIGHT_RIGHT") || upper.contains("右前") {
+            cg.move(to: CGPoint(x: cx - r * 0.35, y: cy + r))
+            cg.addLine(to: CGPoint(x: cx + r * 0.55, y: cy - r * 0.75))
+            cg.strokePath()
+            cg.move(to: CGPoint(x: cx - r * 0.10, y: cy - r * 0.60))
+            cg.addLine(to: CGPoint(x: cx + r * 0.55, y: cy - r * 0.75))
+            cg.addLine(to: CGPoint(x: cx + r * 0.65, y: cy - r * 0.10))
+            cg.strokePath()
+        } else if upper.contains("LEFT") || upper.contains("左转") {
             cg.move(to: CGPoint(x: cx + r * 0.2, y: cy + r))
             cg.addLine(to: CGPoint(x: cx + r * 0.2, y: cy - r * 0.1))
             cg.addLine(to: CGPoint(x: cx - r, y: cy - r * 0.1))
@@ -1627,7 +1726,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             cg.addLine(to: CGPoint(x: cx - r, y: cy - r * 0.1))
             cg.addLine(to: CGPoint(x: cx - r * 0.5, y: cy + r * 0.4))
             cg.strokePath()
-        } else if upper.contains("RIGHT") {
+        } else if upper.contains("RIGHT") || upper.contains("右转") {
             cg.move(to: CGPoint(x: cx - r * 0.2, y: cy + r))
             cg.addLine(to: CGPoint(x: cx - r * 0.2, y: cy - r * 0.1))
             cg.addLine(to: CGPoint(x: cx + r, y: cy - r * 0.1))
@@ -1636,7 +1735,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             cg.addLine(to: CGPoint(x: cx + r, y: cy - r * 0.1))
             cg.addLine(to: CGPoint(x: cx + r * 0.5, y: cy + r * 0.4))
             cg.strokePath()
-        } else if upper.contains("TURN") || upper.contains("UTURN") {
+        } else if upper.contains("TURN") || upper.contains("UTURN") || upper.contains("掉头") {
             cg.move(to: CGPoint(x: cx + r * 0.5, y: cy + r))
             cg.addLine(to: CGPoint(x: cx + r * 0.5, y: cy - r * 0.2))
             cg.addArc(center: CGPoint(x: cx, y: cy - r * 0.2), radius: r * 0.5, startAngle: 0, endAngle: .pi, clockwise: true)
@@ -1679,7 +1778,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
     // MARK: - CVPixelBuffer & VideoToolbox H.264 编码（支持锁屏/解锁后会话失效自动重建）
 
-    private func makePixelBufferLocked(from cgImage: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+    private func acquirePixelBufferLocked(width: Int, height: Int) -> CVPixelBuffer? {
         guard width >= 16, height >= 16 else { return nil }
         if pixelPool == nil || poolWidth != width || poolHeight != height {
             pixelPool = nil
@@ -1701,20 +1800,6 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         guard let pool = pixelPool else { return nil }
         var dest: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dest) == kCVReturnSuccess, let dest else { return nil }
-        CVPixelBufferLockBaseAddress(dest, [])
-        defer { CVPixelBufferUnlockBaseAddress(dest, []) }
-        guard let base = CVPixelBufferGetBaseAddress(dest) else { return nil }
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        guard let ctx = CGContext(
-            data: base,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(dest),
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo
-        ) else { return nil }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return dest
     }
 
@@ -1803,9 +1888,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 let b1 = UInt32(bytes[offset + 1])
                 let b2 = UInt32(bytes[offset + 2])
                 let b3 = UInt32(bytes[offset + 3])
-                let length = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+                let uLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
                 offset += 4
-                guard offset + length <= total else { return }
+                guard uLen > 0, uLen <= UInt32(total - offset) else { return }
+                let length = Int(uLen)
                 output.append(contentsOf: [0, 0, 0, 1])
                 output.append(contentsOf: bytes[offset..<(offset + length)])
                 offset += length
@@ -1837,26 +1923,82 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return output
     }
 
-    // MARK: - CastWire 10920/10921/10922 TCP 协议栈
+    // MARK: - 极核 PXC / CastWire 协议栈（监听 10922/10711/10710 + 10921/10920，主动探测 10930）
 
     private func startListenersLocked() {
-        let endpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
+        let endpoints = [
+            (CastWire.portControl, "control"),
+            (CastWire.portIosMedia, "media-ios"),
+            (CastWire.portIosData, "data-ios"),
+            (CastWire.portMedia, "media"),
+            (CastWire.portData, "data"),
+        ]
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
         for (port, name) in endpoints {
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
-                  let listener = try? NWListener(using: .tcp, on: nwPort) else {
+                  let listener = try? NWListener(using: params, on: nwPort) else {
                 appendLog("TCP 端口 \(port) 监听失败")
                 continue
             }
             listener.newConnectionHandler = { [weak self] conn in
                 self?.acceptLocked(conn, channel: name)
             }
+            listener.stateUpdateHandler = { [weak self] state in
+                if case .failed(let err) = state {
+                    self?.appendLog("端口 \(port) 状态异常: \(err.localizedDescription)")
+                }
+            }
             listener.start(queue: queue)
             listeners.append(listener)
         }
     }
 
+    private func startAnnouncementProbeLocked() {
+        announcementTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(2500))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isRunning, self.connections.isEmpty else { return }
+            self.sendAnnouncementProbeOnceLocked()
+        }
+        timer.resume()
+        announcementTimer = timer
+    }
+
+    private func sendAnnouncementProbeOnceLocked() {
+        let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: nil)
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
+              let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        for host in targets {
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                switch state {
+                case .ready:
+                    conn?.send(content: packet, completion: .contentProcessed { _ in
+                        conn?.receive(minimumIncompleteLength: 16, maximumLength: 256) { data, _, _, _ in
+                            if let data, !data.isEmpty {
+                                self?.appendLog("极核仪表 \(host):10930 探针已应答，等待回连")
+                            }
+                            conn?.cancel()
+                        }
+                    })
+                case .failed, .cancelled:
+                    conn?.cancel()
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak conn] in
+                conn?.cancel()
+            }
+        }
+    }
+
     private func acceptLocked(_ connection: NWConnection, channel: String) {
         connections.append(connection)
+        if channel == "control" { controlConnection = connection }
         stateLock.lock(); _vehicleConnected = true; stateLock.unlock()
         appendLog("车机已接入 \(channel) 通道")
         connection.start(queue: queue)
@@ -1864,8 +2006,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func detachConnectionLocked(_ connection: NWConnection, channel: String) {
+        let key = ObjectIdentifier(connection)
+        keepaliveTimers.removeValue(forKey: key)?.cancel()
         connection.cancel()
         connections.removeAll { $0 === connection }
+        if controlConnection === connection {
+            controlConnection = nil
+            reverseStarted = false
+        }
         if pendingDataConnection === connection {
             pendingDataConnection = nil
             pendingDataPulls = 0
@@ -1882,21 +2030,25 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, complete, error in
             guard let self else { connection.cancel(); return }
             var bytes = buffer
-            if let chunk { bytes.append(chunk) }
+            if let chunk, !chunk.isEmpty { bytes.append(chunk) }
             if error != nil {
                 self.detachConnectionLocked(connection, channel: channel)
                 return
             }
             do {
-                let consumed = try self.consumeLocked(bytes, connection: connection, channel: channel)
-                bytes.removeFirst(consumed)
+                while !bytes.isEmpty {
+                    let consumed = try self.consumeLocked(bytes, connection: connection, channel: channel)
+                    guard consumed > 0 else { break }
+                    // 重新归零 Data.startIndex，彻底修复第二帧起 navReadI32LE/CastWire 下标越界闪退！
+                    bytes = Data(bytes.dropFirst(consumed))
+                }
                 if complete {
                     self.detachConnectionLocked(connection, channel: channel)
                     return
                 }
                 self.receiveLocked(connection, channel: channel, buffer: bytes)
             } catch {
-                self.appendLog("车机协议帧异常 (\(channel))")
+                self.appendLog("车机协议帧异常 (\(channel)): \(error.localizedDescription)")
                 self.detachConnectionLocked(connection, channel: channel)
             }
         }
@@ -1913,7 +2065,24 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, 0x00010740, 0x00010040:
                 try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
                 if request.type == CastWire.msgInfoB {
-                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, body: Data("{\"control\":1}".utf8)), on: connection)
+                    if !reverseStarted {
+                        reverseStarted = true
+                        let stateBody = (try? JSONSerialization.data(withJSONObject: ["state": 0, "msg": ""])) ?? Data()
+                        try sendLocked(CastWire.ControlFrame(type: CastWire.msgSessionState, code: 1, body: stateBody), on: connection)
+                        let dispRot: [String: Any] = ["displayRotation": 0, "width": min(canvasWidth, canvasHeight), "height": max(canvasWidth, canvasHeight), "enableAccessibility": false, "enableAOAHid": false, "mode": 2]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispRot) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfigRotated, code: 2, body: d), on: connection)
+                        }
+                        let dispMain: [String: Any] = ["displayRotation": 1, "width": canvasWidth, "height": canvasHeight, "enableAccessibility": false, "enableAOAHid": false, "mode": 1]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispMain) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfig, code: 3, body: d), on: connection)
+                        }
+                        try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayReset, code: 4), on: connection)
+                        if let d = try? JSONSerialization.data(withJSONObject: ["isMaskVisible": false]) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayMask, code: 5, body: d), on: connection)
+                        }
+                    }
+                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: 6, body: Data("{\"control\":1}".utf8)), on: connection)
                     startKeepaliveLocked(on: connection)
                 }
             case CastWire.msgClientInfoRequest:
@@ -1930,6 +2099,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 }
             case CastWire.msgSerialCheck:
                 try sendLocked(CastWire.ControlFrame(type: CastWire.msgSerialAck, code: request.code), on: connection)
+            case CastWire.msgButtonEvent, CastWire.msgSwitchFront:
+                try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
             default: break
             }
             return count
@@ -1939,11 +2110,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let count = CastWire.mediaHeader + bodyLength
         guard bytes.count >= count else { return 0 }
         guard let request = try CastWire.decodeMediaFrame(bytes) else { return count }
-        if channel == "media" {
-            try handleMediaLocked(request, connection: connection)
+        if channel == "media" || channel == "media-ios" {
+            try handleMediaLocked(request, connection: connection, iosMode: channel == "media-ios")
             return count
         }
         if request.command == CastWire.cmdPullFrame {
+            if channel == "data-ios" { isIosMediaMode = true }
             pendingDataConnection = connection
             pendingDataPulls += 1
             flushPendingDataPullLocked()
@@ -1951,21 +2123,27 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return count
     }
 
-    private func handleMediaLocked(_ request: CastWire.MediaFrame, connection: NWConnection) throws {
+    private func handleMediaLocked(_ request: CastWire.MediaFrame, connection: NWConnection, iosMode: Bool) throws {
         switch request.command {
         case CastWire.cmdConfigure:
-            let next = try CastWire.CaptureConfig.parse(request.body)
-            guard next.encoder == Int32(CastWire.codecAVC), next.fps > 0, next.bitrate > 0 else { return }
+            let parsed = try CastWire.CaptureConfig.parse(request.body)
+            let effW = max(64, min(3840, (parsed.width / 2) * 2))
+            let rawH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : parsed.height
+            let effH = max(64, min(2160, (rawH / 2) * 2))
+            let effFps = parsed.fps > 0 ? parsed.fps : 30
+            let effBitrate = parsed.bitrate > 0 ? parsed.bitrate : Int32(CastWire.defaultBitrate)
+            let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
+            let next = CastWire.CaptureConfig(width: effW, height: effH, fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             config = next
+            isIosMediaMode = iosMode
             latestFrame = nil
             sentFirstFrame = false
             mediaStarted = false
             frameIndex = 0
-            // 按车机协商分辨率自适应画幅（例如 AE3 Pro 1600x770）
-            canvasWidth = (next.width / 2) * 2
-            canvasHeight = (next.height / 2) * 2
+            canvasWidth = effW
+            canvasHeight = effH
             createEncoderLocked(config: next)
-            appendLog("车机协商画幅 \(next.width)x\(next.height) @ \(next.fps)fps")
+            appendLog("车机协商画幅 \(effW)x\(effH) @ \(effFps)fps (\(iosMode ? "iOS" : "CastWire"))")
             let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: next.width, height: next.height, extendedAck: next.extended)
             let response = next.extended ? fullReply : fullReply.prefix(8)
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdConfigureAck, serial: request.serial, body: Data(response)).encoded(), on: connection)
@@ -1988,6 +2166,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 drawAndPushFrameLocked(forceKeyFrame: true)
             }
             flushPendingDataPullLocked()
+        case CastWire.cmdScreenEvent:
+            break
         default: break
         }
     }
@@ -1995,10 +2175,11 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private func flushPendingDataPullLocked() {
         guard mediaStarted, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
         pendingDataPulls -= 1
-        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: config?.extended == true)
-        if config?.extended == true { frameIndex &+= 1 }
+        let useExtended = !isIosMediaMode && (config?.extended == true)
+        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtended)
+        if useExtended { frameIndex &+= 1 }
         if !sentFirstFrame {
-            if config?.extended != true {
+            if !useExtended {
                 payload = Data(repeating: 0, count: 8) + payload
             }
             sentFirstFrame = true
@@ -2012,6 +2193,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func startKeepaliveLocked(on connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        keepaliveTimers.removeValue(forKey: key)?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { [weak self, weak connection] in
@@ -2019,7 +2202,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
         }
         timer.resume()
-        keepaliveTimers.append(timer)
+        keepaliveTimers[key] = timer
     }
 
     private func sendLocked(_ frame: CastWire.ControlFrame, on connection: NWConnection) throws { try sendLocked(frame.encoded(), on: connection) }
@@ -2079,7 +2262,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func phoneInfoReplyLocked(for body: Data) -> Data? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+        var clean = body
+        while clean.last == 0 { clean.removeLast() }
+        guard let obj = try? JSONSerialization.jsonObject(with: clean) as? [String: Any],
               let huid = obj["HUID"] as? String, !huid.isEmpty,
               let pubSpki = rsaPublicKeySPKI,
               let signed = signHuid(huid) else { return nil }
@@ -2089,15 +2274,16 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             "phoneBrand": "Apple",
             "phoneModel": "iPhone",
             "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
-            "phoneOs": "Android",
+            "phoneOs": "iOS",
             "package": "io.github.lswlc33.zeehocoui",
-            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 91,
+            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 105,
             "token": 0,
             "pubkey": pubSpki.base64EncodedString(),
             "encryptedHUID": signed.base64EncodedString(),
             "bluetoothName": "",
             "supportH264IFrame": true,
-            "supportFunctionEx": 1073741952,
+            "supportFunction": 128,
+            "mirrorRequestReconnect": true,
         ]
         return try? JSONSerialization.data(withJSONObject: reply)
     }
@@ -2105,16 +2291,22 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private func stopLocked() {
         framePumpTimer?.cancel()
         framePumpTimer = nil
-        activeSnapshotter?.cancel()
-        activeSnapshotter = nil
-        keepaliveTimers.forEach { $0.cancel() }
+        announcementTimer?.cancel()
+        announcementTimer = nil
+        cancelMapSnapshotLocked()
+        if let ctrl = controlConnection {
+            try? sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: Int32(bitPattern: UInt32.max), body: Data("{\"control\":0}".utf8)), on: ctrl)
+        }
+        controlConnection = nil
+        reverseStarted = false
+        isIosMediaMode = false
+        keepaliveTimers.values.forEach { $0.cancel() }
         keepaliveTimers.removeAll()
         listeners.forEach { $0.cancel() }
         listeners.removeAll()
         connections.forEach { $0.cancel() }
         connections.removeAll()
         if let encoder {
-            VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(encoder)
             self.encoder = nil
         }
@@ -2124,7 +2316,6 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         config = nil
         lastSnapshot = nil
         lastSnapshotOrigin = nil
-        lastComposedImage = nil
         lastPixelBuffer = nil
         pendingDataConnection = nil
         pendingDataPulls = 0
@@ -2137,6 +2328,601 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         _vehicleConnected = false
         _latestPreviewImage = nil
         stateLock.unlock()
+    }
+}
+
+// MARK: - 极核仪表 CarPlay 投屏与 AE3 Pro 左车把物理按键桥接器（10930 自动握手 + 10922/10711/10710 直通 H.264 + 车把按键映射）
+
+final class ZeehoCarPlayInstrumentBridge {
+    static let shared = ZeehoCarPlayInstrumentBridge()
+
+    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.carplay-instrument", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private let phoneUUID = UUID().uuidString
+
+    private var _running = false
+    private var _vehicleConnected = false
+
+    private var targetWidth = 1024
+    private var targetHeight = 600
+    private var targetIPOverride: String?
+    private var onLog: ((String) -> Void)?
+    private var onConnectionState: ((Bool, String) -> Void)?
+    private var onKeyframeRequested: (() -> Void)?
+    private var keyTranslator: ZeehoHandlebarKeyTranslator?
+
+    private var listeners: [NWListener] = []
+    private var connections: [NWConnection] = []
+    private var controlConnection: NWConnection?
+    private var keepaliveTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    private var announcementTimer: DispatchSourceTimer?
+    private var reverseStarted = false
+    private var isIosMediaMode = true
+    private var mediaStarted = false
+    private var configured = false
+    private var useExtendedFrame = false
+    private var frameIndex: Int32 = 0
+
+    private var rsaPrivateKey: SecKey?
+    private var rsaPublicKeySPKI: Data?
+
+    private var pendingDataConnection: NWConnection?
+    private var pendingDataPulls = 0
+    private var cachedSps: Data?
+    private var cachedPps: Data?
+    private var latestFrame: Data?
+    private var latestFrameIsKey = false
+    private var sentFirstFrame = false
+
+    var isVehicleConnected: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _vehicleConnected
+    }
+
+    func start(
+        width: Int,
+        height: Int,
+        targetIPOverride: String?,
+        onLog: @escaping (String) -> Void,
+        onConnectionState: @escaping (Bool, String) -> Void,
+        onKeyframeRequested: @escaping () -> Void,
+        onControl: @escaping (CarPlayControl) -> Void
+    ) {
+        // 启动 CarPlay 仪表投屏前释放离屏导航推流端口
+        if OffscreenNavigationCastEngine.shared.isRunning {
+            _ = OffscreenNavigationCastEngine.shared.stop()
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopLocked()
+            self.targetWidth = max(320, (width / 2) * 2)
+            self.targetHeight = max(240, (height / 2) * 2)
+            self.targetIPOverride = targetIPOverride
+            self.onLog = onLog
+            self.onConnectionState = onConnectionState
+            self.onKeyframeRequested = onKeyframeRequested
+            self.keyTranslator = ZeehoHandlebarKeyTranslator(
+                keyMap: ZeehoHandlebarKeyMap.load(),
+                onControl: onControl,
+                onLog: onLog
+            )
+            self.ensureSessionKeyPair()
+            self.startListenersLocked()
+            self.startAnnouncementProbeLocked()
+            self.stateLock.lock()
+            self._running = true
+            self.stateLock.unlock()
+            let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: targetIPOverride)
+            let targetDesc = targets.first ?? CastWire.fallbackGoIP
+            onLog("极核 CarPlay 仪表桥接已就绪（10922/10711/10710），正在向 \(targetDesc):10930 发起握手…")
+            onConnectionState(false, "正在探测极核仪表 \(targetDesc):10930（请在车机切到投屏界面）")
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    func updateKeyMap(_ keyMap: ZeehoHandlebarKeyMap) {
+        queue.async { [weak self] in
+            self?.keyTranslator?.updateKeyMap(keyMap)
+        }
+    }
+
+    /// 接收 CarPlay 原生硬件编码的 H.264 Annex-B 访问单元，缓存 SPS/PPS 并直接投送至极核仪表
+    func enqueueH264(accessUnit: Data, isKeyFrame: Bool) {
+        guard !accessUnit.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let active = self._running
+            self.stateLock.unlock()
+            guard active else { return }
+
+            let units = (try? AnnexB.units(in: accessUnit)) ?? []
+            var hasSps = false
+            var hasPps = false
+            var hasSlice = false
+            for unit in units {
+                guard let first = unit.first else { continue }
+                let nalType = first & 0x1F
+                if nalType == 7 { self.cachedSps = unit; hasSps = true }
+                else if nalType == 8 { self.cachedPps = unit; hasPps = true }
+                else if nalType == 5 || nalType == 1 { hasSlice = true }
+            }
+            guard hasSlice else { return }
+
+            var packet = accessUnit
+            if isKeyFrame && (!hasSps || !hasPps), let sps = self.cachedSps, let pps = self.cachedPps {
+                var prefix = Data()
+                if !hasSps {
+                    prefix.append(contentsOf: [0, 0, 0, 1])
+                    prefix.append(sps)
+                }
+                if !hasPps {
+                    prefix.append(contentsOf: [0, 0, 0, 1])
+                    prefix.append(pps)
+                }
+                packet = prefix + accessUnit
+            }
+
+            self.latestFrame = packet
+            self.latestFrameIsKey = isKeyFrame
+            self.flushPendingDataPullLocked()
+        }
+    }
+
+    private func startListenersLocked() {
+        let endpoints = [
+            (CastWire.portControl, "control"),
+            (CastWire.portIosMedia, "media-ios"),
+            (CastWire.portIosData, "data-ios"),
+            (CastWire.portMedia, "media"),
+            (CastWire.portData, "data"),
+        ]
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        for (port, name) in endpoints {
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
+                  let listener = try? NWListener(using: params, on: nwPort) else {
+                onLog?("极核仪表端口 \(port) 监听失败")
+                continue
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.acceptLocked(conn, channel: name)
+            }
+            listener.start(queue: queue)
+            listeners.append(listener)
+        }
+    }
+
+    private func startAnnouncementProbeLocked() {
+        announcementTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(2500))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let running = self._running
+            self.stateLock.unlock()
+            guard running, self.connections.isEmpty else { return }
+            self.sendAnnouncementProbeOnceLocked()
+        }
+        timer.resume()
+        announcementTimer = timer
+    }
+
+    private func sendAnnouncementProbeOnceLocked() {
+        let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: targetIPOverride)
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
+              let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        for host in targets {
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                switch state {
+                case .ready:
+                    conn?.send(content: packet, completion: .contentProcessed { _ in
+                        conn?.receive(minimumIncompleteLength: 16, maximumLength: 256) { data, _, _, _ in
+                            if let data, !data.isEmpty {
+                                self?.onLog?("极核仪表 \(host):10930 已应答，正在建立投屏通道")
+                            }
+                            conn?.cancel()
+                        }
+                    })
+                case .failed, .cancelled:
+                    conn?.cancel()
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak conn] in
+                conn?.cancel()
+            }
+        }
+    }
+
+    private func acceptLocked(_ connection: NWConnection, channel: String) {
+        connections.append(connection)
+        if channel == "control" { controlConnection = connection }
+        stateLock.lock(); _vehicleConnected = true; stateLock.unlock()
+        onLog?("极核仪表已回连 \(channel) 通道")
+        onConnectionState?(true, "极核仪表已连接 · 车把按键映射已启用")
+        connection.start(queue: queue)
+        receiveLocked(connection, channel: channel, buffer: Data())
+    }
+
+    private func detachConnectionLocked(_ connection: NWConnection, channel: String) {
+        let key = ObjectIdentifier(connection)
+        keepaliveTimers.removeValue(forKey: key)?.cancel()
+        connection.cancel()
+        connections.removeAll { $0 === connection }
+        if controlConnection === connection {
+            controlConnection = nil
+            reverseStarted = false
+        }
+        if pendingDataConnection === connection {
+            pendingDataConnection = nil
+            pendingDataPulls = 0
+        }
+        if connections.isEmpty {
+            stateLock.lock(); _vehicleConnected = false; stateLock.unlock()
+            mediaStarted = false
+            configured = false
+            sentFirstFrame = false
+            onLog?("极核仪表已断开，等待自动重连")
+            onConnectionState?(false, "等待极核仪表重连（10930 探测中）")
+        }
+    }
+
+    private func receiveLocked(_ connection: NWConnection, channel: String, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, complete, error in
+            guard let self else { connection.cancel(); return }
+            var bytes = buffer
+            if let chunk, !chunk.isEmpty { bytes.append(chunk) }
+            if error != nil {
+                self.detachConnectionLocked(connection, channel: channel)
+                return
+            }
+            do {
+                while !bytes.isEmpty {
+                    let consumed = try self.consumeLocked(bytes, connection: connection, channel: channel)
+                    guard consumed > 0 else { break }
+                    bytes = Data(bytes.dropFirst(consumed))
+                }
+                if complete {
+                    self.detachConnectionLocked(connection, channel: channel)
+                    return
+                }
+                self.receiveLocked(connection, channel: channel, buffer: bytes)
+            } catch {
+                self.onLog?("极核协议帧异常 (\(channel)): \(error.localizedDescription)")
+                self.detachConnectionLocked(connection, channel: channel)
+            }
+        }
+    }
+
+    private func consumeLocked(_ bytes: Data, connection: NWConnection, channel: String) throws -> Int {
+        if channel == "control" {
+            guard bytes.count >= CastWire.controlHeader else { return 0 }
+            let count = Int(bytes.navReadI32LE(at: 4))
+            guard count >= CastWire.controlMin, count <= CastWire.controlMax else { throw CastWire.CodecError.invalidControlLength(count) }
+            guard bytes.count >= count else { return 0 }
+            guard let request = try CastWire.decodeControlFrame(bytes) else { return count }
+            switch request.type {
+            case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, 0x00010740, 0x00010040:
+                try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
+                if request.type == CastWire.msgInfoB {
+                    if !reverseStarted {
+                        reverseStarted = true
+                        let stateBody = (try? JSONSerialization.data(withJSONObject: ["state": 0, "msg": ""])) ?? Data()
+                        try sendLocked(CastWire.ControlFrame(type: CastWire.msgSessionState, code: 1, body: stateBody), on: connection)
+                        let dispRot: [String: Any] = ["displayRotation": 0, "width": min(targetWidth, targetHeight), "height": max(targetWidth, targetHeight), "enableAccessibility": false, "enableAOAHid": false, "mode": 2]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispRot) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfigRotated, code: 2, body: d), on: connection)
+                        }
+                        let dispMain: [String: Any] = ["displayRotation": 1, "width": targetWidth, "height": targetHeight, "enableAccessibility": false, "enableAOAHid": false, "mode": 1]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispMain) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfig, code: 3, body: d), on: connection)
+                        }
+                        try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayReset, code: 4), on: connection)
+                        if let d = try? JSONSerialization.data(withJSONObject: ["isMaskVisible": false]) {
+                            try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayMask, code: 5, body: d), on: connection)
+                        }
+                    }
+                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: 6, body: Data("{\"control\":1}".utf8)), on: connection)
+                    startKeepaliveLocked(on: connection)
+                }
+            case CastWire.msgClientInfoRequest:
+                if let reply = phoneInfoReplyLocked(for: request.body) {
+                    try sendLocked(CastWire.ControlFrame(type: CastWire.msgClientInfo, code: request.code, body: reply), on: connection)
+                    onLog?("极核仪表身份握手完成")
+                }
+            case CastWire.msgButtonEvent:
+                try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
+                if let (code, type) = Self.parsePxcButtonPayload(request.body) {
+                    keyTranslator?.handle(.pxcButton(code: code, type: type))
+                }
+            case CastWire.msgSwitchFront:
+                try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
+                keyTranslator?.handle(.switchFront)
+            case 0x00010450:
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let offsetMs = Int64(TimeZone.current.secondsFromGMT()) * 1000
+                let payload: [String: Any] = ["time": nowMs, "currentTime": nowMs + offsetMs, "currentTimeZone": TimeZone.current.identifier]
+                if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                    try sendLocked(CastWire.ControlFrame(type: request.type + 1, code: request.code, body: data), on: connection)
+                }
+            case CastWire.msgSerialCheck:
+                try sendLocked(CastWire.ControlFrame(type: CastWire.msgSerialAck, code: request.code), on: connection)
+            default: break
+            }
+            return count
+        }
+        guard bytes.count >= CastWire.mediaHeader else { return 0 }
+        let bodyLength = Int(bytes.navReadU16LE(at: 2))
+        let count = CastWire.mediaHeader + bodyLength
+        guard bytes.count >= count else { return 0 }
+        guard let request = try CastWire.decodeMediaFrame(bytes) else { return count }
+        if channel == "media" || channel == "media-ios" {
+            try handleMediaLocked(request, connection: connection, iosMode: channel == "media-ios")
+            return count
+        }
+        if request.command == CastWire.cmdPullFrame {
+            if channel == "data-ios" { isIosMediaMode = true }
+            pendingDataConnection = connection
+            pendingDataPulls += 1
+            flushPendingDataPullLocked()
+        }
+        return count
+    }
+
+    private func handleMediaLocked(_ request: CastWire.MediaFrame, connection: NWConnection, iosMode: Bool) throws {
+        switch request.command {
+        case CastWire.cmdConfigure:
+            let parsed = try CastWire.CaptureConfig.parse(request.body)
+            isIosMediaMode = iosMode
+            useExtendedFrame = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
+            configured = true
+            mediaStarted = false
+            sentFirstFrame = false
+            frameIndex = 0
+            let replyW = targetWidth
+            let replyH = targetHeight
+            let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: replyW, height: replyH, extendedAck: useExtendedFrame)
+            let response = useExtendedFrame ? fullReply : fullReply.prefix(8)
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdConfigureAck, serial: request.serial, body: Data(response)).encoded(), on: connection)
+            onLog?("极核仪表已协商 CarPlay 视频流 \(replyW)×\(replyH)")
+        case CastWire.cmdHeartbeatA:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdHeartbeatAReply, serial: request.serial, body: CastWire.heartbeatReply).encoded(), on: connection)
+        case CastWire.cmdHeartbeatB:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdHeartbeatBReply, serial: request.serial).encoded(), on: connection)
+        case CastWire.cmdViewConfig:
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdViewConfigReply, serial: request.serial, body: Data(CastWire.viewConfigReplyJSON.utf8)).encoded(), on: connection)
+        case CastWire.cmdStart:
+            guard configured else { return }
+            mediaStarted = true
+            sentFirstFrame = false
+            try sendLocked(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
+            onLog?("极核仪表开始拉取 CarPlay 画面，正在请求关键帧")
+            onConnectionState?(true, "极核仪表正在显示 CarPlay · 车把按键已生效")
+            onKeyframeRequested?()
+            flushPendingDataPullLocked()
+        case CastWire.cmdScreenEvent:
+            // 真机 BACK (0x0414) / HOME (0x0412) 系统键经 0x20 媒体辅控帧上报
+            if request.body.count >= 10 {
+                let eventType = Int16(bitPattern: request.body.navReadU16LE(at: 0))
+                let keyValue = Int16(bitPattern: request.body.navReadU16LE(at: 8))
+                if eventType == 4 {
+                    keyTranslator?.handle(.systemKey(keyValue: keyValue))
+                }
+            }
+        default: break
+        }
+    }
+
+    private func flushPendingDataPullLocked() {
+        guard mediaStarted, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
+        if !sentFirstFrame && !latestFrameIsKey {
+            // 首帧等待关键帧，避免极核解码器花屏
+            onKeyframeRequested?()
+            return
+        }
+        pendingDataPulls -= 1
+        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtendedFrame)
+        if useExtendedFrame { frameIndex &+= 1 }
+        if !sentFirstFrame {
+            if !useExtendedFrame {
+                payload = Data(repeating: 0, count: 8) + payload
+            }
+            sentFirstFrame = true
+            let byteCount = payload.count
+            connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                self?.onLog?(error == nil ? "CarPlay 首帧已投送至极核仪表 (\(byteCount) B)" : "CarPlay 首帧发送失败")
+            })
+        } else {
+            connection.send(content: payload, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func startKeepaliveLocked(on connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        keepaliveTimers.removeValue(forKey: key)?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
+        }
+        timer.resume()
+        keepaliveTimers[key] = timer
+    }
+
+    private func sendLocked(_ frame: CastWire.ControlFrame, on connection: NWConnection) throws { try sendLocked(frame.encoded(), on: connection) }
+    private func sendLocked(_ data: Data, on connection: NWConnection) throws { connection.send(content: data, completion: .contentProcessed { _ in }) }
+
+    private func ensureSessionKeyPair() {
+        guard rsaPrivateKey == nil else { return }
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 1024,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
+              let pub = SecKeyCopyPublicKey(priv),
+              let pkcs1 = SecKeyCopyExternalRepresentation(pub, &error) as Data? else { return }
+        rsaPrivateKey = priv
+        rsaPublicKeySPKI = Self.wrapRSAPublicKeySPKI(pkcs1)
+    }
+
+    private static func wrapRSAPublicKeySPKI(_ pkcs1: Data) -> Data {
+        let algId = Data([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00])
+        var bitStringBody = Data([0x00])
+        bitStringBody.append(pkcs1)
+        let bitString = asn1(tag: 0x03, content: bitStringBody)
+        var seqBody = Data()
+        seqBody.append(algId)
+        seqBody.append(bitString)
+        return asn1(tag: 0x30, content: seqBody)
+    }
+
+    private static func asn1(tag: UInt8, content: Data) -> Data {
+        var out = Data([tag])
+        let len = content.count
+        if len < 128 {
+            out.append(UInt8(len))
+        } else if len < 256 {
+            out.append(contentsOf: [0x81, UInt8(len)])
+        } else {
+            out.append(contentsOf: [0x82, UInt8((len >> 8) & 0xff), UInt8(len & 0xff)])
+        }
+        out.append(content)
+        return out
+    }
+
+    private func signHuid(_ huid: String) -> Data? {
+        ensureSessionKeyPair()
+        guard let priv = rsaPrivateKey else { return nil }
+        let payload = Data(huid.utf8)
+        let blockSize = SecKeyGetBlockSize(priv)
+        guard payload.count <= blockSize - 11 else { return nil }
+        var padded = Data([0x00, 0x01])
+        padded.append(Data(repeating: 0xff, count: blockSize - 3 - payload.count))
+        padded.append(0x00)
+        padded.append(payload)
+        var error: Unmanaged<CFError>?
+        return SecKeyCreateSignature(priv, .rsaSignatureRaw, padded as CFData, &error) as Data?
+    }
+
+    private func phoneInfoReplyLocked(for body: Data) -> Data? {
+        var clean = body
+        while clean.last == 0 { clean.removeLast() }
+        guard let obj = try? JSONSerialization.jsonObject(with: clean) as? [String: Any],
+              let huid = obj["HUID"] as? String, !huid.isEmpty,
+              let pubSpki = rsaPublicKeySPKI,
+              let signed = signHuid(huid) else { return nil }
+        let reply: [String: Any] = [
+            "pxcVersion": "1.0.2",
+            "phoneUUID": phoneUUID,
+            "phoneBrand": "Apple",
+            "phoneModel": "iPhone",
+            "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+            "phoneOs": "iOS",
+            "package": "io.github.lswlc33.zeehocoui",
+            "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 105,
+            "token": 0,
+            "pubkey": pubSpki.base64EncodedString(),
+            "encryptedHUID": signed.base64EncodedString(),
+            "bluetoothName": "",
+            "supportH264IFrame": true,
+            "supportFunction": 128,
+            "mirrorRequestReconnect": true,
+        ]
+        return try? JSONSerialization.data(withJSONObject: reply)
+    }
+
+    private static func parsePxcButtonPayload(_ body: Data) -> (code: Int, type: Int)? {
+        var clean = body
+        while clean.last == 0 { clean.removeLast() }
+        guard let obj = try? JSONSerialization.jsonObject(with: clean) as? [String: Any] else { return nil }
+        func intVal(_ raw: Any?) -> Int? {
+            if let i = raw as? Int { return i }
+            if let n = raw as? NSNumber { return n.intValue }
+            if let s = raw as? String { return Int(s) }
+            return nil
+        }
+        guard let code = intVal(obj["code"]), let type = intVal(obj["type"]) else { return nil }
+        return (code, type)
+    }
+
+    private func stopLocked() {
+        announcementTimer?.cancel()
+        announcementTimer = nil
+        if let ctrl = controlConnection {
+            try? sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: Int32(bitPattern: UInt32.max), body: Data("{\"control\":0}".utf8)), on: ctrl)
+        }
+        controlConnection = nil
+        reverseStarted = false
+        keepaliveTimers.values.forEach { $0.cancel() }
+        keepaliveTimers.removeAll()
+        listeners.forEach { $0.cancel() }
+        listeners.removeAll()
+        connections.forEach { $0.cancel() }
+        connections.removeAll()
+        keyTranslator?.reset()
+        pendingDataConnection = nil
+        pendingDataPulls = 0
+        latestFrame = nil
+        latestFrameIsKey = false
+        cachedSps = nil
+        cachedPps = nil
+        sentFirstFrame = false
+        mediaStarted = false
+        configured = false
+        frameIndex = 0
+        stateLock.lock()
+        _running = false
+        _vehicleConnected = false
+        stateLock.unlock()
+    }
+}
+
+private enum ZeehoCastNetHelper {
+    /// 自动推导当前 Wi-Fi 网段网关 IP（如 192.168.0.1 / 192.168.43.1 / 192.168.49.1），用于向极核仪表 10930 端口主动发送投屏探针
+    static func candidateGatewayIPs(override: String?) -> [String] {
+        var ips: [String] = []
+        if let override = override?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            ips.append(override)
+        }
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            defer { freeifaddrs(ifaddr) }
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let ptr = cursor {
+                let ifa = ptr.pointee
+                if ifa.ifa_addr?.pointee.sa_family == UInt8(AF_INET) {
+                    let name = String(cString: ifa.ifa_name)
+                    if name == "en0" || name == "en1" {
+                        var addr = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(ifa.ifa_addr, socklen_t(ifa.ifa_addr.pointee.sa_len), &addr, socklen_t(addr.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let ip = String(cString: addr)
+                            let parts = ip.split(separator: ".")
+                            if parts.count == 4 {
+                                let gw = "\(parts[0]).\(parts[1]).\(parts[2]).1"
+                                if !ips.contains(gw) { ips.append(gw) }
+                            }
+                        }
+                    }
+                }
+                cursor = ifa.ifa_next
+            }
+        }
+        if !ips.contains(CastWire.fallbackGoIP) {
+            ips.append(CastWire.fallbackGoIP)
+        }
+        return ips
     }
 }
 
@@ -2154,9 +2940,11 @@ private let offscreenNavCastOutput: VTCompressionOutputCallback = { refcon, _, s
 
 private extension Data {
     func navReadI32LE(at offset: Int) -> Int32 {
-        Int32(bitPattern: UInt32(self[offset]) | UInt32(self[offset + 1]) << 8 | UInt32(self[offset + 2]) << 16 | UInt32(self[offset + 3]) << 24)
+        let i = startIndex + offset
+        return Int32(bitPattern: UInt32(self[i]) | UInt32(self[i + 1]) << 8 | UInt32(self[i + 2]) << 16 | UInt32(self[i + 3]) << 24)
     }
     func navReadU16LE(at offset: Int) -> UInt16 {
-        UInt16(self[offset]) | UInt16(self[offset + 1]) << 8
+        let i = startIndex + offset
+        return UInt16(self[i]) | UInt16(self[i + 1]) << 8
     }
 }

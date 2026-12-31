@@ -9,7 +9,6 @@ struct HomeTabView: View {
     var isTabActive: Bool = true
 
     @State private var pendingControlAction: ZeehoCloudClient.RemoteControlAction?
-    @State private var showMapAppSheet = false
     @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
     @State private var cachedWallpaperImage: UIImage?
     @State private var cachedWallpaperName: String = ""
@@ -84,35 +83,27 @@ struct HomeTabView: View {
             reloadHomeWallpaperIfNeeded()
         }
         .refreshable {
+            AppleHaptics.light()
             await appState.refreshAll(silent: false)
         }
-        .confirmationDialog(
+        // 使用 Apple 标准居中 Alert 替代 confirmationDialog，彻底杜绝 iOS 26/27 液态玻璃弹窗指向偏移到底部地图的问题
+        .alert(
             "确认执行 4G 远程控车？",
-            isPresented: Binding(get: { pendingControlAction != nil }, set: { if !$0 { pendingControlAction = nil } }),
-            titleVisibility: .visible
+            isPresented: Binding(get: { pendingControlAction != nil }, set: { if !$0 { pendingControlAction = nil } })
         ) {
+            Button("取消", role: .cancel) {
+                AppleHaptics.light()
+                pendingControlAction = nil
+            }
             if let act = pendingControlAction {
                 Button(act.rawValue, role: (act == .unlock || act == .openSeat) ? .destructive : nil) {
+                    AppleHaptics.rigid()
                     pendingControlAction = nil
                     Task { await appState.executeRemoteControl(act) }
                 }
             }
-            Button("取消", role: .cancel) { pendingControlAction = nil }
         } message: {
             Text("即将通过 4G 云端向 \(appState.selectedVehicle?.name ?? "当前车辆") 发送「\(pendingControlAction?.rawValue ?? "")」指令。")
-        }
-        .confirmationDialog("选择已安装的导航应用", isPresented: $showMapAppSheet, titleVisibility: .visible) {
-            if let coord = selectedNavigationCoordinate {
-                let destName = mapFocusTarget == .vehicle
-                    ? (appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置")
-                    : "我的位置"
-                ForEach(installedMapApps) { app in
-                    Button(app.title) {
-                        InstalledMapNavigator.openNavigation(appId: app.id, coordinate: coord, destinationName: destName)
-                    }
-                }
-            }
-            Button("取消", role: .cancel) {}
         }
     }
 
@@ -155,7 +146,15 @@ struct HomeTabView: View {
             Button {
                 path.append(.messages)
             } label: {
-                circleTopIcon("envelope")
+                ZStack(alignment: .topTrailing) {
+                    circleTopIcon("envelope")
+                    if appState.messages.contains(where: { !$0.isRead }) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 9, height: 9)
+                            .offset(x: -4, y: 4)
+                    }
+                }
             }
 
             Button {
@@ -321,18 +320,22 @@ struct HomeTabView: View {
                 icon: vehicle.isLocked ? "lock.open.fill" : "lock.fill",
                 tint: vehicle.isLocked ? .blue : .orange
             ) {
+                AppleHaptics.medium()
                 pendingControlAction = lockAction
             }
 
             controlButton(title: "开坐垫", icon: "archivebox.fill", tint: .indigo) {
+                AppleHaptics.medium()
                 pendingControlAction = .openSeat
             }
 
             controlButton(title: "闪灯寻车", icon: "light.beacon.max.fill", tint: .cyan) {
+                AppleHaptics.medium()
                 pendingControlAction = .findFlash
             }
 
             controlButton(title: "鸣笛寻车", icon: "speaker.wave.3.fill", tint: .teal) {
+                AppleHaptics.medium()
                 pendingControlAction = .findHorn
             }
         }
@@ -456,8 +459,20 @@ struct HomeTabView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button {
-                    showMapAppSheet = true
+                Menu {
+                    if let coord = selectedNavigationCoordinate {
+                        let destName = mapFocusTarget == .vehicle
+                            ? (appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置")
+                            : "我的位置"
+                        ForEach(installedMapApps) { app in
+                            Button {
+                                AppleHaptics.light()
+                                InstalledMapNavigator.openNavigation(appId: app.id, coordinate: coord, destinationName: destName)
+                            } label: {
+                                Label(app.title, systemImage: app.icon)
+                            }
+                        }
+                    }
                 } label: {
                     Label("导航", systemImage: "arrow.triangle.turn.up.right.circle.fill")
                         .font(.caption.weight(.semibold))
@@ -546,6 +561,7 @@ struct HomeTabView: View {
             syncHomeMapCamera(for: vehicle)
         }
         .onChange(of: mapFocusTarget) { _, target in
+            AppleHaptics.selection()
             if target == .me {
                 userLoc.requestOnce()
             }

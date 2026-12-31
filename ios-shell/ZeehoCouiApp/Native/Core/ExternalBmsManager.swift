@@ -206,20 +206,24 @@ struct MultiBmsStreamDecoder {
             return (0...20_000).contains(c) ? c : nil
         }()
 
-        // 化学类型识别：优先读取 core+60 标志字 (0xFAF1=铁锂, 0xFAF2=三元锂, 0xFAF3=钛酸锂)，回退按单体均压推断
+        // 电芯化学体系识别：以单体真实电压物理特征为第一依据（防止不同固件 core+60 标志字将 20S 三元锂误判为磷酸铁锂导致额定电压跳成 64V）
         let chemistry: String = {
+            let avg = cells.isEmpty ? (voltage / Double(max(1, cellCount))) : (cells.reduce(0, +) / Double(cells.count))
+            let maxCell = cells.max() ?? avg
+            if avg < 2.75 { return "钛酸锂" }
+            // 三元锂物理判据：任意单体 ≥3.66V 或非极满电段均压 ≥3.42V（磷酸铁锂平台 3.20–3.36V，不可能稳定高于该值）
+            if maxCell >= 3.66 || (avg >= 3.42 && socInt <= 95) {
+                return "三元锂"
+            }
+            // 仅在中段 SOC（30%–90%）且均压落于 3.05V–3.38V 铁锂平台区时才判定为磷酸铁锂
+            if (30...90).contains(socInt) && (3.05...3.38).contains(avg) {
+                return "磷酸铁锂"
+            }
             if core + 61 < bytes.count {
                 let code = u16(core + 60)
-                switch code {
-                case 0xFAF1: return "磷酸铁锂"
-                case 0xFAF2: return "三元锂"
-                case 0xFAF3, 0xFAF4: return "钛酸锂"
-                default: break
-                }
+                if code == 0xFAF3 || code == 0xFAF4 { return "钛酸锂" }
+                if code == 0xFAF2 { return "三元锂" }
             }
-            let avg = cells.isEmpty ? (voltage / Double(max(1, cellCount))) : (cells.reduce(0, +) / Double(cells.count))
-            if avg < 2.75 { return "钛酸锂" }
-            if avg >= 3.45 && socInt < 85 { return "三元锂" }
             // AE3 Pro 20S 标准为三元锂
             return cellCount == 20 ? "三元锂" : "锂电池"
         }()

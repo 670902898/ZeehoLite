@@ -542,6 +542,7 @@ struct OffscreenNavCastView: View {
                     .buttonStyle(.plain)
 
                     Button {
+                        AppleHaptics.medium()
                         toggleDashboardCast()
                     } label: {
                         Label(isStreaming ? "停止投屏" : "投屏到仪表", systemImage: isStreaming ? "tv.slash" : "airplayvideo")
@@ -586,6 +587,7 @@ struct OffscreenNavCastView: View {
                     Spacer()
 
                     Button {
+                        AppleHaptics.medium()
                         toggleDashboardCast()
                     } label: {
                         Label(isStreaming ? "停止推流" : "巡航投屏", systemImage: isStreaming ? "stop.fill" : "play.fill")
@@ -760,8 +762,8 @@ struct OffscreenNavCastView: View {
               let minLon = lons.min(), let maxLon = lons.max() else { return }
         let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) * 0.5, longitude: (minLon + maxLon) * 0.5)
         let span = MKCoordinateSpan(
-            latitudeDelta: max(0.006, (maxLat - minLat) * 1.45),
-            longitudeDelta: max(0.006, (maxLon - minLon) * 1.45)
+            latitudeDelta: min(120.0, max(0.006, (maxLat - minLat) * 1.45)),
+            longitudeDelta: min(160.0, max(0.006, (maxLon - minLon) * 1.45))
         )
         withAnimation(.easeInOut(duration: 0.35)) {
             cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
@@ -996,15 +998,20 @@ struct ScreenMirrorCastView: View {
     }
 }
 
-// MARK: - 3. Apple MFi CarPlay 桥接页（对接 NativeCarPlayDelegate / CarPlaySessionController）
+// MARK: - 3. Apple MFi CarPlay 桥接页（本机多点触控 + 极核 10930 仪表投屏 + AE3 Pro 车把物理按键映射）
 
 struct CarPlayHostView: View {
     @EnvironmentObject private var appState: NativeAppState
     @State private var phaseText = "Idle"
     @State private var statusDetail = "等待启动本机 CarPlay 虚拟配件服务"
+    @State private var dashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
+    @State private var dashboardDetail = "待机（启动后自动向车机 10930 发起投屏握手）"
     @State private var logs: [String] = []
     @State private var fps = "60"
     @State private var codec = "h264"
+    @State private var resolutionPreset = "1024x600"
+    @State private var castToDashboard = true
+    @State private var isCarPlayFullscreen = false
     @State private var ssid = ""
     @State private var wifiPassword = ""
     @State private var detectedSourceText = ""
@@ -1012,6 +1019,7 @@ struct CarPlayHostView: View {
     @State private var currentWifiIp = ""
     @State private var showPasswordPlain = false
     @State private var isDetectingWifi = false
+    @State private var keyMap = ZeehoHandlebarKeyMap.load()
 
     private var vehicleWifiSyncKey: String {
         "\(appState.selectedVehicle?.vinNo ?? "")|\(appState.selectedVehicle?.wifiSsid ?? "")|\(appState.selectedVehicle?.wifiPassword ?? "")"
@@ -1037,27 +1045,92 @@ struct CarPlayHostView: View {
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
 
-                    NativeUIViewHost {
-                        NativeCarPlayDelegate.shared.previewView
+                    if castToDashboard {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(dashboardLinked ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(dashboardDetail)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(dashboardLinked ? Color.green : Color.secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background((dashboardLinked ? Color.green : Color.orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .frame(height: 210)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    ZStack(alignment: .topTrailing) {
+                        if !isCarPlayFullscreen {
+                            NativeUIViewHost {
+                                NativeCarPlayDelegate.shared.previewView
+                            }
+                            .frame(height: 224)
+                            .background(Color.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(Color.black)
+                                .frame(height: 224)
+                                .overlay(
+                                    Text("全屏触控操控中…")
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.75))
+                                )
+                        }
+
+                        Button {
+                            isCarPlayFullscreen = true
+                        } label: {
+                            Label("全屏触控", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(10)
+                    }
+
+                    Text("支持直接在画面内点按/滑动操控 CarPlay；点右上角「全屏触控」可获得无滚动干扰的横屏顺滑触控体验。")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+
+                    // 快捷虚拟操控栏（可随时验证 HID 主页/返回/上下/确认/播停/Siri）
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            carPlayQuickControlButton(.home)
+                            carPlayQuickControlButton(.back)
+                            carPlayQuickControlButton(.knobPrevious)
+                            carPlayQuickControlButton(.select)
+                            carPlayQuickControlButton(.knobNext)
+                            carPlayQuickControlButton(.playPause)
+                            carPlayQuickControlButton(.siri)
+                        }
+                    }
 
                     HStack(spacing: 12) {
                         Button {
+                            AppleHaptics.medium()
                             let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
                             let cleanPwd = wifiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !cleanSsid.isEmpty && !cleanPwd.isEmpty {
                                 _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: cleanSsid, password: cleanPwd)
                             }
+                            let dims = resolutionPreset == "1280x720" ? ("1280", "720") : ("1024", "600")
+                            let effectiveCodec = castToDashboard ? "h264" : codec
+                            if castToDashboard && codec != "h264" {
+                                codec = "h264"
+                            }
                             let ok = NativeCarPlayDelegate.shared.start(options: [
                                 "fps": fps,
-                                "codec": codec,
+                                "codec": effectiveCodec,
                                 "ssid": cleanSsid,
                                 "password": cleanPwd,
-                                "width": "1280",
-                                "height": "720",
+                                "width": dims.0,
+                                "height": dims.1,
+                                "castToDashboard": castToDashboard ? "true" : "false",
                             ])
                             if !ok {
                                 appState.showToast("启动失败：请确认已连接车机或同一局域网 Wi-Fi")
@@ -1079,9 +1152,45 @@ struct CarPlayHostView: View {
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
+                // AE3 Pro 左侧车把物理按键映射配置卡片（1:1 对齐 Z-Link 0x1030/0x1050/0x1051/0x1070/0x0414）
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("车机 Wi-Fi 自动识别与编码")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AE3 Pro 车把按键映射")
+                                .font(.headline)
+                            Text("车机投屏连接后自动接收左把件物理按键控制 CarPlay")
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer()
+                        Button("恢复默认") {
+                            keyMap = .defaults
+                            NativeCarPlayDelegate.shared.updateHandlebarKeyMap(keyMap)
+                            appState.showToast("已恢复 AE3 Pro 默认车把按键映射")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    handlebarKeyPickerRow("* 自定义键 · 短按", selection: $keyMap.customShort)
+                    handlebarKeyPickerRow("* 自定义键 · 双击", selection: $keyMap.customDouble)
+                    handlebarKeyPickerRow("* 自定义键 · 长按", selection: $keyMap.customLong)
+                    Divider()
+                    handlebarKeyPickerRow("▲ 上键（支持长按连发）", selection: $keyMap.upAction)
+                    handlebarKeyPickerRow("▼ 下键（支持长按连发）", selection: $keyMap.downAction)
+                    handlebarKeyPickerRow("SET 确认键", selection: $keyMap.setAction)
+                    handlebarKeyPickerRow("BACK 返回键", selection: $keyMap.backAction)
+                }
+                .padding(18)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .onChange(of: keyMap) { _, newVal in
+                    NativeCarPlayDelegate.shared.updateHandlebarKeyMap(newVal)
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("车机 Wi-Fi 自动识别与投屏编码")
                             .font(.headline)
                         Spacer()
                         Button {
@@ -1094,6 +1203,9 @@ struct CarPlayHostView: View {
                         .controlSize(.small)
                         .disabled(isDetectingWifi)
                     }
+
+                    Toggle("同时投屏到极核仪表（自动 10930 握手 + 车把控制）", isOn: $castToDashboard)
+                        .font(.subheadline)
 
                     // 自动识别状态提示条
                     HStack(spacing: 8) {
@@ -1123,6 +1235,12 @@ struct CarPlayHostView: View {
                     .padding(10)
                     .background((!ssid.isEmpty && !wifiPassword.isEmpty ? Color.green : Color.orange).opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+                    Picker("仪表画幅", selection: $resolutionPreset) {
+                        Text("1024×600 极核满屏").tag("1024x600")
+                        Text("1280×720 高清宽屏").tag("1280x720")
+                    }
+                    .pickerStyle(.segmented)
+
                     Picker("帧率上限", selection: $fps) {
                         Text("30 FPS").tag("30")
                         Text("60 FPS").tag("60")
@@ -1130,7 +1248,7 @@ struct CarPlayHostView: View {
                     .pickerStyle(.segmented)
 
                     Picker("视频编码", selection: $codec) {
-                        Text("H.264").tag("h264")
+                        Text("H.264（仪表投屏必选）").tag("h264")
                         Text("H.265 / HEVC").tag("h265")
                     }
                     .pickerStyle(.segmented)
@@ -1187,8 +1305,8 @@ struct CarPlayHostView: View {
 
                 if !logs.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("CarPlay 协议日志").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
-                        ForEach(Array(logs.suffix(8).enumerated()), id: \.offset) { _, line in
+                        Text("CarPlay 与极核投屏日志").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
+                        ForEach(Array(logs.suffix(12).enumerated()), id: \.offset) { _, line in
                             Text(line).font(.system(.caption2, design: .monospaced)).foregroundStyle(Color.secondary)
                         }
                     }
@@ -1202,17 +1320,27 @@ struct CarPlayHostView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Apple CarPlay")
         .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(isPresented: $isCarPlayFullscreen) {
+            CarPlayFullscreenTouchView(isPresented: $isCarPlayFullscreen)
+        }
         .onAppear {
+            dashboardLinked = NativeCarPlayDelegate.shared.isDashboardLinked
             NativeCarPlayDelegate.shared.onState = { phase, msg in
                 DispatchQueue.main.async {
                     phaseText = phase
                     statusDetail = msg
                 }
             }
+            NativeCarPlayDelegate.shared.onDashboardState = { linked, detail in
+                DispatchQueue.main.async {
+                    dashboardLinked = linked
+                    dashboardDetail = detail
+                }
+            }
             NativeCarPlayDelegate.shared.onLog = { line in
                 DispatchQueue.main.async {
                     logs.append(line)
-                    if logs.count > 30 { logs.removeFirst(logs.count - 30) }
+                    if logs.count > 40 { logs.removeFirst(logs.count - 40) }
                 }
             }
         }
@@ -1222,6 +1350,39 @@ struct CarPlayHostView: View {
         }
         .onChange(of: vehicleWifiSyncKey) { _, _ in
             applyVehicleCloudWifiIfAvailable()
+        }
+    }
+
+    private func carPlayQuickControlButton(_ control: CarPlayControl) -> some View {
+        Button {
+            AppleHaptics.rigid()
+            NativeCarPlayDelegate.shared.press(control)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: control.symbol)
+                    .font(.caption)
+                Text(control.title)
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+            .foregroundStyle(Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func handlebarKeyPickerRow(_ title: String, selection: Binding<ZeehoHandlebarButtonAction>) -> some View {
+        HStack {
+            Text(title)
+                .font(.subheadline)
+            Spacer()
+            Picker(title, selection: selection) {
+                ForEach(ZeehoHandlebarButtonAction.allCases) { act in
+                    Text(act.title).tag(act)
+                }
+            }
+            .labelsHidden()
         }
     }
 
@@ -1310,6 +1471,75 @@ struct CarPlayHostView: View {
                 }
             }
         }
+    }
+}
+
+/// CarPlay 全屏无滚动干扰多点触控视图（横竖屏皆可顺滑点击、拖拽、双指缩放地图）
+private struct CarPlayFullscreenTouchView: View {
+    @Binding var isPresented: Bool
+    @State private var showControls = true
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+
+            NativeUIViewHost {
+                NativeCarPlayDelegate.shared.previewView
+            }
+            .ignoresSafeArea()
+
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: 8) {
+                    if showControls {
+                        fullscreenKeyButton(.home)
+                        fullscreenKeyButton(.back)
+                        fullscreenKeyButton(.select)
+                        fullscreenKeyButton(.playPause)
+                        fullscreenKeyButton(.siri)
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showControls.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showControls ? "chevron.right.circle.fill" : "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .foregroundStyle(.white)
+                    }
+
+                    Button {
+                        isPresented = false
+                    } label: {
+                        Label("退出", systemImage: "xmark")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+            .padding(.top, 12)
+            .padding(.trailing, 14)
+        }
+        .statusBarHidden(true)
+    }
+
+    private func fullscreenKeyButton(_ control: CarPlayControl) -> some View {
+        Button {
+            AppleHaptics.rigid()
+            NativeCarPlayDelegate.shared.press(control)
+        } label: {
+            Image(systemName: control.symbol)
+                .font(.caption.weight(.bold))
+                .frame(width: 34, height: 34)
+                .background(.ultraThinMaterial, in: Circle())
+                .foregroundStyle(.white)
+        }
+        .accessibilityLabel(control.title)
     }
 }
 
@@ -1705,17 +1935,25 @@ private final class AutoSizingHostView: UIView {
     }
 }
 
-/// 蓝牙孪生仪表专属深色界面锁：将当前宿主 VC 与导航栏临时固定为 .dark，不受全局浅色/跟随系统设置影响，退出时自动恢复全局外观。
+/// 蓝牙孪生仪表专属深色界面锁：将当前宿主 VC 与导航栏临时固定为 .dark，不受全局浅色/跟随系统设置影响；
+/// 缓存弱引用 UINavigationBar 并在退栈动画期间（兼容点击返回按钮与侧滑返回）及离开/卸载时 100% 恢复 .unspecified，彻底杜绝设置页顶部发黑。
 private struct FixedDarkInterfaceStyleAnchor: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> DarkLockViewController {
         DarkLockViewController()
     }
 
-    func updateUIViewController(_ uiViewController: DarkLockViewController, context: Context) {
-        uiViewController.applyDarkLock()
-    }
+    func updateUIViewController(_ uiViewController: DarkLockViewController, context: Context) {}
 
     final class DarkLockViewController: UIViewController {
+        private weak var lockedNavigationBar: UINavigationBar?
+
+        override func willMove(toParent parent: UIViewController?) {
+            super.willMove(toParent: parent)
+            if parent == nil {
+                restoreNavBarStyle()
+            }
+        }
+
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             applyDarkLock()
@@ -1729,13 +1967,16 @@ private struct FixedDarkInterfaceStyleAnchor: UIViewControllerRepresentable {
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
             if let coordinator = transitionCoordinator {
-                coordinator.notifyWhenInteractionChanges { [weak self] context in
+                // 使用 animate(alongsideTransition:completion:) 同时覆盖点击返回键与边缘侧滑返回，退栈瞬间平滑还原浅色/跟随系统导航栏
+                coordinator.animate(alongsideTransition: { [weak self] _ in
+                    self?.restoreNavBarStyle()
+                }, completion: { [weak self] context in
                     if context.isCancelled {
                         self?.applyDarkLock()
                     } else {
                         self?.restoreNavBarStyle()
                     }
-                }
+                })
             } else {
                 restoreNavBarStyle()
             }
@@ -1751,6 +1992,7 @@ private struct FixedDarkInterfaceStyleAnchor: UIViewControllerRepresentable {
             var cursor = parent
             while let vc = cursor {
                 if let nav = vc.navigationController, nav.viewControllers.last === vc || nav.viewControllers.contains(vc) {
+                    lockedNavigationBar = nav.navigationBar
                     vc.overrideUserInterfaceStyle = .dark
                     nav.navigationBar.overrideUserInterfaceStyle = .dark
                     break
@@ -1760,6 +2002,12 @@ private struct FixedDarkInterfaceStyleAnchor: UIViewControllerRepresentable {
         }
 
         func restoreNavBarStyle() {
+            if let bar = lockedNavigationBar {
+                if bar.overrideUserInterfaceStyle != .unspecified {
+                    bar.overrideUserInterfaceStyle = .unspecified
+                }
+                return
+            }
             var cursor = parent
             while let vc = cursor {
                 if let nav = vc.navigationController {

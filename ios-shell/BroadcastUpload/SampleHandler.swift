@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import CoreImage
+import Darwin
 import Foundation
 import ImageIO
 import Network
@@ -231,6 +232,9 @@ private final class ReplayCastServer {
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
     private var keepaliveTimers: [DispatchSourceTimer] = []
+    private var announcementTimer: DispatchSourceTimer?
+    private var reverseStarted = false
+    private var isIosMediaMode = false
     private var config: CastWire.CaptureConfig?
     private var encoder: VTCompressionSession?
     private var pixelPool: CVPixelBufferPool?
@@ -256,17 +260,21 @@ private final class ReplayCastServer {
         queue.async {
             self.ensureSessionKeyPair()
             do {
-                let endpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
-                for (port, name) in endpoints {
-                    let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: UInt16(port))!)
+                let requiredEndpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
+                let iosExtraEndpoints = [(CastWire.portIosMedia, "media-ios"), (CastWire.portIosData, "data-ios")]
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                for (port, name) in requiredEndpoints {
+                    let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: UInt16(port))!)
                     listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, channel: name) }
                     listener.stateUpdateHandler = { [weak self] state in
                         guard let self, !self.startReported else { return }
                         if case .ready = state {
                             self.listenersReady += 1
-                            if self.listenersReady == endpoints.count {
+                            if self.listenersReady == requiredEndpoints.count {
                                 self.startReported = true
-                                self.logger.info("broadcast upload listeners ready on 10920/10921/10922")
+                                self.logger.info("broadcast upload listeners ready on 10920/10921/10922 + 10710/10711")
+                                self.startAnnouncementProbeLocked()
                                 completion(nil)
                             }
                         }
@@ -278,6 +286,15 @@ private final class ReplayCastServer {
                     }
                     listener.start(queue: self.queue)
                     self.listeners.append(listener)
+                }
+                // 同时监听 iOS PXC 10711/10710 端口，让极核仪表在收到 10930 iOS 探针后直接回连
+                for (port, name) in iosExtraEndpoints {
+                    if let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
+                       let listener = try? NWListener(using: params, on: nwPort) {
+                        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, channel: name) }
+                        listener.start(queue: self.queue)
+                        self.listeners.append(listener)
+                    }
                 }
             } catch {
                 self.stopLocked()
@@ -516,8 +533,12 @@ private final class ReplayCastServer {
                 return
             }
             do {
-                let consumed = try self.consume(bytes, connection: connection, channel: channel)
-                bytes.removeFirst(consumed)
+                while !bytes.isEmpty {
+                    let consumed = try self.consume(bytes, connection: connection, channel: channel)
+                    guard consumed > 0 else { break }
+                    // 重新归零 Data.startIndex，杜绝切片下标越界崩溃
+                    bytes = Data(bytes.dropFirst(consumed))
+                }
                 if complete { connection.cancel(); return }
                 self.receive(connection, channel: channel, buffer: bytes)
             } catch {
@@ -539,7 +560,24 @@ private final class ReplayCastServer {
             case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, 0x00010740, 0x00010040:
                 try send(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
                 if request.type == CastWire.msgInfoB {
-                    try send(CastWire.ControlFrame(type: CastWire.msgMirrorControl, body: Data("{\"control\":1}".utf8)), on: connection)
+                    if !reverseStarted {
+                        reverseStarted = true
+                        let stateBody = (try? JSONSerialization.data(withJSONObject: ["state": 0, "msg": ""])) ?? Data()
+                        try send(CastWire.ControlFrame(type: CastWire.msgSessionState, code: 1, body: stateBody), on: connection)
+                        let dispRot: [String: Any] = ["displayRotation": 0, "width": 600, "height": 1024, "enableAccessibility": false, "enableAOAHid": false, "mode": 2]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispRot) {
+                            try send(CastWire.ControlFrame(type: CastWire.msgDisplayConfigRotated, code: 2, body: d), on: connection)
+                        }
+                        let dispMain: [String: Any] = ["displayRotation": 1, "width": 1024, "height": 600, "enableAccessibility": false, "enableAOAHid": false, "mode": 1]
+                        if let d = try? JSONSerialization.data(withJSONObject: dispMain) {
+                            try send(CastWire.ControlFrame(type: CastWire.msgDisplayConfig, code: 3, body: d), on: connection)
+                        }
+                        try send(CastWire.ControlFrame(type: CastWire.msgDisplayReset, code: 4), on: connection)
+                        if let d = try? JSONSerialization.data(withJSONObject: ["isMaskVisible": false]) {
+                            try send(CastWire.ControlFrame(type: CastWire.msgDisplayMask, code: 5, body: d), on: connection)
+                        }
+                    }
+                    try send(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: 6, body: Data("{\"control\":1}".utf8)), on: connection)
                     startKeepalive(on: connection)
                 }
             case CastWire.msgClientInfoRequest:
@@ -570,27 +608,34 @@ private final class ReplayCastServer {
         let count = CastWire.mediaHeader + bodyLength
         guard bytes.count >= count else { return 0 }
         guard let request = try CastWire.decodeMediaFrame(bytes) else { return count }
-        if channel == "media" {
-            try handleMedia(request, connection: connection)
+        if channel == "media" || channel == "media-ios" {
+            try handleMedia(request, connection: connection, iosMode: channel == "media-ios")
             return count
         }
         guard request.command == CastWire.cmdPullFrame else { return count }
+        if channel == "data-ios" { isIosMediaMode = true }
         pendingDataConnection = connection
         pendingDataPulls += 1
         flushPendingDataPull()
         return count
     }
 
-    private func handleMedia(_ request: CastWire.MediaFrame, connection: NWConnection) throws {
+    private func handleMedia(_ request: CastWire.MediaFrame, connection: NWConnection, iosMode: Bool) throws {
         switch request.command {
         case CastWire.cmdConfigure:
-            let next = try CastWire.CaptureConfig.parse(request.body)
-            guard next.encoder == Int32(CastWire.codecAVC), next.fps > 0, next.bitrate > 0 else { throw NSError(domain: "ReplayCastConfiguration", code: 1) }
+            let parsed = try CastWire.CaptureConfig.parse(request.body)
+            let effW = (parsed.width / 2) * 2
+            let effH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : ((parsed.height / 2) * 2)
+            let effFps = parsed.fps > 0 ? parsed.fps : 30
+            let effBitrate = parsed.bitrate > 0 ? parsed.bitrate : Int32(CastWire.defaultBitrate)
+            let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
+            let next = CastWire.CaptureConfig(width: max(64, effW), height: max(64, effH), fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             if let encoder { VTCompressionSessionInvalidate(encoder); self.encoder = nil }
             latestFrame = nil
             sentFirstFrame = false
             started = false
             frameIndex = 0
+            isIosMediaMode = iosMode
             config = next
             createEncoder(config: next)
             guard encoder != nil else { throw NSError(domain: "ReplayCastConfiguration", code: 2) }
@@ -696,7 +741,79 @@ private final class ReplayCastServer {
         return output
     }
 
+    private func startAnnouncementProbeLocked() {
+        announcementTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(2500))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.connections.isEmpty else { return }
+            self.sendAnnouncementProbeOnceLocked()
+        }
+        timer.resume()
+        announcementTimer = timer
+    }
+
+    private func sendAnnouncementProbeOnceLocked() {
+        let targets = Self.candidateGatewayIPs()
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
+              let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        for host in targets {
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            conn.stateUpdateHandler = { [weak conn] state in
+                switch state {
+                case .ready:
+                    conn?.send(content: packet, completion: .contentProcessed { _ in
+                        conn?.receive(minimumIncompleteLength: 16, maximumLength: 256) { _, _, _, _ in
+                            conn?.cancel()
+                        }
+                    })
+                case .failed, .cancelled:
+                    conn?.cancel()
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak conn] in
+                conn?.cancel()
+            }
+        }
+    }
+
+    private static func candidateGatewayIPs() -> [String] {
+        var ips: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            defer { freeifaddrs(ifaddr) }
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let ptr = cursor {
+                let ifa = ptr.pointee
+                if ifa.ifa_addr?.pointee.sa_family == UInt8(AF_INET) {
+                    let name = String(cString: ifa.ifa_name)
+                    if name == "en0" || name == "en1" {
+                        var addr = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(ifa.ifa_addr, socklen_t(ifa.ifa_addr.pointee.sa_len), &addr, socklen_t(addr.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let ip = String(cString: addr)
+                            let parts = ip.split(separator: ".")
+                            if parts.count == 4 {
+                                let gw = "\(parts[0]).\(parts[1]).\(parts[2]).1"
+                                if !ips.contains(gw) { ips.append(gw) }
+                            }
+                        }
+                    }
+                }
+                cursor = ifa.ifa_next
+            }
+        }
+        if !ips.contains(CastWire.fallbackGoIP) { ips.append(CastWire.fallbackGoIP) }
+        return ips
+    }
+
     private func stopLocked() {
+        announcementTimer?.cancel()
+        announcementTimer = nil
+        reverseStarted = false
+        isIosMediaMode = false
         keepaliveTimers.forEach { $0.cancel() }
         keepaliveTimers.removeAll()
         listeners.forEach { $0.cancel() }
@@ -728,7 +845,11 @@ private let replayCastOutput: VTCompressionOutputCallback = { refcon, _, status,
 
 private extension Data {
     func readI32LE(at offset: Int) -> Int32 {
-        Int32(bitPattern: UInt32(self[offset]) | UInt32(self[offset + 1]) << 8 | UInt32(self[offset + 2]) << 16 | UInt32(self[offset + 3]) << 24)
+        let i = startIndex + offset
+        return Int32(bitPattern: UInt32(self[i]) | UInt32(self[i + 1]) << 8 | UInt32(self[i + 2]) << 16 | UInt32(self[i + 3]) << 24)
     }
-    func readU16LE(at offset: Int) -> UInt16 { UInt16(self[offset]) | UInt16(self[offset + 1]) << 8 }
+    func readU16LE(at offset: Int) -> UInt16 {
+        let i = startIndex + offset
+        return UInt16(self[i]) | UInt16(self[i + 1]) << 8
+    }
 }
