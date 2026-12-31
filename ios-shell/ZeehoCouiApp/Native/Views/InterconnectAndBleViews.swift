@@ -3248,49 +3248,57 @@ struct CustomInductiveDistanceCalibrationView: View {
 
     private var hasMeasured: Bool { measuredAvgRssi != nil }
 
+    private var waveStageView: some View {
+        let imgUrlStr: String = {
+            if let u = appState.selectedVehicle?.vehiclePicUrl, !u.isEmpty {
+                return u
+            }
+            return Vehicle3DAssetManager.ae3ProOfficial2DURL
+        }()
+        return ZStack {
+            ForEach(0..<4, id: \.self) { idx in
+                let baseSize = CGFloat(130 + idx * 54)
+                let strokeOpacity = bleManager.isCalibratingDistance
+                    ? (0.38 - Double(idx) * 0.08)
+                    : (0.18 - Double(idx) * 0.035)
+                let anim: Animation = bleManager.isCalibratingDistance
+                    ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true).delay(Double(idx) * 0.16)
+                    : .easeOut(duration: 0.25)
+                Circle()
+                    .stroke(Color.blue.opacity(strokeOpacity), lineWidth: idx == 0 ? 2.0 : 1.4)
+                    .frame(width: baseSize, height: baseSize)
+                    .scaleEffect(bleManager.isCalibratingDistance && wavePulse ? 1.07 : 1.0)
+                    .animation(anim, value: wavePulse)
+            }
+
+            Circle()
+                .fill(Color.blue.opacity(0.08))
+                .frame(width: 118, height: 118)
+
+            AsyncImage(url: URL(string: imgUrlStr)) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 126, height: 96)
+                default:
+                    Image(systemName: "scooter")
+                        .font(.system(size: 52, weight: .semibold))
+                        .foregroundStyle(.blue)
+                }
+            }
+        }
+        .frame(height: 310)
+        .padding(.top, 8)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 24) {
                     // 顶部车辆与同心蓝牙感应波纹舞台
-                    ZStack {
-                        ForEach(0..<4, id: \.self) { idx in
-                            let baseSize = CGFloat(130 + idx * 54)
-                            Circle()
-                                .stroke(
-                                    Color.blue.opacity(bleManager.isCalibratingDistance ? (0.38 - Double(idx) * 0.08) : (0.18 - Double(idx) * 0.035)),
-                                    lineWidth: idx == 0 ? 2.0 : 1.4
-                                )
-                                .frame(width: baseSize, height: baseSize)
-                                .scaleEffect(bleManager.isCalibratingDistance && wavePulse ? 1.07 : 1.0)
-                                .animation(
-                                    bleManager.isCalibratingDistance
-                                        ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true).delay(Double(idx) * 0.16)
-                                        : .easeOut(duration: 0.25),
-                                    value: wavePulse
-                                )
-                        }
-
-                        Circle()
-                            .fill(Color.blue.opacity(0.08))
-                            .frame(width: 118, height: 118)
-
-                        AsyncImage(url: URL(string: VehicleArtworkRepository.ae3ProOfficial2DURL)) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 126, height: 96)
-                            default:
-                                Image(systemName: "scooter")
-                                    .font(.system(size: 52, weight: .semibold))
-                                    .foregroundStyle(.blue)
-                            }
-                        }
-                    }
-                    .frame(height: 310)
-                    .padding(.top, 8)
+                    waveStageView
 
                     // 实时信号与标定读数胶囊
                     if bleManager.isCalibratingDistance {
