@@ -1,8 +1,10 @@
+import BackgroundTasks
 import Combine
 import CoreLocation
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import ZeehoSystemShared
 
 /// 应用外观主题模式（跟随系统 / 浅色模式 / 深色模式；蓝牙孪生仪表独立固定深色 HUD，不受此项影响）
@@ -101,12 +103,19 @@ struct SystemSurfacePreferences: Codable, Equatable {
     var showUpdateTime: Bool = true
     /// 灵动岛未充电时低电量红字提醒阈值（默认 20%，自动与车机「低电量告警阈值」同步，也可单独调整）
     var lowSocThreshold: Int = 20
+    /// 是否将极核云端车辆消息与关键车况事件推送到 iPhone 系统通知中心（同步镜像至 Apple Watch）
+    var notificationsEnabled: Bool = false
+    var notifyCloudMessages: Bool = true
+    var notifyChargeComplete: Bool = true
+    var notifyLowBattery: Bool = true
+    var notifySecurityEvents: Bool = true
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
         case enabled, liveVehicleActivity, liveChargingActivity, independentRefreshEnabled
         case keepAliveMode, showVehicleName, showUpdateTime, lowSocThreshold
+        case notificationsEnabled, notifyCloudMessages, notifyChargeComplete, notifyLowBattery, notifySecurityEvents
     }
 
     init(from decoder: Decoder) throws {
@@ -119,6 +128,11 @@ struct SystemSurfacePreferences: Codable, Equatable {
         showVehicleName = (try? c.decode(Bool.self, forKey: .showVehicleName)) ?? true
         showUpdateTime = (try? c.decode(Bool.self, forKey: .showUpdateTime)) ?? true
         lowSocThreshold = (try? c.decode(Int.self, forKey: .lowSocThreshold)) ?? 20
+        notificationsEnabled = (try? c.decode(Bool.self, forKey: .notificationsEnabled)) ?? false
+        notifyCloudMessages = (try? c.decode(Bool.self, forKey: .notifyCloudMessages)) ?? true
+        notifyChargeComplete = (try? c.decode(Bool.self, forKey: .notifyChargeComplete)) ?? true
+        notifyLowBattery = (try? c.decode(Bool.self, forKey: .notifyLowBattery)) ?? true
+        notifySecurityEvents = (try? c.decode(Bool.self, forKey: .notifySecurityEvents)) ?? true
     }
 }
 
@@ -499,6 +513,9 @@ final class NativeAppState: ObservableObject {
             autoRefreshTask = nil
             mailboxPollTask?.cancel()
             mailboxPollTask = nil
+            if phase == .background {
+                VehicleNotificationBridge.shared.scheduleBackgroundRefreshIfNeeded(prefs: surfacePrefs)
+            }
         @unknown default:
             break
         }
@@ -723,6 +740,16 @@ final class NativeAppState: ObservableObject {
         BatteryAndRangeStore.shared.syncWidgetRangePreference(vin: merged.vinNo, prefs: prefs, estimate: currentRangeEstimate)
         synchronizeWidgetsAndLiveActivity()
 
+        // 推送极核云端新车辆消息与关键车况变更至 iPhone 通知中心（同步镜像至 Apple Watch）
+        VehicleNotificationBridge.shared.processUpdate(
+            vehicle: merged,
+            socPercent: displaySocPercent,
+            rangeKm: displayRangeKm,
+            isCharging: liveBms?.isCharging ?? merged.isCharging,
+            messages: latestVehicleMsgs,
+            prefs: surfacePrefs
+        )
+
         if monthRides.isEmpty {
             await reloadMonthRides(month: selectedRideMonth, preloadedSummary: rSum)
         }
@@ -898,6 +925,7 @@ final class NativeAppState: ObservableObject {
         defer { isControlling = false }
         do {
             let msg = try await ZeehoCloudClient.shared.sendRemoteControl(vin: vehicle.vinNo, action: action, token: ownerAcc.token, userId: ownerAcc.userId)
+            VehicleNotificationBridge.shared.markLocalControlInitiated(vin: vehicle.vinNo)
             showToast(msg)
             applyOptimisticControlFeedback(action: action, vin: vehicle.vinNo)
             synchronizeWidgetsAndLiveActivity()
@@ -1198,5 +1226,285 @@ final class NativeAppState: ObservableObject {
                 self?.toastMessage = nil
             }
         }
+    }
+}
+
+// MARK: - iPhone 系统通知中心推送引擎（云端新消息 + 充满/低电/异动提醒 + BGAppRefreshTask 后台拉取，自动镜像至 Apple Watch）
+
+final class VehicleNotificationBridge: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = VehicleNotificationBridge()
+    static let bgRefreshTaskIdentifier = "io.github.Tam.zeehocoui.ios.message-refresh"
+
+    private let seenMessageIdsKey = "zeehocoui.notify.seen_msg_ids.v1"
+    private let baselineReadyKey = "zeehocoui.notify.baseline_ready.v1"
+    private let statePrefix = "zeehocoui.notify.state.v1."
+    private let lock = NSLock()
+    private var configured = false
+    private var recentLocalControlAtByVin: [String: Date] = [:]
+
+    private struct CachedVehicleNotifyState: Codable {
+        var wasCharging: Bool
+        var wasLocked: Bool
+        var wasSeatClosed: Bool?
+        var lowBatteryAlerted: Bool
+        var chargeCompleteAlerted: Bool
+    }
+
+    private override init() {
+        super.init()
+    }
+
+    func configureOnLaunch() {
+        lock.lock()
+        if configured {
+            lock.unlock()
+            return
+        }
+        configured = true
+        lock.unlock()
+
+        UNUserNotificationCenter.current().delegate = self
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgRefreshTaskIdentifier, using: nil) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self?.handleBackgroundRefreshTask(refreshTask)
+        }
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { cont in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                cont.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
+    func requestAuthorization() async -> Bool {
+        await withCheckedContinuation { cont in
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                cont.resume(returning: granted)
+            }
+        }
+    }
+
+    func markLocalControlInitiated(vin: String) {
+        let key = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !key.isEmpty else { return }
+        lock.lock()
+        recentLocalControlAtByVin[key] = Date()
+        lock.unlock()
+    }
+
+    func scheduleBackgroundRefreshIfNeeded(prefs: SystemSurfacePreferences) {
+        guard prefs.notificationsEnabled else {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.bgRefreshTaskIdentifier)
+            return
+        }
+        let req = BGAppRefreshTaskRequest(identifier: Self.bgRefreshTaskIdentifier)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+
+    func sendTestNotification(vehicleName: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "\(vehicleName) · 通知中心推送已就绪"
+        content.body = "后续收到新的车辆告警、充满电、低电量或车锁/座垫变更时，将自动推送到 iPhone 通知中心并同步至 Apple Watch。"
+        content.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1.5, repeats: false)
+        let req = UNNotificationRequest(identifier: "zeeho-test-\(UUID().uuidString)", content: content, trigger: trigger)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    func processUpdate(
+        vehicle: Vehicle,
+        socPercent: Int,
+        rangeKm: Double,
+        isCharging: Bool,
+        messages: [MessageItem],
+        prefs: SystemSurfacePreferences
+    ) {
+        let vinKey = vehicle.vinNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !vinKey.isEmpty else { return }
+
+        // 1. 维护并推送极核云端新增未读车辆消息（首次拉取只建基线，绝不拿旧消息轰炸通知栏）
+        let d = UserDefaults.standard
+        var seen = Set(d.stringArray(forKey: seenMessageIdsKey) ?? [])
+        let baselineReady = d.bool(forKey: baselineReadyKey)
+        if !messages.isEmpty {
+            if !baselineReady {
+                for m in messages { seen.insert(m.id) }
+                d.set(Array(seen.suffix(200)), forKey: seenMessageIdsKey)
+                d.set(true, forKey: baselineReadyKey)
+            } else {
+                var newlyDelivered = 0
+                for m in messages where !seen.contains(m.id) {
+                    seen.insert(m.id)
+                    if prefs.notificationsEnabled && prefs.notifyCloudMessages && !m.isRead && newlyDelivered < 3 {
+                        newlyDelivered += 1
+                        deliverNotification(
+                            id: "zeeho-msg-\(m.id)",
+                            title: "\(vehicle.name) · \(m.title.isEmpty ? "车辆消息" : m.title)",
+                            body: m.content.isEmpty ? m.title : m.content
+                        )
+                    }
+                }
+                d.set(Array(seen.suffix(200)), forKey: seenMessageIdsKey)
+            }
+        }
+
+        // 2. 检测本地关键车况变更（充满电 / 低电量 / 车锁或座垫被开启）
+        let stateKey = statePrefix + vinKey
+        let previous: CachedVehicleNotifyState? = d.data(forKey: stateKey).flatMap {
+            try? JSONDecoder().decode(CachedVehicleNotifyState.self, from: $0)
+        }
+        let lowThreshold = max(5, min(50, prefs.lowSocThreshold))
+
+        var next = previous ?? CachedVehicleNotifyState(
+            wasCharging: isCharging,
+            wasLocked: vehicle.isLocked,
+            wasSeatClosed: vehicle.isSeatClosed,
+            lowBatteryAlerted: (!isCharging && socPercent <= lowThreshold),
+            chargeCompleteAlerted: (isCharging && socPercent >= 100)
+        )
+
+        if let prev = previous, prefs.notificationsEnabled {
+            // 充满电提醒
+            if prefs.notifyChargeComplete {
+                let reachedFullWhileCharging = isCharging && socPercent >= 100 && !prev.chargeCompleteAlerted
+                let finishedNearFull = prev.wasCharging && !isCharging && socPercent >= 98 && !prev.chargeCompleteAlerted
+                if reachedFullWhileCharging || finishedNearFull {
+                    next.chargeCompleteAlerted = true
+                    deliverNotification(
+                        id: "zeeho-charge-full-\(vinKey)",
+                        title: "\(vehicle.name) 已充满电",
+                        body: String(format: "当前电量 %d%%，预估续航 %.1f km，可拔下充电器。", socPercent, rangeKm)
+                    )
+                } else if socPercent < 95 {
+                    next.chargeCompleteAlerted = false
+                }
+            }
+
+            // 低电量提醒
+            if prefs.notifyLowBattery {
+                if !isCharging && socPercent > 0 && socPercent <= lowThreshold && !prev.lowBatteryAlerted {
+                    next.lowBatteryAlerted = true
+                    deliverNotification(
+                        id: "zeeho-low-soc-\(vinKey)",
+                        title: "\(vehicle.name) 电量偏低（\(socPercent)%）",
+                        body: String(format: "已低于设定的 %d%% 提醒阈值，当前预估续航 %.1f km，请及时充电。", lowThreshold, rangeKm)
+                    )
+                } else if isCharging || socPercent >= lowThreshold + 5 {
+                    next.lowBatteryAlerted = false
+                }
+            }
+
+            // 车辆解锁 / 座垫被打开提醒（过滤用户 25 秒内主动通过 App 发出的远程控车）
+            if prefs.notifySecurityEvents && !wasRecentlyLocallyControlled(vinKey: vinKey) {
+                if prev.wasLocked && !vehicle.isLocked {
+                    deliverNotification(
+                        id: "zeeho-unlocked-\(vinKey)-\(Int(Date().timeIntervalSince1970))",
+                        title: "\(vehicle.name) 已解锁",
+                        body: "检测到车辆状态由「已关锁」变为「未关锁」。"
+                    )
+                }
+                if prev.wasSeatClosed == true && vehicle.isSeatClosed == false {
+                    deliverNotification(
+                        id: "zeeho-seat-open-\(vinKey)-\(Int(Date().timeIntervalSince1970))",
+                        title: "\(vehicle.name) 座垫已打开",
+                        body: "检测到车辆座垫状态变为未锁，如非本人操作请留意车辆安全。"
+                    )
+                }
+            }
+        }
+
+        next.wasCharging = isCharging
+        next.wasLocked = vehicle.isLocked
+        next.wasSeatClosed = vehicle.isSeatClosed
+        if let encoded = try? JSONEncoder().encode(next) {
+            d.set(encoded, forKey: stateKey)
+        }
+    }
+
+    private func wasRecentlyLocallyControlled(vinKey: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let at = recentLocalControlAtByVin[vinKey] else { return false }
+        return Date().timeIntervalSince(at) < 25.0
+    }
+
+    private func deliverNotification(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) {
+        let prefs = loadSavedSurfacePrefs()
+        scheduleBackgroundRefreshIfNeeded(prefs: prefs)
+        guard prefs.notificationsEnabled else {
+            task.setTaskCompleted(success: true)
+            return
+        }
+
+        let work = Task {
+            let (snap, _) = NativeAccountStore.shared.loadOrMigrate()
+            guard let acc = snap.accounts.first(where: { $0.id == snap.selectedVehicleOwnerId })
+                ?? snap.accounts.first(where: { $0.id == snap.activeAccountId })
+                ?? snap.accounts.first,
+                !acc.token.isEmpty else {
+                task.setTaskCompleted(success: true)
+                return
+            }
+            ZeehoCloudClient.shared.gatewayConfig = snap.gatewayConfig
+            let vin = snap.selectedVin
+            guard !vin.isEmpty else {
+                task.setTaskCompleted(success: true)
+                return
+            }
+            let detail = try? await ZeehoCloudClient.shared.fetchVehicleDetail(
+                vin: vin,
+                token: acc.token,
+                userId: acc.userId,
+                ownerAccountId: acc.id
+            )
+            let msgs = await ZeehoCloudClient.shared.fetchMessages(kind: 3, page: 1, token: acc.token, userId: acc.userId)
+            if let detail {
+                self.processUpdate(
+                    vehicle: detail,
+                    socPercent: detail.soc,
+                    rangeKm: detail.rangeKm,
+                    isCharging: detail.isCharging,
+                    messages: msgs,
+                    prefs: prefs
+                )
+            }
+            task.setTaskCompleted(success: detail != nil)
+        }
+
+        task.expirationHandler = {
+            work.cancel()
+        }
+    }
+
+    private func loadSavedSurfacePrefs() -> SystemSurfacePreferences {
+        if let data = UserDefaults.standard.data(forKey: "zeehocoui.native.surface_prefs.v1"),
+           let decoded = try? JSONDecoder().decode(SystemSurfacePreferences.self, from: data) {
+            return decoded
+        }
+        return SystemSurfacePreferences()
+    }
+
+    // App 在前台时也以横幅和声音呈现系统通知（方便即时看到测试通知与车辆告警）
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 }

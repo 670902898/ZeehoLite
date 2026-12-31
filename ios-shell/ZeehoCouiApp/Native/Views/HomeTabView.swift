@@ -804,6 +804,9 @@ private struct HomeHeroMetricsFooterView: View {
         let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
         let isCharging = liveBms?.isCharging ?? vehicle.isCharging
         let soc = appState.displaySocPercent
+        let lowThreshold = appState.surfacePrefs.lowSocThreshold
+        let socTextColor: Color = isCharging ? .blue : (soc <= lowThreshold ? .red : .green)
+        let barColors: [Color] = isCharging ? [.blue, .cyan] : (soc <= lowThreshold ? [.red, .orange] : [.green, .mint])
         let rangeKm = appState.displayRangeKm
         let prefs = appState.currentBatteryPrefs
         let est = appState.currentRangeEstimate
@@ -830,10 +833,10 @@ private struct HomeHeroMetricsFooterView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(soc)")
                                 .font(.system(size: 36, weight: .bold, design: .rounded))
-                                .foregroundStyle(soc <= appState.surfacePrefs.lowSocThreshold ? Color.red : Color.accentColor)
+                                .foregroundStyle(socTextColor)
                             Text("%")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.secondary)
+                                .foregroundStyle(socTextColor.opacity(0.85))
                         }
                     }
                 }
@@ -893,7 +896,7 @@ private struct HomeHeroMetricsFooterView: View {
                         Capsule()
                             .fill(
                                 LinearGradient(
-                                    colors: isCharging ? [.green, .mint] : [.blue, .cyan],
+                                    colors: barColors,
                                     startPoint: .leading,
                                     endPoint: .trailing
                                 )
@@ -940,7 +943,7 @@ private struct HomeLiveChargingBannerView: View {
         let temp = liveBms?.maxTempC ?? appState.batteryStatus?.tempC ?? vehicle.batteryTempC
         let eta = appState.currentChargeEta
         let health = liveBms?.sohPercent ?? appState.batteryStatus?.healthPercent ?? vehicle.healthPercent
-        let iconTint: Color = isCharging ? .green : (soc <= lowThreshold ? .red : .blue)
+        let iconTint: Color = isCharging ? .blue : (soc <= lowThreshold ? .red : .green)
         let batteryIconName: String = {
             if isCharging { return "bolt.batteryblock.fill" }
             if soc < 13 { return "battery.0" }

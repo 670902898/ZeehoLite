@@ -1,7 +1,9 @@
+import AppIntents
 import AVFoundation
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 /// Tab 3：设置与车机互联总控页（聚合车机互联、电池 BMS/台账、仪表壁纸/主题/音效、胎压曲线、OTA、小组件灵动岛、每日签到任务、多账号与诊断日志）
 struct SettingsTabView: View {
@@ -96,7 +98,7 @@ struct SettingsTabView: View {
             }
 
             Section("系统能力与诊断") {
-                settingsNavRow("桌面小组件、灵动岛与后台保活", subtitle: "单实例防重实时活动 · 充电定位保活", icon: "platter.filled.top.iphone", tint: .blue, route: .systemSurfaces)
+                settingsNavRow("小组件、灵动岛与 Apple Watch", subtitle: "手表快捷指令控车 · 智能叠放电量 · 灵动岛", icon: "applewatch.radiowaves.left.and.right", tint: .blue, route: .systemSurfaces)
                 settingsNavRow("车辆消息通知中心", subtitle: "多分类消息 · 单条已读与滑动删除", icon: "bell.badge.fill", tint: .yellow, route: .messages)
                 settingsNavRow("多账号与车库管理", subtitle: "切换账号、改车牌、4G 服务到期与绑车", icon: "person.2.badge.key.fill", tint: .cyan, route: .garageAndAccounts)
                 settingsNavRow("诊断日志查看与导出", subtitle: "一键导出完整运行、控车与蓝牙/投屏日志", icon: "doc.text.magnifyingglass", tint: .gray, route: .diagnosticsLog)
@@ -260,9 +262,132 @@ private struct SettingsNavLandscapeToggleRow: View {
 struct SystemSurfacesSettingsView: View {
     @EnvironmentObject private var appState: NativeAppState
     @State private var pickedWallpaper: PhotosPickerItem?
+    @State private var isSyncingNow = false
+    @State private var notifAuthStatus: UNAuthorizationStatus = .notDetermined
 
     var body: some View {
         Form {
+            Section {
+                Toggle("推送车辆信息到 iPhone 通知中心", isOn: Binding(
+                    get: { appState.surfacePrefs.notificationsEnabled },
+                    set: { newVal in
+                        if newVal {
+                            Task {
+                                let granted = await VehicleNotificationBridge.shared.requestAuthorization()
+                                notifAuthStatus = await VehicleNotificationBridge.shared.authorizationStatus()
+                                if granted {
+                                    appState.surfacePrefs.notificationsEnabled = true
+                                    VehicleNotificationBridge.shared.scheduleBackgroundRefreshIfNeeded(prefs: appState.surfacePrefs)
+                                    appState.showToast("已开启 iPhone 通知中心推送（自动同步至 Apple Watch）")
+                                } else {
+                                    appState.surfacePrefs.notificationsEnabled = false
+                                    appState.showToast("系统未授权通知，请在 iPhone 设置 → 通知中允许极核面板")
+                                }
+                            }
+                        } else {
+                            appState.surfacePrefs.notificationsEnabled = false
+                            VehicleNotificationBridge.shared.scheduleBackgroundRefreshIfNeeded(prefs: appState.surfacePrefs)
+                        }
+                    }
+                ))
+
+                if appState.surfacePrefs.notificationsEnabled {
+                    Toggle("极核云端车辆消息与告警", isOn: $appState.surfacePrefs.notifyCloudMessages)
+                    Toggle("充满电提醒（100% / 停止充电）", isOn: $appState.surfacePrefs.notifyChargeComplete)
+                    Toggle("低电量提醒（低于设定阈值）", isOn: $appState.surfacePrefs.notifyLowBattery)
+                    Toggle("车辆解锁 / 座垫被打开提醒", isOn: $appState.surfacePrefs.notifySecurityEvents)
+                }
+
+                HStack {
+                    Text("系统通知权限")
+                    Spacer()
+                    Text(notifAuthLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(notifAuthStatus == .authorized || notifAuthStatus == .provisional ? .green : .orange)
+                }
+
+                if notifAuthStatus == .denied {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("前往 iPhone 系统设置开启通知权限", systemImage: "gear")
+                    }
+                } else {
+                    Button {
+                        AppleHaptics.light()
+                        Task {
+                            let granted = await VehicleNotificationBridge.shared.requestAuthorization()
+                            notifAuthStatus = await VehicleNotificationBridge.shared.authorizationStatus()
+                            if granted {
+                                VehicleNotificationBridge.shared.sendTestNotification(vehicleName: appState.selectedVehicle?.name ?? "AE3 Pro")
+                                appState.showToast("测试通知将在 2 秒内弹出")
+                            } else {
+                                appState.showToast("请先允许通知权限后再测试")
+                            }
+                        }
+                    } label: {
+                        Label("发送一条测试通知", systemImage: "bell.badge")
+                    }
+                }
+            } header: {
+                Text("iPhone 通知中心推送")
+            } footer: {
+                Text("由于独立签名包无法接收车企远程 APNs，极核面板通过 iOS 系统后台刷新（约 15~30 分钟）+ 下方「后台保活策略」（开启后可分钟级准实时刷新），自动拉取极核云端新消息及充满/低电/异动事件，并以系统横幅推送到 iPhone 通知中心（同时自动震动镜像到 Apple Watch）。")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "applewatch.radiowaves.left.and.right")
+                            .font(.title2)
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("免手表证书 · 全能签直接可用")
+                                .font(.subheadline.weight(.bold))
+                            Text("已向 iOS / Apple Watch 自动注册 6 项后台直连控车与查电量指令，抬腕即可操作，无需亮屏打开手机 App。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    ShortcutsLink()
+                        .shortcutsLinkStyle(.automatic)
+                }
+                .padding(.vertical, 4)
+
+                watchShortcutRow("查看电量与续航", phrase: "用极核面板查电量 / 看续航", icon: "battery.100percent.bolt", tint: .green)
+                watchShortcutRow("打开座垫（座桶）", phrase: "用极核面板开座垫 / 开座桶", icon: "archivebox.fill", tint: .indigo)
+                watchShortcutRow("开关车锁（自动切换）", phrase: "用极核面板开关锁", icon: "lock.open.fill", tint: .blue)
+                watchShortcutRow("远程开锁 / 远程关锁", phrase: "用极核面板开锁 / 关锁", icon: "key.fill", tint: .orange)
+                watchShortcutRow("寻车鸣笛", phrase: "用极核面板寻车", icon: "speaker.wave.3.fill", tint: .teal)
+
+                Button {
+                    AppleHaptics.light()
+                    guard !isSyncingNow else { return }
+                    isSyncingNow = true
+                    Task {
+                        await appState.refreshCurrentVehicleDetail(silent: true)
+                        appState.synchronizeWidgetsAndLiveActivity()
+                        isSyncingNow = false
+                        appState.showToast("已同步最新电量与续航至小组件和手表智能叠放")
+                    }
+                } label: {
+                    HStack {
+                        Label(isSyncingNow ? "正在同步车况…" : "立即同步到桌面与手表智能叠放", systemImage: "arrow.triangle.2.circlepath")
+                        Spacer()
+                        if isSyncingNow {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                Text("Apple Watch 控车与电量续航")
+            } footer: {
+                Text("配置方法：① 点上方按钮在「快捷指令」App 中确认已出现「极核面板」指令；② 在 Apple Watch 表盘编辑里添加「快捷指令」组件并选「打开座垫」「开关车锁」或「查看电量与续航」（Ultra 可直接绑定操作按钮）；③ 开启下方灵动岛实时活动后，watchOS 智能叠放顶部将自动展示手表专属实时电量、续航、充电功率与车锁/座垫卡片。")
+            }
+
             Section("桌面小组件与灵动岛实时活动") {
                 Toggle("启用桌面小组件与灵动岛同步", isOn: $appState.surfacePrefs.enabled)
                 Toggle("驻车/骑行灵动岛实时活动", isOn: $appState.surfacePrefs.liveVehicleActivity)
@@ -313,7 +438,10 @@ struct SystemSurfacesSettingsView: View {
                 }
             }
         }
-        .navigationTitle("小组件与灵动岛")
+        .navigationTitle("小组件与 Watch")
+        .task {
+            notifAuthStatus = await VehicleNotificationBridge.shared.authorizationStatus()
+        }
         .onChange(of: pickedWallpaper) { _, item in
             guard let item else { return }
             Task {
@@ -327,6 +455,32 @@ struct SystemSurfacesSettingsView: View {
                     UserDefaults.standard.set(name, forKey: "zeehocoui.native.home_wallpaper.v1")
                     appState.showToast("首页背景已更新")
                 }
+            }
+        }
+    }
+
+    private var notifAuthLabel: String {
+        switch notifAuthStatus {
+        case .authorized: return "已允许"
+        case .provisional: return "临时允许"
+        case .denied: return "已关闭"
+        default: return "未申请"
+        }
+    }
+
+    private func watchShortcutRow(_ title: String, phrase: String, icon: String, tint: Color) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 24)
+                .background(tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                Text("Siri 口令：「\(phrase)」")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -1343,6 +1497,49 @@ struct MessageCenterView: View {
 
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: appState.surfacePrefs.notificationsEnabled ? "bell.badge.fill" : "bell.slash")
+                        .foregroundStyle(appState.surfacePrefs.notificationsEnabled ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(appState.surfacePrefs.notificationsEnabled ? "已开启 iPhone 通知中心推送" : "尚未开启 iPhone 通知中心推送")
+                            .font(.subheadline.weight(.semibold))
+                        Text(appState.surfacePrefs.notificationsEnabled ? "收到新的云端车辆消息与充满/低电/异动时将自动弹窗并镜像到 Apple Watch" : "开启后自动把新车辆消息推送到手机通知栏和 Apple Watch")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if appState.surfacePrefs.notificationsEnabled {
+                        Button("测试") {
+                            AppleHaptics.light()
+                            VehicleNotificationBridge.shared.sendTestNotification(vehicleName: appState.selectedVehicle?.name ?? "AE3 Pro")
+                            appState.showToast("测试通知将在 2 秒内弹出")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("开启") {
+                            AppleHaptics.light()
+                            Task {
+                                let granted = await VehicleNotificationBridge.shared.requestAuthorization()
+                                if granted {
+                                    appState.surfacePrefs.notificationsEnabled = true
+                                    VehicleNotificationBridge.shared.scheduleBackgroundRefreshIfNeeded(prefs: appState.surfacePrefs)
+                                    appState.showToast("已开启 iPhone 通知中心推送")
+                                } else {
+                                    appState.showToast("请在 iPhone 设置 → 通知中允许极核面板")
+                                }
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
             Section {
                 Picker("消息类型", selection: $selectedKind) {
                     Text("车辆").tag(3)

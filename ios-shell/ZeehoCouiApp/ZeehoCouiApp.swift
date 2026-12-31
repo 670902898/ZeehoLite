@@ -11,6 +11,7 @@ struct ZeehoCouiApp: App {
             UserDefaults.standard.set(text, forKey: "zeehocoui.last_crash_report.v1")
             UserDefaults.standard.synchronize()
         }
+        VehicleNotificationBridge.shared.configureOnLaunch()
     }
 
     var body: some Scene {

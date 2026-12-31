@@ -85,6 +85,30 @@ private struct LiveActivityPresentation {
         return soc <= lowSocThreshold
     }
 
+    var lockState: Int? { snapshot?.vehicle?.lockState }
+    var seatState: Int? { snapshot?.vehicle?.seatState }
+
+    var rangeTextParts: (value: String, unit: String) {
+        if let v = snapshot?.vehicle, let rng = v.rangeKm ?? v.visibleRange(at: date), rng.isFinite {
+            return (String(format: "%.1f", rng), "km")
+        }
+        return ("--", "km")
+    }
+
+    var chargingPowerText: String? {
+        guard isChargingActive, let v = snapshot?.vehicle else { return nil }
+        let rate = v.dualDisplay == true ? 2.0 : 1.0
+        if let rawPower = v.power ?? v.visiblePower(at: date), rawPower.isFinite, abs(rawPower) > 0.5 {
+            return String(format: "%.0fW", abs(rawPower * rate))
+        }
+        if let volt = v.voltage ?? v.visibleVoltage(at: date),
+           let curr = v.current ?? v.visibleCurrent(at: date),
+           volt.isFinite, curr.isFinite, abs(volt * curr) > 0.5 {
+            return String(format: "%.0fW", abs(volt * curr * rate))
+        }
+        return nil
+    }
+
     var socTintColor: Color {
         if isChargingActive { return Self.islandGreen }
         return isLowBattery ? Self.islandRed : Self.islandGreen
@@ -422,6 +446,160 @@ private struct LiveActivityMinimal: View {
             .minimumScaleFactor(0.55)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(presentation.accessibilityText)
+    }
+}
+
+/// 专为 Apple Watch 智能叠放（watchOS Smart Stack · `.small` 实时活动卡）定制的高对比紧凑视图
+@available(iOS 18.0, *)
+private struct AppleWatchSmartStackBanner: View {
+    let context: ActivityViewContext<ZeehoActivityAttributes>
+
+    var body: some View {
+        let p = LiveActivityPresentation(context: context, date: Date())
+        let rangeParts = p.rangeTextParts
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(p.name)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 2)
+                if let lock = p.lockState {
+                    watchMiniBadge(
+                        text: lock == 1 ? "已锁" : "未锁",
+                        color: lock == 1 ? LiveActivityPresentation.islandGreen : LiveActivityPresentation.islandBlue
+                    )
+                }
+                if let seat = p.seatState {
+                    watchMiniBadge(
+                        text: seat == 1 ? "座锁" : "座开",
+                        color: seat == 1 ? LiveActivityPresentation.islandGreen : LiveActivityPresentation.islandRed
+                    )
+                }
+            }
+
+            if p.speedDisplay {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(p.primaryText)
+                        .font(.title2.weight(.bold).monospacedDigit())
+                    Text(WidgetStrings.speedUnit)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 2)
+                    Text(p.elapsedText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(LiveActivityPresentation.islandBlue)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        if p.isChargingActive {
+                            Image(systemName: "bolt.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(LiveActivityPresentation.islandGreen)
+                        }
+                        Text(p.primaryText)
+                            .font(.title2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(p.socTintColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+
+                    Spacer(minLength: 2)
+
+                    if let powerText = p.chargingPowerText {
+                        VStack(alignment: .trailing, spacing: 0) {
+                            Text(powerText)
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(LiveActivityPresentation.islandBlue)
+                                .lineLimit(1)
+                            Text("\(rangeParts.value)\(rangeParts.unit)")
+                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text(rangeParts.value)
+                                .font(.title3.weight(.bold).monospacedDigit())
+                                .foregroundStyle(LiveActivityPresentation.islandBlue)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            Text(rangeParts.unit)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(LiveActivityPresentation.islandBlue.opacity(0.85))
+                        }
+                    }
+                }
+            }
+
+            if let progress = p.chargeProgress {
+                ProgressView(value: progress, total: 100)
+                    .tint(LiveActivityPresentation.islandGreen)
+            } else {
+                WidgetSyncAge(timestamp: p.updatedAt, compact: true)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func watchMiniBadge(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.20), in: Capsule())
+            .lineLimit(1)
+    }
+}
+
+@available(iOS 18.0, *)
+private struct LiveActivityWatchAwareBanner: View {
+    let context: ActivityViewContext<ZeehoActivityAttributes>
+    @Environment(\.activityFamily) private var activityFamily
+
+    var body: some View {
+        if activityFamily == .small {
+            AppleWatchSmartStackBanner(context: context)
+        } else {
+            LiveActivityBanner(context: context)
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+struct ZeehoWatchAwareLiveActivityWidget: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: ZeehoActivityAttributes.self) { context in
+            LiveActivityWatchAwareBanner(context: context)
+                .widgetURL(URL(string: "zeehocoui://open"))
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    LiveActivityExpandedLeading(context: context)
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    LiveActivityExpandedTrailing(context: context)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    LiveActivityExpandedBottom(context: context)
+                }
+            } compactLeading: {
+                LiveActivityCompactLeading(context: context)
+            } compactTrailing: {
+                LiveActivityCompactTrailing(context: context)
+            } minimal: {
+                LiveActivityMinimal(context: context)
+            }
+            .widgetURL(URL(string: "zeehocoui://open"))
+        }
+        .supplementalActivityFamilies([.small])
     }
 }
 
