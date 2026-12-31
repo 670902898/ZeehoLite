@@ -717,7 +717,7 @@ private final class ZLinkThreeBundleStore {
 
         function isExplicitPaintMaterial(mat, nodeName) {
           const n = (((mat && mat.name) || '') + ' ' + (nodeName || '')).toLowerCase();
-          return /(^|[-_\s])(k-?paint|a-?paint|carpaint|bodypaint|paint)([-_\s]|$)/.test(n);
+          return /(^|[-_\\s])(k-?paint|a-?paint|carpaint|bodypaint|paint)([-_\\s]|$)/.test(n);
         }
 
         function isFallbackBodyMaterial(mat, nodeName) {
