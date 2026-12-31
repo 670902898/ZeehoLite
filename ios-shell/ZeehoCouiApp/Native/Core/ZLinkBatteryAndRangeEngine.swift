@@ -601,6 +601,577 @@ enum ZLinkRangeAndChargeAlgorithms {
     }
 }
 
+// MARK: - Z-Link 充放电台账会话切分与去噪引擎（单源驱动电池详情汇总 + 充放电台账明细页）
+
+enum BatteryLedgerSessionKind: String, Codable, CaseIterable, Identifiable {
+    case charge = "charge"
+    case discharge = "discharge"
+
+    var id: String { rawValue }
+    var title: String { self == .charge ? "充电" : "放电" }
+}
+
+struct BatteryLedgerSession: Identifiable, Equatable {
+    let id: String
+    let kind: BatteryLedgerSessionKind
+    let startMs: Int64
+    let endMs: Int64
+    let startSoc: Double
+    let endSoc: Double
+    let energyKwh: Double
+    let distanceKm: Double
+    let avgPowerW: Double?
+    let peakPowerW: Double?
+    let startVoltageV: Double?
+    let endVoltageV: Double?
+    let maxTempC: Double?
+    let sampleCount: Int
+    let isOngoing: Bool
+
+    var durationMinutes: Int {
+        max(1, Int((endMs - startMs) / 60_000))
+    }
+
+    var deltaSoc: Double {
+        kind == .charge ? max(0, endSoc - startSoc) : max(0, startSoc - endSoc)
+    }
+
+    var whPerKm: Double? {
+        guard kind == .discharge, distanceKm >= 0.3, energyKwh > 0 else { return nil }
+        let val = (energyKwh * 1000.0) / distanceKm
+        return (10.0...250.0).contains(val) ? val : nil
+    }
+
+    var formattedDuration: String {
+        let mins = durationMinutes
+        if mins < 60 { return "\(mins) 分钟" }
+        let h = mins / 60
+        let m = mins % 60
+        return m > 0 ? "\(h) 小时 \(m) 分" : "\(h) 小时"
+    }
+}
+
+struct BatteryLedgerSummary: Equatable {
+    var chargeSessions: Int = 0
+    var dischargeTrips: Int = 0
+    var chargedKwh: Double = 0
+    var dischargedKwh: Double = 0
+    var totalDischargeKm: Double = 0
+    var sessions: [BatteryLedgerSession] = []
+    var cleanedRecords: [NativeBatteryRecord] = []
+}
+
+/// 1:1 对齐 Z-Link 的本地充放电台账切分引擎：
+/// 1) 严格以 `chg == 1` 识别充电（杜绝云端负功率放电被误判为充电导致 400+ 假分段）；
+/// 2) 3 点抗抖动滤波消除 ANT BMS（实数 SOC）与云端（整数 SOC）交替上报产生的 ±2~3% 锯齿假放电；
+/// 3) 充电短暂停顿（≤25 分钟且未移动）自动合并为同一次充电；放电按真实位移（≥0.3 km）或持续无反弹掉电归并（短停 ≤15 分钟视为同一趟）；
+/// 4) 电池详情页摘要与「充放电台账」明细页严格共享同一结果，绝不拿云端整月微段轨迹数硬盖本地台账。
+enum ZLinkBatteryLedgerEngine {
+    private static let chargeMergeGapMs: Int64 = 25 * 60_000
+    private static let dischargeIdleSplitMs: Int64 = 15 * 60_000
+    private static let maxPowerIntegrateGapMs: Int64 = 10 * 60_000
+    private static let ongoingChargeFreshMs: Int64 = 15 * 60_000
+    private static let minDischargeDistanceKm: Double = 0.3
+    private static let maxRealisticSpeedKph: Double = 160.0
+
+    private struct CleanPoint {
+        let t: Int64
+        let soc: Double
+        let v: Double?
+        let a: Double?
+        let w: Double?
+        let temp: Double?
+        let chg: Int
+        let odoKm: Double
+    }
+
+    static func analyzeCurrentMonth(
+        records: [NativeBatteryRecord],
+        ratedKwh: Double,
+        currentOdometerKm: Double? = nil,
+        learnedWhPerKm: Double? = nil,
+        now: Date = Date()
+    ) -> BatteryLedgerSummary {
+        let cal = Calendar.current
+        let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        let cutoffMs = Int64(monthStart.timeIntervalSince1970 * 1000)
+        return analyze(
+            records: records,
+            sinceMs: cutoffMs,
+            ratedKwh: ratedKwh,
+            currentOdometerKm: currentOdometerKm,
+            learnedWhPerKm: learnedWhPerKm,
+            nowMs: Int64(now.timeIntervalSince1970 * 1000)
+        )
+    }
+
+    static func analyze(
+        records: [NativeBatteryRecord],
+        sinceMs: Int64,
+        ratedKwh: Double,
+        currentOdometerKm: Double? = nil,
+        learnedWhPerKm: Double? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> BatteryLedgerSummary {
+        let safeRatedKwh = (ratedKwh.isFinite && (0.2...30.0).contains(ratedKwh)) ? ratedKwh : 5.04
+        let safeWhPerKm = learnedWhPerKm.flatMap { ($0.isFinite && (15.0...150.0).contains($0)) ? $0 : nil } ?? 42.0
+
+        // 1. 过滤有效窗口采样、按时间戳升序去重并归一化里程（米/公里）
+        let rawFiltered = records
+            .filter { $0.t >= sinceMs && $0.t <= nowMs + 60_000 && (0.0...100.0).contains($0.soc) }
+            .sorted { $0.t < $1.t }
+        guard !rawFiltered.isEmpty else { return BatteryLedgerSummary() }
+
+        var deduped: [NativeBatteryRecord] = []
+        deduped.reserveCapacity(rawFiltered.count)
+        for rec in rawFiltered {
+            if let last = deduped.last, last.t == rec.t {
+                deduped[deduped.count - 1] = rec
+            } else {
+                deduped.append(rec)
+            }
+        }
+
+        let normalized: [CleanPoint] = deduped.map { r in
+            CleanPoint(
+                t: r.t,
+                soc: r.soc,
+                v: r.v.flatMap { ($0.isFinite && (10.0...220.0).contains($0)) ? $0 : nil },
+                a: r.a.flatMap { ($0.isFinite && abs($0) <= 500.0) ? $0 : nil },
+                w: r.w.flatMap { ($0.isFinite && abs($0) <= 30_000.0) ? $0 : nil },
+                temp: r.temp.flatMap { ($0.isFinite && $0 != 0 && (-40.0...120.0).contains($0)) ? $0 : nil },
+                chg: r.chg,
+                odoKm: normalizeOdo(r.odo, currentOdoKm: currentOdometerKm)
+            )
+        }
+
+        // 2. 两轮 3 点抗抖动滤波：清除 BMS 与云端交替上报导致的瞬时 SOC/chg 尖峰噪声
+        let pts = despike(despike(normalized))
+        let cleanedRaw: [NativeBatteryRecord] = pts.map { p in
+            NativeBatteryRecord(t: p.t, v: p.v, a: p.a, w: p.w, soc: p.soc, temp: p.temp, chg: p.chg, odo: p.odoKm)
+        }
+        guard !pts.isEmpty else { return BatteryLedgerSummary() }
+
+        // 3. 切分充电会话（允许充电过程中 ≤25min 且无位移的短暂断连/单帧抖动无缝合并）
+        var chargeBuckets: [[CleanPoint]] = []
+        var activeCharge: [CleanPoint] = []
+
+        for p in pts {
+            if p.chg == 1 {
+                if let last = activeCharge.last {
+                    let gap = p.t - last.t
+                    let moved = (last.odoKm > 1.0 && p.odoKm > 1.0) ? max(0, p.odoKm - last.odoKm) : 0
+                    let bigDrop = (last.soc - p.soc) >= 3.0
+                    if gap > chargeMergeGapMs || moved >= 0.2 || bigDrop {
+                        chargeBuckets.append(activeCharge)
+                        activeCharge = [p]
+                    } else {
+                        activeCharge.append(p)
+                    }
+                } else {
+                    activeCharge = [p]
+                }
+            } else if !activeCharge.isEmpty, let last = activeCharge.last {
+                let gap = p.t - last.t
+                let moved = (last.odoKm > 1.0 && p.odoKm > 1.0) ? max(0, p.odoKm - last.odoKm) : 0
+                let bigDrop = (last.soc - p.soc) >= 3.0
+                if gap > chargeMergeGapMs || moved >= 0.2 || bigDrop || p.chg == 2 {
+                    chargeBuckets.append(activeCharge)
+                    activeCharge = []
+                }
+            }
+        }
+        if !activeCharge.isEmpty {
+            chargeBuckets.append(activeCharge)
+        }
+
+        // 记录归属于有效充电会话的时间区间，避免放电扫描误把充电中途的 1 帧抖动当放电
+        var sessions: [BatteryLedgerSession] = []
+        var chargeIntervals: [(Int64, Int64)] = []
+        let lastGlobalTime = pts.last?.t ?? 0
+
+        for bucket in chargeBuckets {
+            guard let first = bucket.first, let last = bucket.last else { continue }
+            let startSoc = first.soc
+            let endSoc = max(last.soc, bucket.map(\.soc).max() ?? last.soc)
+            let deltaSoc = max(0, endSoc - startSoc)
+            let durMs = max(0, last.t - first.t)
+            let isOngoing = (last.t == lastGlobalTime) && (nowMs - last.t <= ongoingChargeFreshMs)
+
+            let powerStats = integratePower(bucket)
+            let socKwh = safeRatedKwh * (deltaSoc / 100.0)
+            let coverage = durMs > 0 ? (Double(powerStats.coveredMs) / Double(durMs)) : 0
+            let energyKwh: Double = {
+                if coverage >= 0.55 && powerStats.kwh > 0 {
+                    if deltaSoc >= 2.0 {
+                        let lo = socKwh * 0.70
+                        let hi = max(socKwh * 1.45, 0.05)
+                        return min(hi, max(lo, powerStats.kwh))
+                    }
+                    return powerStats.kwh
+                }
+                if socKwh > 0 { return socKwh }
+                return powerStats.kwh
+            }()
+
+            let validCompleted = deltaSoc >= 1.0 || (durMs >= 5 * 60_000 && energyKwh >= 0.03)
+            let validOngoing = isOngoing && (deltaSoc >= 0.3 || durMs >= 2 * 60_000 || (powerStats.peakW ?? 0) >= 30)
+            guard validCompleted || validOngoing else { continue }
+
+            chargeIntervals.append((first.t, last.t))
+            sessions.append(BatteryLedgerSession(
+                id: "charge-\(first.t)",
+                kind: .charge,
+                startMs: first.t,
+                endMs: last.t,
+                startSoc: round1(startSoc),
+                endSoc: round1(endSoc),
+                energyKwh: round2(energyKwh),
+                distanceKm: 0,
+                avgPowerW: powerStats.avgW.map { $0.rounded() },
+                peakPowerW: powerStats.peakW.map { $0.rounded() },
+                startVoltageV: first.v,
+                endVoltageV: last.v,
+                maxTempC: bucket.compactMap(\.temp).max(),
+                sampleCount: bucket.count,
+                isOngoing: isOngoing
+            ))
+        }
+        // 4. 切分放电趟次（保留非主动充电点含充满锚点，按真实骑行里程或持续无反弹掉电分段）
+        func isInsideCharge(_ t: Int64) -> Bool {
+            for iv in chargeIntervals where t >= iv.0 && t <= iv.1 {
+                return true
+            }
+            return false
+        }
+
+        let nonChargePts = pts.filter { $0.chg != 1 && !isInsideCharge($0.t) }
+        var dischargeSessions = extractDischargeTrips(
+            points: nonChargePts,
+            chargeIntervals: chargeIntervals,
+            ratedKwh: safeRatedKwh,
+            defaultWhPerKm: safeWhPerKm
+        )
+
+        // 合并相邻 ≤10 分钟且中间无充电的碎片放电段
+        dischargeSessions = coalesceDischargeTrips(dischargeSessions, chargeIntervals: chargeIntervals, ratedKwh: safeRatedKwh)
+
+        sessions.append(contentsOf: dischargeSessions)
+        sessions.sort { $0.startMs > $1.startMs }
+
+        let charges = sessions.filter { $0.kind == .charge }
+        let discharges = sessions.filter { $0.kind == .discharge }
+        let chargedKwh = charges.reduce(0.0) { $0 + $1.energyKwh }
+        let dischargedKwh = discharges.reduce(0.0) { $0 + $1.energyKwh }
+        let totalKm = discharges.reduce(0.0) { $0 + $1.distanceKm }
+
+        return BatteryLedgerSummary(
+            chargeSessions: charges.count,
+            dischargeTrips: discharges.count,
+            chargedKwh: round2(chargedKwh),
+            dischargedKwh: round2(dischargedKwh),
+            totalDischargeKm: round1(totalKm),
+            sessions: sessions,
+            cleanedRecords: cleanedRaw
+        )
+    }
+
+    private static func extractDischargeTrips(
+        points: [CleanPoint],
+        chargeIntervals: [(Int64, Int64)],
+        ratedKwh: Double,
+        defaultWhPerKm: Double
+    ) -> [BatteryLedgerSession] {
+        guard points.count >= 2 else { return [] }
+
+        func hasChargeBetween(_ t0: Int64, _ t1: Int64) -> Bool {
+            for iv in chargeIntervals where iv.1 >= t0 && iv.0 <= t1 {
+                return true
+            }
+            return false
+        }
+
+        var result: [BatteryLedgerSession] = []
+        var tripPoints: [CleanPoint] = []
+        var lastMoveIdx = -1
+
+        func flushTrip(nextPoint: CleanPoint?) {
+            defer {
+                tripPoints.removeAll(keepingCapacity: true)
+                lastMoveIdx = -1
+            }
+            guard tripPoints.count >= 2 else { return }
+            let endIdx: Int = {
+                if lastMoveIdx >= 0 && lastMoveIdx < tripPoints.count {
+                    // 停车后 5 分钟内如果 SOC 刚稳定回落，纳入终点；否则裁掉长时静置尾巴
+                    var best = lastMoveIdx
+                    let moveT = tripPoints[lastMoveIdx].t
+                    var k = lastMoveIdx + 1
+                    while k < tripPoints.count {
+                        let candidate = tripPoints[k]
+                        if candidate.t - moveT <= 5 * 60_000 && candidate.soc <= tripPoints[best].soc {
+                            best = k
+                        } else {
+                            break
+                        }
+                        k += 1
+                    }
+                    return best
+                }
+                return tripPoints.count - 1
+            }()
+            guard endIdx >= 1 else { return }
+            let slice = Array(tripPoints[0...endIdx])
+            guard let first = slice.first, let last = slice.last else { return }
+
+            let durMs = max(0, last.t - first.t)
+            let hasValidOdo = first.odoKm > 1.0 && last.odoKm > 1.0 && last.odoKm >= first.odoKm
+            let distKm = hasValidOdo ? max(0, last.odoKm - first.odoKm) : 0
+            let deltaSoc = max(0, first.soc - last.soc)
+
+            if hasValidOdo {
+                guard distKm >= minDischargeDistanceKm else { return }
+                let hours = Double(durMs) / 3_600_000.0
+                if hours > 0 && (distKm / hours) > maxRealisticSpeedKph { return }
+                guard deltaSoc >= 0.5 || distKm >= 1.5 else { return }
+            } else {
+                // 旧版迁移数据（odo == 0）严格要求连续 ≥3 分钟、净掉电 ≥3.0% 且后续 30 分钟内无反弹回原电量
+                guard durMs >= 3 * 60_000, deltaSoc >= 3.0 else { return }
+                if let next = nextPoint,
+                   next.t - last.t <= 30 * 60_000,
+                   !hasChargeBetween(last.t, next.t),
+                   next.soc - last.soc >= deltaSoc * 0.6 {
+                    return
+                }
+            }
+
+            let energyKwh: Double = {
+                if deltaSoc >= 0.5 {
+                    return ratedKwh * (deltaSoc / 100.0)
+                }
+                return (distKm * defaultWhPerKm) / 1000.0
+            }()
+            guard energyKwh >= 0.01 || distKm >= 0.5 else { return }
+
+            let powerStats = integratePower(slice)
+            result.append(BatteryLedgerSession(
+                id: "discharge-\(first.t)",
+                kind: .discharge,
+                startMs: first.t,
+                endMs: last.t,
+                startSoc: round1(first.soc),
+                endSoc: round1(last.soc),
+                energyKwh: round2(energyKwh),
+                distanceKm: round1(distKm),
+                avgPowerW: powerStats.avgW.map { $0.rounded() },
+                peakPowerW: powerStats.peakW.map { $0.rounded() },
+                startVoltageV: first.v,
+                endVoltageV: last.v,
+                maxTempC: slice.compactMap(\.temp).max(),
+                sampleCount: slice.count,
+                isOngoing: false
+            ))
+        }
+
+        for i in 1..<points.count {
+            let prev = points[i - 1]
+            let cur = points[i]
+            let dtMs = cur.t - prev.t
+            guard dtMs > 0 else { continue }
+
+            // 若中间夹了充电会话，强制断开
+            if hasChargeBetween(prev.t, cur.t) {
+                flushTrip(nextPoint: cur)
+                continue
+            }
+
+            let bothHaveOdo = prev.odoKm > 1.0 && cur.odoKm > 1.0
+            let dOdo = bothHaveOdo ? (cur.odoKm - prev.odoKm) : 0
+            let dSoc = prev.soc - cur.soc
+
+            // 未记录充电但电量大幅回升（≥3%）或里程倒退，结束前一段
+            if dSoc <= -3.0 || (bothHaveOdo && dOdo < -0.5) {
+                flushTrip(nextPoint: cur)
+                continue
+            }
+
+            let isMovingStep: Bool = {
+                if bothHaveOdo {
+                    return dOdo >= 0.05
+                }
+                // 无里程旧点：30 分钟内真实掉电 ≥0.5% 才推进放电段
+                return dtMs <= 30 * 60_000 && dSoc >= 0.5
+            }()
+
+            if isMovingStep {
+                if tripPoints.isEmpty {
+                    tripPoints = [prev, cur]
+                    lastMoveIdx = 1
+                } else {
+                    let lastMoveT = lastMoveIdx >= 0 ? tripPoints[lastMoveIdx].t : (tripPoints.last?.t ?? prev.t)
+                    let gapHours = Double(cur.t - prev.t) / 3_600_000.0
+                    let avgStepSpeed = (bothHaveOdo && gapHours > 0) ? (dOdo / gapHours) : 0
+                    let parkedBetween = (prev.t - lastMoveT > dischargeIdleSplitMs)
+                        || (cur.t - prev.t > 30 * 60_000 && (!bothHaveOdo || avgStepSpeed < 12.0))
+                    if cur.t - lastMoveT > dischargeIdleSplitMs && parkedBetween {
+                        flushTrip(nextPoint: cur)
+                        tripPoints = [prev, cur]
+                        lastMoveIdx = 1
+                    } else {
+                        tripPoints.append(cur)
+                        lastMoveIdx = tripPoints.count - 1
+                    }
+                }
+            } else if !tripPoints.isEmpty {
+                let lastMoveT = lastMoveIdx >= 0 ? tripPoints[lastMoveIdx].t : (tripPoints.last?.t ?? prev.t)
+                if cur.t - lastMoveT <= dischargeIdleSplitMs {
+                    tripPoints.append(cur)
+                } else {
+                    flushTrip(nextPoint: cur)
+                }
+            }
+        }
+        flushTrip(nextPoint: nil)
+        return result
+    }
+
+    private static func coalesceDischargeTrips(
+        _ trips: [BatteryLedgerSession],
+        chargeIntervals: [(Int64, Int64)],
+        ratedKwh: Double
+    ) -> [BatteryLedgerSession] {
+        guard trips.count >= 2 else { return trips }
+        let sorted = trips.sorted { $0.startMs < $1.startMs }
+        var merged: [BatteryLedgerSession] = []
+        for trip in sorted {
+            guard let prev = merged.last else {
+                merged.append(trip)
+                continue
+            }
+            let gap = trip.startMs - prev.endMs
+            let hasChargeInBetween = chargeIntervals.contains { $0.1 >= prev.endMs && $0.0 <= trip.startMs }
+            if !hasChargeInBetween && gap >= 0 && gap <= 10 * 60_000 && trip.startSoc <= prev.endSoc + 1.5 {
+                let newDelta = max(0, prev.startSoc - trip.endSoc)
+                let newDist = round1(prev.distanceKm + trip.distanceKm)
+                let newEnergy = newDelta >= 0.5 ? round2(ratedKwh * (newDelta / 100.0)) : round2(prev.energyKwh + trip.energyKwh)
+                let peak = [prev.peakPowerW, trip.peakPowerW].compactMap { $0 }.max()
+                let maxT = [prev.maxTempC, trip.maxTempC].compactMap { $0 }.max()
+                merged[merged.count - 1] = BatteryLedgerSession(
+                    id: prev.id,
+                    kind: .discharge,
+                    startMs: prev.startMs,
+                    endMs: trip.endMs,
+                    startSoc: prev.startSoc,
+                    endSoc: trip.endSoc,
+                    energyKwh: newEnergy,
+                    distanceKm: newDist,
+                    avgPowerW: prev.avgPowerW ?? trip.avgPowerW,
+                    peakPowerW: peak,
+                    startVoltageV: prev.startVoltageV,
+                    endVoltageV: trip.endVoltageV,
+                    maxTempC: maxT,
+                    sampleCount: prev.sampleCount + trip.sampleCount,
+                    isOngoing: false
+                )
+            } else {
+                merged.append(trip)
+            }
+        }
+        return merged
+    }
+
+    /// 3 点抗抖动滤波：清除 BMS 与云端交替上报产生的单点 SOC 尖峰（如 53 -> 50 -> 53）
+    private static func despike(_ points: [CleanPoint]) -> [CleanPoint] {
+        guard points.count >= 3 else { return points }
+        var out: [CleanPoint] = [points[0]]
+        out.reserveCapacity(points.count)
+        for i in 1..<(points.count - 1) {
+            let a = out.last ?? points[i - 1]
+            let b = points[i]
+            let c = points[i + 1]
+            let spanMs = c.t - a.t
+            let sameChgEnds = a.chg == c.chg
+            let sameOdo: Bool = {
+                let valid = [a.odoKm, b.odoKm, c.odoKm].filter { $0 > 1.0 }
+                guard let lo = valid.min(), let hi = valid.max() else { return true }
+                return (hi - lo) < 0.2
+            }()
+            if sameChgEnds && sameOdo && spanMs <= 30 * 60_000 {
+                let d1 = b.soc - a.soc
+                let d2 = b.soc - c.soc
+                // 若中点 b 相对前后两点同向突跳 ≥1.5% 而前后两点接近，判定为数据源切换尖峰，直接滤除
+                if (d1 * d2 > 0) && min(abs(d1), abs(d2)) >= 1.5 && abs(a.soc - c.soc) <= 2.0 {
+                    continue
+                }
+                // 充电过程中偶发 1 帧 chg=0 抖动且前后均为 chg=1，直接滤除避免打断充电
+                if a.chg == 1 && b.chg == 0 && c.chg == 1 && spanMs <= 10 * 60_000 {
+                    continue
+                }
+            }
+            out.append(b)
+        }
+        if let last = points.last {
+            out.append(last)
+        }
+        return out
+    }
+
+    private static func integratePower(_ points: [CleanPoint]) -> (kwh: Double, coveredMs: Int64, avgW: Double?, peakW: Double?) {
+        func powerOf(_ p: CleanPoint) -> Double? {
+            if let w = p.w, (20.0...25_000.0).contains(abs(w)) { return abs(w) }
+            if let v = p.v, let a = p.a {
+                let calc = abs(v * a)
+                if (20.0...25_000.0).contains(calc) { return calc }
+            }
+            return nil
+        }
+
+        var wh = 0.0
+        var coveredMs: Int64 = 0
+        var peakW: Double? = nil
+
+        for p in points {
+            if let w = powerOf(p) {
+                peakW = max(peakW ?? 0, w)
+            }
+        }
+
+        guard points.count >= 2 else {
+            return (0, 0, peakW, peakW)
+        }
+
+        for i in 1..<points.count {
+            let a = points[i - 1]
+            let b = points[i]
+            let dtMs = b.t - a.t
+            guard dtMs > 0, dtMs <= maxPowerIntegrateGapMs else { continue }
+            guard let wa = powerOf(a), let wb = powerOf(b) else { continue }
+            let avg = (wa + wb) * 0.5
+            wh += avg * (Double(dtMs) / 3_600_000.0)
+            coveredMs += dtMs
+        }
+        let avgW: Double? = coveredMs > 0 ? (wh / (Double(coveredMs) / 3_600_000.0)) : peakW
+        return (wh / 1000.0, coveredMs, avgW, peakW)
+    }
+
+    private static func normalizeOdo(_ rawOdo: Double, currentOdoKm: Double?) -> Double {
+        guard rawOdo.isFinite, rawOdo > 0 else { return 0 }
+        if let cur = currentOdoKm, cur > 10.0 {
+            let asMeters = rawOdo / 1000.0
+            return abs(asMeters - cur) <= abs(rawOdo - cur) ? asMeters : rawOdo
+        }
+        return rawOdo > 50_000.0 ? (rawOdo / 1000.0) : rawOdo
+    }
+
+    private static func round1(_ value: Double) -> Double {
+        (value * 10.0).rounded() / 10.0
+    }
+
+    private static func round2(_ value: Double) -> Double {
+        (value * 100.0).rounded() / 100.0
+    }
+}
+
 /// 按车辆持久化的充放电台账、电池参数自同步与 App Group 灵动岛续航同步管理器
 @MainActor
 final class BatteryAndRangeStore: ObservableObject {
@@ -608,6 +1179,7 @@ final class BatteryAndRangeStore: ObservableObject {
 
     @Published private(set) var preferencesByVin: [String: VehicleBatteryPreferences] = [:]
     @Published private(set) var recordsByVin: [String: [NativeBatteryRecord]] = [:]
+    private var lastBmsRecordAtByVin: [String: Int64] = [:]
 
     private let prefsPrefix = "zeehocoui.native.battery_prefs.v1."
     private let ledgerPrefix = "zeehocoui.native.ledger.v1."
@@ -852,26 +1424,48 @@ final class BatteryAndRangeStore: ObservableObject {
         }
     }
 
-    /// 记录一次前台/后台实时车况 + BMS 读数到本机自学习台账
+    /// 记录一次前台/后台实时车况 + BMS 读数到本机自学习台账（统一物理正负号并消除 BMS/云端交替抖动）
     func recordObservation(vehicle: Vehicle, battery: BatteryStatus?, liveBms: ExternalBmsLiveReading?) {
         let key = norm(vehicle.vinNo)
         guard !key.isEmpty else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
+        // 若近 90 秒内刚写入过蓝牙 BMS 精准读数，且车辆未移动，禁止云端整数轮询覆盖打点（彻底杜绝 53% ↔ 50% 锯齿假放电）
+        var list = records(for: key, accountId: vehicle.ownerAccountId, ownerAccountId: vehicle.ownerAccountId)
+        if liveBms == nil,
+           let lastBmsAt = lastBmsRecordAtByVin[key],
+           nowMs - lastBmsAt < 90_000,
+           let last = list.last,
+           abs(last.odo - vehicle.totalMileageKm) < 0.1 {
+            return
+        }
+
         let soc = liveBms.map(\.socDouble) ?? battery?.soc.map(Double.init) ?? Double(vehicle.soc)
         let voltage = liveBms?.voltageV ?? battery?.voltage ?? vehicle.voltage
-        let current = liveBms?.currentA ?? battery?.current ?? vehicle.current
-        let power = liveBms.map { Double($0.powerW) } ?? battery?.powerW ?? vehicle.powerW
+        let rawCurrent = liveBms?.currentA ?? battery?.current ?? vehicle.current
+        let rawPower = liveBms.map { Double($0.powerW) } ?? battery?.powerW ?? vehicle.powerW
         let temp = liveBms?.maxTempC ?? battery?.tempC ?? vehicle.batteryTempC
         let chg: Int = {
             if let bms = liveBms {
                 if bms.isCharging { return 1 }
                 if bms.isDischarging { return 0 }
             }
-            return vehicle.isCharging ? 1 : vehicle.chargeStateCode
+            if battery?.isCharging == true || vehicle.isCharging { return 1 }
+            return vehicle.chargeStateCode
         }()
 
-        var list = records(for: key, accountId: vehicle.ownerAccountId, ownerAccountId: vehicle.ownerAccountId)
+        // 统一物理符号口径：充电为正（+A / +W），放电为负（-A / -W），静置保持 0
+        let normalizedCurrent: Double? = rawCurrent.map { c in
+            let mag = abs(c)
+            if mag < 0.15 { return 0 }
+            return chg == 1 ? mag : -mag
+        }
+        let normalizedPower: Double? = rawPower.map { p in
+            let mag = abs(p)
+            if mag < 10.0 { return 0 }
+            return chg == 1 ? mag : -mag
+        }
+
         if let last = list.last {
             let dt = nowMs - last.t
             let sameSoc = abs(last.soc - soc) < 0.3
@@ -889,14 +1483,26 @@ final class BatteryAndRangeStore: ObservableObject {
         list.append(NativeBatteryRecord(
             t: nowMs,
             v: voltage,
-            a: current,
-            w: power,
+            a: normalizedCurrent,
+            w: normalizedPower,
             soc: soc,
             temp: temp,
             chg: chg,
             odo: vehicle.totalMileageKm
         ))
+        if liveBms != nil {
+            lastBmsRecordAtByVin[key] = nowMs
+        }
         persistRecords(list, for: key)
+    }
+
+    /// 清空指定车辆的本地充放电台账记录（供用户手动重置旧版脏采样）
+    func clearRecords(for vin: String) {
+        let key = norm(vin)
+        guard !key.isEmpty else { return }
+        recordsByVin[key] = []
+        lastBmsRecordAtByVin.removeValue(forKey: key)
+        UserDefaults.standard.removeObject(forKey: ledgerPrefix + key)
     }
 
     /// 将当前车辆的「续航来源 + 满电里程基准」同步写入 App Group，保证灵动岛与桌面小组件独立刷新时口径 100% 一致！

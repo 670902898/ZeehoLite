@@ -227,150 +227,278 @@ struct TireDetailAndSettingsView: View {
     }
 }
 
-// MARK: - 2. 电池充放电台账历史与电压/温度/SOC 趋势曲线页
+// MARK: - 2. Z-Link 风格「充放电台账」与电压/温度/SOC 趋势曲线页
 
 struct BatteryHistoryAndTelemetryView: View {
     @EnvironmentObject private var appState: NativeAppState
     @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
-    @State private var rangeDays = 7
 
-    private var filteredRecords: [NativeBatteryRecord] {
-        guard let v = appState.selectedVehicle else { return [] }
-        let all = batteryStore.records(for: v.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
-        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(rangeDays) * 86_400_000
-        return all.filter { $0.t >= cutoff }.sorted { $0.t < $1.t }
-    }
+    private enum RangeWindow: Int, CaseIterable, Identifiable {
+        case currentMonth = 0
+        case last7Days = 7
+        case last30Days = 30
 
-    private struct ChargeSessionRow: Identifiable {
-        let id: Int64
-        let startMs: Int64
-        let endMs: Int64
-        let startSoc: Double
-        let endSoc: Double
-        let peakPowerW: Double
-        var durationMinutes: Int { max(1, Int((endMs - startMs) / 60_000)) }
-        var deltaSoc: Double { max(0, endSoc - startSoc) }
-    }
-
-    private var chargeSessions: [ChargeSessionRow] {
-        let recs = filteredRecords
-        var sessions: [ChargeSessionRow] = []
-        var curStart: NativeBatteryRecord?
-        var curLast: NativeBatteryRecord?
-        var peakW: Double = 0
-
-        func flush() {
-            guard let s = curStart, let e = curLast, e.t > s.t, e.soc - s.soc >= 1.0 else {
-                curStart = nil; curLast = nil; peakW = 0; return
-            }
-            sessions.append(ChargeSessionRow(id: s.t, startMs: s.t, endMs: e.t, startSoc: s.soc, endSoc: e.soc, peakPowerW: peakW))
-            curStart = nil; curLast = nil; peakW = 0
-        }
-
-        for r in recs {
-            let isChg = r.chg == 1 || (r.a ?? 0) < -0.5 || (r.w ?? 0) < -25
-            if isChg {
-                if let last = curLast, r.t - last.t > 2 * 3_600_000 {
-                    flush()
-                }
-                if curStart == nil { curStart = r }
-                curLast = r
-                if let w = r.w { peakW = max(peakW, abs(w)) }
-            } else if curStart != nil {
-                flush()
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .currentMonth: return "本月"
+            case .last7Days: return "近 7 天"
+            case .last30Days: return "近 30 天"
             }
         }
-        flush()
-        return sessions.reversed()
+    }
+
+    private enum LedgerTab: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case charge = "充电"
+        case discharge = "放电"
+        case curves = "趋势曲线"
+
+        var id: String { rawValue }
+    }
+
+    private struct DayGroup: Identifiable {
+        let id: String
+        let title: String
+        let sessions: [BatteryLedgerSession]
+    }
+
+    @State private var rangeWindow: RangeWindow = .currentMonth
+    @State private var selectedTab: LedgerTab = .all
+    @State private var showClearConfirm = false
+
+    private var summary: BatteryLedgerSummary {
+        guard let v = appState.selectedVehicle else { return BatteryLedgerSummary() }
+        let all = batteryStore.records(
+            for: v.vinNo,
+            accountId: appState.activeAccount?.id ?? "",
+            ownerAccountId: v.ownerAccountId
+        )
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let ratedKwh = appState.currentBatteryPrefs.ratedKwh
+        let curOdo = v.totalMileageKm > 0 ? v.totalMileageKm : nil
+        let whPerKm = appState.currentRangeEstimate.whPerKm
+
+        switch rangeWindow {
+        case .currentMonth:
+            return ZLinkBatteryLedgerEngine.analyzeCurrentMonth(
+                records: all,
+                ratedKwh: ratedKwh,
+                currentOdometerKm: curOdo,
+                learnedWhPerKm: whPerKm,
+                now: now
+            )
+        case .last7Days:
+            return ZLinkBatteryLedgerEngine.analyze(
+                records: all,
+                sinceMs: nowMs - 7 * 86_400_000,
+                ratedKwh: ratedKwh,
+                currentOdometerKm: curOdo,
+                learnedWhPerKm: whPerKm,
+                nowMs: nowMs
+            )
+        case .last30Days:
+            return ZLinkBatteryLedgerEngine.analyze(
+                records: all,
+                sinceMs: nowMs - 30 * 86_400_000,
+                ratedKwh: ratedKwh,
+                currentOdometerKm: curOdo,
+                learnedWhPerKm: whPerKm,
+                nowMs: nowMs
+            )
+        }
+    }
+
+    private func filteredSessions(from ledger: BatteryLedgerSummary) -> [BatteryLedgerSession] {
+        switch selectedTab {
+        case .all:
+            return ledger.sessions
+        case .charge:
+            return ledger.sessions.filter { $0.kind == .charge }
+        case .discharge:
+            return ledger.sessions.filter { $0.kind == .discharge }
+        case .curves:
+            return []
+        }
+    }
+
+    private func groupedByDay(_ sessions: [BatteryLedgerSession]) -> [DayGroup] {
+        var order: [String] = []
+        var buckets: [String: [BatteryLedgerSession]] = [:]
+        for s in sessions {
+            let key = Self.formatDayKey(s.startMs)
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = []
+            }
+            buckets[key]?.append(s)
+        }
+        return order.map { key in
+            DayGroup(id: key, title: Self.formatDayHeader(key), sessions: buckets[key] ?? [])
+        }
     }
 
     var body: some View {
-        let recs = filteredRecords
+        let ledger = summary
+        let visibleSessions = filteredSessions(from: ledger)
+        let dayGroups = groupedByDay(visibleSessions)
+        let recs = ledger.cleanedRecords
         let socValues = recs.map(\.soc)
         let voltValues = recs.compactMap(\.v).filter { $0 > 10 && $0 < 200 }
         let tempValues = recs.compactMap(\.temp).filter { $0 != 0 && (-40...120).contains($0) }
+        let avgWhPerKm: Double? = {
+            guard ledger.totalDischargeKm >= 0.5, ledger.dischargedKwh > 0 else { return nil }
+            let val = (ledger.dischargedKwh * 1000.0) / ledger.totalDischargeKm
+            return (10.0...250.0).contains(val) ? val : nil
+        }()
+        let greenAccent = Color(red: 0.22, green: 0.86, blue: 0.52)
 
         ScrollView {
             VStack(spacing: 16) {
-                Picker("时间范围", selection: $rangeDays) {
-                    Text("24 小时").tag(1)
-                    Text("7 天").tag(7)
-                    Text("30 天").tag(30)
+                // 1. 时间范围切换（默认「本月」，与电池详情页 1:1 同源一致）
+                Picker("统计区间", selection: $rangeWindow) {
+                    ForEach(RangeWindow.allCases) { w in
+                        Text(w.label).tag(w)
+                    }
                 }
                 .pickerStyle(.segmented)
+                .onChange(of: rangeWindow) { _, _ in
+                    AppleHaptics.selection()
+                }
 
-                if recs.isEmpty {
-                    ContentUnavailableView(
-                        "暂无电池采样记录",
-                        systemImage: "chart.xyaxis.line",
-                        description: Text("App 前台刷新、连接蓝牙 BMS 或开启小组件后台采样后，会自动积累充放电与电压曲线。")
-                    )
-                    .padding(.vertical, 40)
-                } else {
-                    chartCard(
-                        title: "电量 (SOC %) 趋势",
-                        subtitle: String(format: "共 %d 个点 · %.0f%% – %.0f%%", recs.count, socValues.min() ?? 0, socValues.max() ?? 0),
-                        values: socValues,
-                        color: .green,
-                        fixedMin: 0,
-                        fixedMax: 100
-                    )
-
-                    if voltValues.count >= 2 {
-                        chartCard(
-                            title: "电池总压 (V) 趋势",
-                            subtitle: String(format: "%.2f V – %.2f V", voltValues.min() ?? 0, voltValues.max() ?? 0),
-                            values: voltValues,
-                            color: .blue,
-                            fixedMin: nil,
-                            fixedMax: nil
-                        )
-                    }
-
-                    if tempValues.count >= 2 {
-                        chartCard(
-                            title: "电池温度 (°C) 趋势",
-                            subtitle: String(format: "%.1f °C – %.1f °C", tempValues.min() ?? 0, tempValues.max() ?? 0),
-                            values: tempValues,
-                            color: .orange,
-                            fixedMin: nil,
-                            fixedMax: nil
-                        )
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("近期充电会话记录（\(chargeSessions.count) 次）")
+                // 2. Z-Link 风格充放电总览卡
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text("\(rangeWindow.label)充放电统计")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.secondary)
-                            .padding(.horizontal, 4)
+                        Spacer()
+                        Text("\(recs.count) 条有效采样")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
 
-                        if chargeSessions.isEmpty {
-                            Text("当前区间内未检测到完整充电会话（需有 ≥1% 电量爬升采样）。")
-                                .font(.caption)
+                    HStack(spacing: 12) {
+                        ledgerMetricBox(
+                            title: "充电 \(ledger.chargeSessions) 次",
+                            value: String(format: "+%.2f", ledger.chargedKwh),
+                            unit: "kWh",
+                            tint: greenAccent
+                        )
+                        ledgerMetricBox(
+                            title: "放电 \(ledger.dischargeTrips) 趟",
+                            value: String(format: "-%.2f", ledger.dischargedKwh),
+                            unit: "kWh",
+                            tint: .blue
+                        )
+                    }
+
+                    if ledger.totalDischargeKm >= 0.3 || avgWhPerKm != nil {
+                        Divider().opacity(0.35)
+                        HStack {
+                            Label(String(format: "台账记录里程 %.1f km", ledger.totalDischargeKm), systemImage: "road.lanes")
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(Color.secondary)
-                                .padding(16)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        } else {
+                            Spacer()
+                            if let wh = avgWhPerKm {
+                                Text(String(format: "实测 %.1f Wh/km", wh))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                // 3. 分类筛选（全部 / 充电 / 放电 / 趋势曲线）
+                Picker("视图筛选", selection: $selectedTab) {
+                    ForEach(LedgerTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: selectedTab) { _, _ in
+                    AppleHaptics.selection()
+                }
+
+                if selectedTab == .curves {
+                    if recs.isEmpty {
+                        ContentUnavailableView(
+                            "暂无趋势采样",
+                            systemImage: "chart.xyaxis.line",
+                            description: Text("App 前台刷新、连接蓝牙 BMS 或后台采集后，会自动生成去噪后的电量/电压/温度曲线。")
+                        )
+                        .padding(.vertical, 36)
+                    } else {
+                        chartCard(
+                            title: "电量 (SOC %) 趋势",
+                            subtitle: String(format: "共 %d 个点 · %.0f%% – %.0f%%", recs.count, socValues.min() ?? 0, socValues.max() ?? 0),
+                            values: socValues,
+                            color: .green,
+                            fixedMin: 0,
+                            fixedMax: 100
+                        )
+
+                        if voltValues.count >= 2 {
+                            chartCard(
+                                title: "电池总压 (V) 趋势",
+                                subtitle: String(format: "%.2f V – %.2f V", voltValues.min() ?? 0, voltValues.max() ?? 0),
+                                values: voltValues,
+                                color: .blue,
+                                fixedMin: nil,
+                                fixedMax: nil
+                            )
+                        }
+
+                        if tempValues.count >= 2 {
+                            chartCard(
+                                title: "电池温度 (°C) 趋势",
+                                subtitle: String(format: "%.1f °C – %.1f °C", tempValues.min() ?? 0, tempValues.max() ?? 0),
+                                values: tempValues,
+                                color: .orange,
+                                fixedMin: nil,
+                                fixedMax: nil
+                            )
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("最新遥测采样（近 20 条）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                                .padding(.horizontal, 4)
+
                             VStack(spacing: 0) {
-                                ForEach(Array(chargeSessions.prefix(20).enumerated()), id: \.element.id) { idx, row in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(Self.formatSpan(startMs: row.startMs, endMs: row.endMs))
-                                                .font(.subheadline.weight(.semibold))
-                                            Text(String(format: "充入 +%.0f%%（%.0f%% → %.0f%%）· 时长 %d min", row.deltaSoc, row.startSoc, row.endSoc, row.durationMinutes))
-                                                .font(.caption)
+                                let recent = Array(recs.suffix(20).reversed())
+                                ForEach(Array(recent.enumerated()), id: \.element.t) { idx, rec in
+                                    HStack(spacing: 10) {
+                                        Text(Self.formatClock(rec.t))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(Color.secondary)
+                                        Spacer()
+                                        Text(String(format: "%.1f%%", rec.soc))
+                                            .font(.caption.bold().monospacedDigit())
+                                            .foregroundStyle(rec.chg == 1 ? greenAccent : .primary)
+                                        if let v = rec.v {
+                                            Text(String(format: "%.1fV", v))
+                                                .font(.caption.monospacedDigit())
                                                 .foregroundStyle(Color.secondary)
                                         }
-                                        Spacer()
-                                        if row.peakPowerW >= 20 {
-                                            Text(String(format: "%.0f W", row.peakPowerW))
-                                                .font(.caption.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(.green)
+                                        if let w = rec.w, abs(w) >= 10 {
+                                            Text(String(format: "%.0fW", abs(w)))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(rec.chg == 1 ? greenAccent : .orange)
+                                        }
+                                        if rec.odo > 1 {
+                                            Text(String(format: "%.1fkm", rec.odo))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(Color.secondary)
                                         }
                                     }
-                                    .padding(14)
-                                    if idx < min(20, chargeSessions.count) - 1 {
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    if idx < recent.count - 1 {
                                         Divider().padding(.leading, 14)
                                     }
                                 }
@@ -378,43 +506,31 @@ struct BatteryHistoryAndTelemetryView: View {
                             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
                     }
+                } else if dayGroups.isEmpty {
+                    ContentUnavailableView(
+                        selectedTab == .charge ? "暂无充电记录" : (selectedTab == .discharge ? "暂无放电趟次" : "暂无充放电台账"),
+                        systemImage: selectedTab == .charge ? "bolt.batteryblock" : "scooter",
+                        description: Text("充电或骑行（≥0.3 km）产生有效电量变化后，台账会自动按单次充电与单趟骑行精准归并。")
+                    )
+                    .padding(.vertical, 36)
+                } else {
+                    ForEach(dayGroups) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                                .padding(.horizontal, 4)
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("最新遥测原始采样（近 20 条）")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.secondary)
-                            .padding(.horizontal, 4)
-
-                        VStack(spacing: 0) {
-                            let recent = Array(recs.suffix(20).reversed())
-                            ForEach(Array(recent.enumerated()), id: \.element.t) { idx, rec in
-                                HStack {
-                                    Text(Self.formatClock(rec.t))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(Color.secondary)
-                                    Spacer()
-                                    Text(String(format: "%.0f%%", rec.soc))
-                                        .font(.caption.bold())
-                                        .foregroundStyle(rec.chg == 1 ? .green : .primary)
-                                    if let v = rec.v {
-                                        Text(String(format: "%.2fV", v))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(Color.secondary)
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.sessions.enumerated()), id: \.element.id) { idx, session in
+                                    sessionRow(session, greenAccent: greenAccent)
+                                    if idx < group.sessions.count - 1 {
+                                        Divider().padding(.leading, 56)
                                     }
-                                    if rec.odo > 0 {
-                                        Text(String(format: "%.1fkm", rec.odo))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(Color.secondary)
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                if idx < recent.count - 1 {
-                                    Divider().padding(.leading, 14)
                                 }
                             }
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
                 }
             }
@@ -423,8 +539,129 @@ struct BatteryHistoryAndTelemetryView: View {
             .padding(.bottom, 40)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("电池历史与曲线")
+        .appleScrollEdgeHaptics()
+        .navigationTitle("充放电台账")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if !recs.isEmpty {
+                    Button("清空") {
+                        AppleHaptics.light()
+                        showClearConfirm = true
+                    }
+                    .foregroundStyle(.red)
+                }
+            }
+        }
+        .alert("清空本地充放电台账？", isPresented: $showClearConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空", role: .destructive) {
+                if let vin = appState.selectedVehicle?.vinNo {
+                    batteryStore.clearRecords(for: vin)
+                    appState.recomputeDerivedMetrics()
+                    AppleHaptics.success()
+                    appState.showToast("已清空本地充放电台账，将重新精准累计")
+                }
+            }
+        } message: {
+            Text("仅清空本机保存的电池采样与充放电台账，不影响极核云端行程记录与已锁定的电池铭牌参数。")
+        }
+    }
+
+    private func ledgerMetricBox(title: String, value: String, unit: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.title2.bold().monospacedDigit())
+                    .foregroundStyle(tint)
+                Text(unit)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(.tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func sessionRow(_ s: BatteryLedgerSession, greenAccent: Color) -> some View {
+        let isCharge = s.kind == .charge
+        let tint: Color = isCharge ? greenAccent : .blue
+        let socRangeText = String(format: "%.0f%% → %.0f%%", s.startSoc, s.endSoc)
+        let deltaText = isCharge
+            ? String(format: "+%.0f%%", s.deltaSoc)
+            : String(format: "-%.0f%%", s.deltaSoc)
+        let energyText = isCharge
+            ? String(format: "+%.2f kWh", s.energyKwh)
+            : String(format: "-%.2f kWh", s.energyKwh)
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(tint.opacity(0.16))
+                    .frame(width: 36, height: 36)
+                Image(systemName: isCharge ? "bolt.fill" : "scooter")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(Self.formatSpanShort(startMs: s.startMs, endMs: s.endMs))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    if s.isOngoing {
+                        Text("进行中")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(greenAccent.opacity(0.18), in: Capsule())
+                            .foregroundStyle(greenAccent)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text("\(socRangeText) (\(deltaText))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    Text(s.formattedDuration)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    if !isCharge && s.distanceKm >= 0.3 {
+                        Text(String(format: "· %.1f km", s.distanceKm))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(energyText)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(isCharge ? greenAccent : .primary)
+                if isCharge, let p = s.peakPowerW, p >= 20 {
+                    Text(String(format: "峰值 %.0f W", p))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                } else if !isCharge, let wh = s.whPerKm {
+                    Text(String(format: "%.1f Wh/km", wh))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.orange)
+                } else if let vEnd = s.endVoltageV {
+                    Text(String(format: "%.1f V", vEnd))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func chartCard(title: String, subtitle: String, values: [Double], color: Color, fixedMin: Double?, fixedMax: Double?) -> some View {
@@ -445,10 +682,32 @@ struct BatteryHistoryAndTelemetryView: View {
         ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(ms) / 1000.0), "MM-dd HH:mm")
     }
 
-    private static func formatSpan(startMs: Int64, endMs: Int64) -> String {
-        let s = ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(startMs) / 1000.0), "MM-dd HH:mm")
-        let e = ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(endMs) / 1000.0), "HH:mm")
-        return "\(s) – \(e)"
+    private static func formatSpanShort(startMs: Int64, endMs: Int64) -> String {
+        let sDate = Date(timeIntervalSince1970: Double(startMs) / 1000.0)
+        let eDate = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
+        let sDay = ZeehoCloudClient.formatDate(sDate, "yyyy-MM-dd")
+        let eDay = ZeehoCloudClient.formatDate(eDate, "yyyy-MM-dd")
+        let sTime = ZeehoCloudClient.formatDate(sDate, "HH:mm")
+        let eTime = ZeehoCloudClient.formatDate(eDate, "HH:mm")
+        return sDay == eDay ? "\(sTime) – \(eTime)" : "\(sTime) – 次日 \(eTime)"
+    }
+
+    private static func formatDayKey(_ ms: Int64) -> String {
+        ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(ms) / 1000.0), "yyyy-MM-dd")
+    }
+
+    private static func formatDayHeader(_ dayKey: String) -> String {
+        let today = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+        if dayKey == today { return "今天 (\(dayKey))" }
+        if let yesterdayDate = Calendar.current.date(byAdding: .day, value: -1, to: Date()),
+           dayKey == ZeehoCloudClient.formatDate(yesterdayDate, "yyyy-MM-dd") {
+            return "昨天 (\(dayKey))"
+        }
+        let parts = dayKey.split(separator: "-")
+        if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
+            return "\(m) 月 \(d) 日"
+        }
+        return dayKey
     }
 }
 

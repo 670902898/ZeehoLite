@@ -9,110 +9,18 @@ struct ZLinkBatteryDetailView: View {
     @ObservedObject private var bmsManager = ExternalBmsManager.shared
     @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
 
-    private struct MonthlyLedgerSummary {
-        var chargeSessions: Int = 0
-        var dischargeTrips: Int = 0
-        var chargedKwh: Double = 0
-        var dischargedKwh: Double = 0
-    }
-
-    private func computeMonthlySummary() -> MonthlyLedgerSummary {
-        guard let v = appState.selectedVehicle else { return MonthlyLedgerSummary() }
+    private func computeMonthlySummary() -> BatteryLedgerSummary {
+        guard let v = appState.selectedVehicle else { return BatteryLedgerSummary() }
         let all = batteryStore.records(
             for: v.vinNo,
             accountId: appState.activeAccount?.id ?? "",
             ownerAccountId: v.ownerAccountId
         )
-        let cal = Calendar.current
-        let now = Date()
-        let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
-        let cutoffMs = Int64(monthStart.timeIntervalSince1970 * 1000)
-        let recs = all.filter { $0.t >= cutoffMs }.sorted { $0.t < $1.t }
-        let ratedKwh = appState.currentBatteryPrefs.ratedKwh
-
-        var chargeCount = 0
-        var dischargeCount = 0
-        var chargedPct = 0.0
-        var dischargedPct = 0.0
-        var inCharge = false
-        var inDischarge = false
-        var segStartSoc = 0.0
-        var segEndSoc = 0.0
-        var lastT: Int64 = 0
-
-        for r in recs {
-            let isChg = r.chg == 1 || (r.a ?? 0) < -0.5 || (r.w ?? 0) < -25
-            if isChg {
-                if inDischarge {
-                    let drop = segStartSoc - segEndSoc
-                    if drop >= 1.5 {
-                        dischargeCount += 1
-                        dischargedPct += drop
-                    }
-                    inDischarge = false
-                }
-                if !inCharge || (r.t - lastT > 2 * 3_600_000) {
-                    if inCharge {
-                        let gain = segEndSoc - segStartSoc
-                        if gain >= 1.0 {
-                            chargeCount += 1
-                            chargedPct += gain
-                        }
-                    }
-                    inCharge = true
-                    segStartSoc = r.soc
-                    segEndSoc = r.soc
-                } else {
-                    segEndSoc = max(segEndSoc, r.soc)
-                }
-            } else {
-                if inCharge {
-                    let gain = segEndSoc - segStartSoc
-                    if gain >= 1.0 {
-                        chargeCount += 1
-                        chargedPct += gain
-                    }
-                    inCharge = false
-                }
-                if !inDischarge {
-                    inDischarge = true
-                    segStartSoc = r.soc
-                    segEndSoc = r.soc
-                } else if r.soc < segEndSoc {
-                    segEndSoc = r.soc
-                } else if r.soc > segEndSoc + 2.0 {
-                    let drop = segStartSoc - segEndSoc
-                    if drop >= 1.5 {
-                        dischargeCount += 1
-                        dischargedPct += drop
-                    }
-                    segStartSoc = r.soc
-                    segEndSoc = r.soc
-                }
-            }
-            lastT = r.t
-        }
-        if inCharge {
-            let gain = segEndSoc - segStartSoc
-            if gain >= 1.0 {
-                chargeCount += 1
-                chargedPct += gain
-            }
-        }
-        if inDischarge {
-            let drop = segStartSoc - segEndSoc
-            if drop >= 1.5 {
-                dischargeCount += 1
-                dischargedPct += drop
-            }
-        }
-        // 本月云端行程笔数与台账互为兜底
-        let finalDischargeTrips = max(dischargeCount, appState.monthRides.count)
-        return MonthlyLedgerSummary(
-            chargeSessions: chargeCount,
-            dischargeTrips: finalDischargeTrips,
-            chargedKwh: max(0, ratedKwh * chargedPct / 100.0),
-            dischargedKwh: max(0, ratedKwh * dischargedPct / 100.0)
+        return ZLinkBatteryLedgerEngine.analyzeCurrentMonth(
+            records: all,
+            ratedKwh: appState.currentBatteryPrefs.ratedKwh,
+            currentOdometerKm: v.totalMileageKm > 0 ? v.totalMileageKm : nil,
+            learnedWhPerKm: appState.currentRangeEstimate.whPerKm
         )
     }
 
