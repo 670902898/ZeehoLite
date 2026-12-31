@@ -1731,16 +1731,19 @@ final class ZeehoCloudClient: @unchecked Sendable {
         if let totalVal = totalRes?["data"] {
             if let num = JSONValue.int(totalVal) {
                 board.totalPoints = num
-            } else if let map = totalVal as? [String: Any] {
-                board.totalPoints = JSONValue.int(map["integralTotal"] ?? map["availableIntegralTotal"] ?? map["totalIntegral"] ?? map["total"]) ?? 0
-                board.integralUuid = JSONValue.string(map["uuid"]) ?? ""
+            } else if let map = Self.unwrapDict(totalVal) {
+                board.totalPoints = JSONValue.int(map["availableIntegralTotal"] ?? map["integralTotal"] ?? map["totalIntegral"] ?? map["total"]) ?? 0
+                board.integralUuid = JSONValue.string(map["uuid"] ?? map["integralId"] ?? map["id"]) ?? ""
             }
         }
 
         // 读取每日积分任务列表（100% 对齐 ProfileTaskData.kt）
         if let tData = Self.unwrapDict(tasksRes?["data"]) {
-            if board.totalPoints == 0, let pts = JSONValue.int(tData["integralTotal"]) {
+            if board.totalPoints == 0, let pts = JSONValue.int(tData["integralTotal"] ?? tData["availableIntegralTotal"]) {
                 board.totalPoints = pts
+            }
+            if board.integralUuid.isEmpty, let u = JSONValue.string(tData["uuid"] ?? tData["integralId"]) {
+                board.integralUuid = u
             }
             let activeCodes: Set<String> = ["1023", "1026", "1024"]
             let hiddenCodes: Set<String> = ["1012", "1017", "1001"]
@@ -1769,25 +1772,40 @@ final class ZeehoCloudClient: @unchecked Sendable {
             }.count
         }
 
-        // 使用真实 integralId + userId 拉取积分明细
-        var detailQuery: [String: String] = ["page": "1", "pageSize": "50", "topIntegralDetailId": "0"]
-        if !board.integralUuid.isEmpty { detailQuery["integralId"] = board.integralUuid }
-        if !uid.isEmpty { detailQuery["userId"] = uid }
-        if let detailRes = try? await sendApp(
-            method: "GET",
-            path: "/v1.0/mine/cfmotoservermine/integral/detail",
-            query: detailQuery,
-            body: nil,
-            token: token,
-            userId: userId
-        ) {
-            let detailRows = Self.unwrapRowArray(detailRes["data"])
-            board.records = detailRows.enumerated().map { idx, row in
-                let title = JSONValue.string(row["ruleName"] ?? row["remark"] ?? row["name"] ?? row["sourceName"] ?? row["desc"]) ?? "积分变动"
-                let score = JSONValue.int(row["integralNumber"] ?? row["integral"] ?? row["score"] ?? row["changeIntegral"]) ?? 0
-                let time = JSONValue.string(row["createDate"] ?? row["createTime"] ?? row["time"]) ?? ""
-                let id = JSONValue.string(row["id"]) ?? "pt-\(idx)-\(time)"
-                return PointsRecord(id: id, title: title, delta: score, timeText: time)
+        // 使用真实 integralId + userId 拉取积分明细（100% 对齐原版 MallSession.kt & MallModels.kt）
+        if !board.integralUuid.isEmpty || !uid.isEmpty {
+            var detailQuery: [String: String] = ["page": "1", "pageSize": "50", "topIntegralDetailId": "0"]
+            if !board.integralUuid.isEmpty { detailQuery["integralId"] = board.integralUuid }
+            if !uid.isEmpty { detailQuery["userId"] = uid }
+            if let detailRes = try? await sendApp(
+                method: "GET",
+                path: "/v1.0/mine/cfmotoservermine/integral/detail",
+                query: detailQuery,
+                body: nil,
+                token: token,
+                userId: userId
+            ) {
+                let rawData = detailRes["data"]
+                let detailRows: [[String: Any]] = {
+                    if let dict = rawData as? [String: Any], let list = dict["list"] as? [[String: Any]] {
+                        return list
+                    }
+                    return Self.unwrapRowArray(rawData)
+                }()
+                board.records = detailRows.enumerated().map { idx, row in
+                    let title = JSONValue.string(row["name"] ?? row["ruleName"] ?? row["remark"] ?? row["sourceName"] ?? row["desc"]) ?? "积分变动"
+                    let scoreRaw = row["integralScore"] ?? row["integralNumber"] ?? row["integral"] ?? row["score"] ?? row["changeIntegral"]
+                    let parsedScore: Int = {
+                        if let s = JSONValue.string(scoreRaw) {
+                            let clean = s.replacingOccurrences(of: "+", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let d = Double(clean), d.isFinite { return Int(d.rounded()) }
+                        }
+                        return JSONValue.int(scoreRaw) ?? 0
+                    }()
+                    let time = JSONValue.string(row["myDateStr"] ?? row["createDateStr"] ?? row["createDate"] ?? row["createTime"] ?? row["time"]) ?? ""
+                    let id = JSONValue.string(row["id"] ?? row["uuid"]) ?? "pt-\(idx)-\(time)"
+                    return PointsRecord(id: id, title: title, delta: parsedScore, timeText: time)
+                }
             }
         }
         return board
@@ -1807,7 +1825,62 @@ final class ZeehoCloudClient: @unchecked Sendable {
         throw ZeehoAPIError.server(code: code, message: msg)
     }
 
+    /// 100% 对齐原版 TaskActionRunner.kt：读取官方社区广场最新动态 tuuid
+    private func fetchNewestSquarePostId(token: String, userId: String?) async throws -> String {
+        let res = try await sendApp(
+            method: "GET",
+            path: "/v1.0/social/cfmotoserversocial/community/qbTzInfoNewV2",
+            query: ["page": "1", "pageSize": "20", "postModule": "1", "slidingType": "0"],
+            body: nil,
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "读取社区广场帖子失败")
+        let rows = Self.unwrapRowArray(res["data"])
+        var newestId = ""
+        var newestDate = ""
+        for row in rows {
+            guard let id = JSONValue.string(row["tuuid"] ?? row["id"]), !id.isEmpty else { continue }
+            let dt = JSONValue.string(row["createDate"] ?? row["publishDate"]) ?? ""
+            if newestId.isEmpty || dt > newestDate {
+                newestId = id
+                newestDate = dt
+            }
+        }
+        guard !newestId.isEmpty else {
+            throw ZeehoAPIError.server(code: "SQUARE_EMPTY", message: "社区广场暂未返回有效帖子")
+        }
+        return newestId
+    }
+
+    /// 100% 对齐原版 TaskActionRunner.kt (code=1026)：对广场最新动态执行点赞
+    func performLikeForPoints(token: String, userId: String?) async throws -> String {
+        let postId = try await fetchNewestSquarePostId(token: token, userId: userId)
+        let res = try await sendApp(
+            method: "POST",
+            path: "/v1.0/social/cfmotoserversocial/socialCommu/likeFavoriteInfo",
+            query: [:],
+            body: ["kindFlag": "0", "postId": postId],
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "点赞任务执行失败")
+        DiagnosticsStore.log("TASK", "每日点赞完成 (postId=\(postId.prefix(8)))", level: .ok)
+        return "每日点赞任务已提交！"
+    }
+
+    /// 100% 对齐原版 TaskActionRunner.kt (code=1024)：分享广场最新帖（PUT article/share/{postId}）+ 结算分享积分（GET adjustByShare）
     func performShareForPoints(token: String, userId: String?) async throws -> String {
+        if let postId = try? await fetchNewestSquarePostId(token: token, userId: userId) {
+            _ = try? await sendApp(
+                method: "PUT",
+                path: "/v1.0/social/cfmotoserversocial/article/share/\(postId)",
+                query: [:],
+                body: nil,
+                token: token,
+                userId: userId
+            )
+        }
         let res = try await sendApp(
             method: "GET",
             path: "/v1.0/mine/cfmotoservermine/integral/adjustByShare",
@@ -1817,7 +1890,100 @@ final class ZeehoCloudClient: @unchecked Sendable {
             userId: userId
         )
         try requireOK(res, fallback: "分享积分任务已完成或今日已达上限")
-        return "每日分享积分任务已触发！"
+        DiagnosticsStore.log("TASK", "每日分享领分完成", level: .ok)
+        return "每日分享积分任务已完成！"
+    }
+
+    /// 读取「我的动态」全部 tuuid 列表（用于发帖前后基线比对，精确删除本次打卡帖）
+    private func fetchMyArticleRows(token: String, userId: String) async throws -> [[String: Any]] {
+        let res = try await sendApp(
+            method: "GET",
+            path: "/v1.0/social/cfmotoserversocial/community/mineArticleInfo",
+            query: ["userId": userId],
+            body: nil,
+            token: token,
+            userId: userId
+        )
+        try requireOK(res, fallback: "读取个人动态列表失败")
+        return Self.unwrapRowArray(res["data"])
+    }
+
+    /// 100% 对齐原版 TaskActionRunner.kt (code=1023)：发帖领分并在开启自动清理时精准删除本次发布的打卡动态
+    func performPostForPoints(
+        content: String,
+        autoDeleteAfterPost: Bool = true,
+        token: String,
+        userId: String
+    ) async throws -> String {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            throw ZeehoAPIError.decoding("发帖内容不能为空")
+        }
+        guard !userId.isEmpty else {
+            throw ZeehoAPIError.decoding("未获取到用户 ID，请下拉刷新首页后重试")
+        }
+
+        // 1. 取发帖前基线 ID 集合
+        let beforeRows = (try? await fetchMyArticleRows(token: token, userId: userId)) ?? []
+        let baselineIds = Set(beforeRows.compactMap { JSONValue.string($0["tuuid"] ?? $0["id"]) })
+
+        // 2. 发布社区动态（POST commonArticle）
+        let body: [String: Any] = [
+            "postSubInfo": ["topicList": [String]()],
+            "postcontent": String(text.prefix(2000)),
+            "topicid": "",
+        ]
+        let pubRes = try await sendApp(
+            method: "POST",
+            path: "/v1.0/social/cfmotoserversocial/commonArticle",
+            query: [:],
+            body: body,
+            token: token,
+            userId: userId
+        )
+        try requireOK(pubRes, fallback: "发布动态失败")
+
+        if !autoDeleteAfterPost {
+            DiagnosticsStore.log("TASK", "每日发帖已完成（保留动态）", level: .ok)
+            return "发帖成功（已保留动态）"
+        }
+
+        // 3. 轮询「我的动态」匹配本次唯一新发帖子并自动删除，避免污染社区广场
+        var deleted = false
+        for attempt in 0..<5 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard let afterRows = try? await fetchMyArticleRows(token: token, userId: userId) else { continue }
+            let matched = afterRows.compactMap { row -> String? in
+                guard let id = JSONValue.string(row["tuuid"] ?? row["id"]),
+                      !id.isEmpty, !baselineIds.contains(id) else { return nil }
+                let rowText = JSONValue.string(row["tcontent"] ?? row["postcontent"]) ?? ""
+                let author = JSONValue.string(row["userid"] ?? row["userId"]) ?? userId
+                if author == userId && rowText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    return id
+                }
+                return nil
+            }
+            if matched.count == 1, let targetId = matched.first {
+                let delRes = try? await sendApp(
+                    method: "DELETE",
+                    path: "/v1.0/social/cfmotoserversocial/commonArticle/deleteArticle",
+                    query: ["articleId": targetId, "postType": "1"],
+                    body: nil,
+                    token: token,
+                    userId: userId
+                )
+                if let delRes, Self.codeString(delRes["code"]) == "10000" {
+                    deleted = true
+                }
+                break
+            } else if matched.count > 1 {
+                break
+            }
+        }
+        DiagnosticsStore.log("TASK", deleted ? "每日发帖已完成并自动清理打卡帖" : "每日发帖已完成（动态已保留）", level: .ok)
+        return deleted ? "发帖领分成功（已自动删除打卡帖）" : "发帖领分成功（未自动删除，可在社区手动清理）"
     }
 
     func openSignInBlindBox(token: String, userId: String?) async throws -> (message: String, claimed: Bool) {

@@ -619,16 +619,31 @@ struct OtaFirmwareInfoView: View {
     }
 }
 
-// MARK: - 4. 每日签到、签到日历、每日积分任务、一键分享领分、连签盲盒与成长等级页
+// MARK: - 4. 每日签到、一键全部任务（签到+分享+点赞+发帖）、单任务执行、连签盲盒与近期积分流水页
 
 struct PointsAndSignInView: View {
     @EnvironmentObject private var appState: NativeAppState
     @State private var isBusy = false
+    @State private var activeActionText = ""
+    @State private var postContent = "今日骑行打卡，安全出行！"
+    @State private var autoDeletePost = true
+    @State private var actionLogs: [String] = []
+
+    private var board: PointsDashboard { appState.pointsDashboard }
+
+    private func isTaskDone(_ code: String) -> Bool {
+        board.tasks.first(where: { $0.code == code })?.isDone == true
+    }
 
     var body: some View {
-        let board = appState.pointsDashboard
+        let signDone = board.signIn.signedToday
+        let likeDone = isTaskDone("1026")
+        let shareDone = isTaskDone("1024")
+        let postDone = isTaskDone("1023")
+        let allActiveDone = signDone && likeDone && shareDone && postDone
 
         List {
+            // 1. 积分总览 + 一键全部完成 + 4 个独立任务按键 + 盲盒
             Section {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
@@ -655,39 +670,100 @@ struct PointsAndSignInView: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
-                        Button {
-                            performSignIn()
-                        } label: {
-                            Label(board.signIn.signedToday ? "今日已签到" : "立即签到", systemImage: "checkmark.seal.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
+                    // 一键全自动完成（签到 + 点赞 + 分享 + 发帖）
+                    Button {
+                        performAllDailyTasks()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isBusy && !activeActionText.isEmpty {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text(activeActionText)
+                                    .font(.subheadline.weight(.semibold))
+                            } else {
+                                Image(systemName: allActiveDone ? "checkmark.seal.fill" : "sparkles")
+                                Text(allActiveDone ? "今日签到与社区任务已全部完成 ✓" : "一键完成全部任务（签到 + 分享 + 点赞 + 发帖）")
+                                    .font(.subheadline.weight(.semibold))
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isBusy || board.signIn.signedToday)
-
-                        Button {
-                            performShareTask()
-                        } label: {
-                            Label("分享领分", systemImage: "square.and.arrow.up")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
-
-                        Button {
-                            openBlindBox()
-                        } label: {
-                            Label("盲盒", systemImage: "gift.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isBusy)
+
+                    // 4 个独立任务按键 + 盲盒
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        singleTaskActionButton(
+                            title: signDone ? "今日已签到" : "每日签到",
+                            icon: "checkmark.seal.fill",
+                            done: signDone,
+                            tint: .blue
+                        ) {
+                            performSignIn()
+                        }
+
+                        singleTaskActionButton(
+                            title: shareDone ? "分享已完成" : "分享领分",
+                            icon: "square.and.arrow.up",
+                            done: shareDone,
+                            tint: .cyan
+                        ) {
+                            performShareTask()
+                        }
+
+                        singleTaskActionButton(
+                            title: likeDone ? "点赞已完成" : "点赞领分",
+                            icon: "hand.thumbsup.fill",
+                            done: likeDone,
+                            tint: .orange
+                        ) {
+                            performLikeTask()
+                        }
+
+                        singleTaskActionButton(
+                            title: postDone ? "发帖已完成" : "发帖领分",
+                            icon: "square.and.pencil",
+                            done: postDone,
+                            tint: .purple
+                        ) {
+                            performPostTask()
+                        }
+                    }
+
+                    Button {
+                        openBlindBox()
+                    } label: {
+                        Label("开启 30 天连签盲盒", systemImage: "gift.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
                 }
                 .padding(.vertical, 6)
             }
 
+            // 2. 发帖打卡选项
+            Section("发帖任务选项（code 1023）") {
+                TextField("发帖打卡内容", text: $postContent)
+                    .font(.subheadline)
+                Toggle("发帖领分后自动删除打卡帖（推荐）", isOn: $autoDeletePost)
+                    .font(.subheadline)
+            }
+
+            // 3. 实时执行日志
+            if !actionLogs.isEmpty {
+                Section("任务执行记录") {
+                    ForEach(Array(actionLogs.suffix(8).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Color.primary)
+                    }
+                }
+            }
+
+            // 4. 本月签到日历
             if !board.signIn.days.isEmpty {
                 Section("本月签到日历") {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
@@ -712,6 +788,7 @@ struct PointsAndSignInView: View {
                 }
             }
 
+            // 5. 每日积分任务列表（每项可操作任务支持单独点击完成）
             if !board.tasks.isEmpty {
                 Section("每日积分任务（\(board.tasks.filter(\.isDone).count)/\(board.tasks.count)）") {
                     ForEach(board.tasks) { task in
@@ -728,27 +805,58 @@ struct PointsAndSignInView: View {
                             Text("+\(task.pointsText)")
                                 .font(.caption.bold())
                                 .foregroundStyle(task.isDone ? Color.secondary : Color.orange)
+
+                            if task.isActionable && !task.isDone {
+                                Button("完成") {
+                                    triggerTaskByCode(task.code)
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                                .disabled(isBusy)
+                            }
                         }
                     }
                 }
             }
 
-            Section("近期积分流水") {
+            // 6. 近期积分流水（已修复 integralScore / myDateStr / list 解析）
+            Section {
                 if board.records.isEmpty {
-                    Text("暂无积分变动记录").font(.footnote).foregroundStyle(Color.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("暂无积分变动记录")
+                            .font(.footnote)
+                            .foregroundStyle(Color.secondary)
+                        Button("立即重新拉取积分流水") {
+                            Task { await reload() }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     ForEach(board.records) { rec in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(rec.title).font(.subheadline)
-                                Text(rec.timeText).font(.caption2).foregroundStyle(Color.secondary)
+                                if !rec.timeText.isEmpty {
+                                    Text(rec.timeText).font(.caption2).foregroundStyle(Color.secondary)
+                                }
                             }
                             Spacer()
                             Text(rec.delta >= 0 ? "+\(rec.delta)" : "\(rec.delta)")
                                 .font(.subheadline.bold().monospacedDigit())
-                                .foregroundStyle(rec.delta >= 0 ? Color.green : Color.primary)
+                                .foregroundStyle(rec.delta >= 0 ? Color.green : Color.red)
                         }
                     }
+                }
+            } header: {
+                HStack {
+                    Text("近期积分流水（\(board.records.count) 条）")
+                    Spacer()
+                    Button("刷新") {
+                        Task { await reload() }
+                    }
+                    .font(.caption2)
                 }
             }
         }
@@ -757,22 +865,147 @@ struct PointsAndSignInView: View {
         .refreshable { await reload() }
     }
 
+    private func singleTaskActionButton(
+        title: String,
+        icon: String,
+        done: Bool,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: done ? "checkmark.circle.fill" : icon)
+                    .font(.subheadline)
+                    .foregroundStyle(done ? Color.green : tint)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(done ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+    }
+
+    private func appendLog(_ text: String) {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "HH:mm:ss"
+        actionLogs.append("[\(df.string(from: Date()))] \(text)")
+    }
+
+    private func triggerTaskByCode(_ code: String) {
+        switch code {
+        case "1026": performLikeTask()
+        case "1024": performShareTask()
+        case "1023": performPostTask()
+        default: break
+        }
+    }
+
     private func reload() async {
         guard let acc = appState.activeAccount else { return }
         appState.pointsDashboard = await ZeehoCloudClient.shared.fetchPointsDashboard(token: acc.token, userId: acc.userId)
     }
 
+    private func performAllDailyTasks() {
+        guard let acc = appState.activeAccount else { return }
+        isBusy = true
+        activeActionText = "正在执行每日任务…"
+        Task {
+            appendLog("开始一键执行全部每日任务…")
+            await reload()
+            let cur = appState.pointsDashboard
+
+            // 1. 签到
+            if !cur.signIn.signedToday {
+                activeActionText = "1/4 正在执行每日签到…"
+                do {
+                    let (msg, _) = try await ZeehoCloudClient.shared.performDailySignIn(token: acc.token, userId: acc.userId)
+                    appendLog("✓ 签到：\(msg)")
+                } catch {
+                    appendLog("× 签到：\(error.localizedDescription)")
+                }
+            } else {
+                appendLog("· 签到：今日已完成，自动跳过")
+            }
+
+            // 2. 点赞 (1026)
+            if cur.tasks.first(where: { $0.code == "1026" })?.isDone != true {
+                activeActionText = "2/4 正在执行点赞领分…"
+                do {
+                    let msg = try await ZeehoCloudClient.shared.performLikeForPoints(token: acc.token, userId: acc.userId)
+                    appendLog("✓ 点赞：\(msg)")
+                } catch {
+                    appendLog("× 点赞：\(error.localizedDescription)")
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            } else {
+                appendLog("· 点赞：今日已完成，自动跳过")
+            }
+
+            // 3. 分享 (1024)
+            if cur.tasks.first(where: { $0.code == "1024" })?.isDone != true {
+                activeActionText = "3/4 正在执行分享领分…"
+                do {
+                    let msg = try await ZeehoCloudClient.shared.performShareForPoints(token: acc.token, userId: acc.userId)
+                    appendLog("✓ 分享：\(msg)")
+                } catch {
+                    appendLog("× 分享：\(error.localizedDescription)")
+                }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            } else {
+                appendLog("· 分享：今日已完成，自动跳过")
+            }
+
+            // 4. 发帖 (1023)
+            if cur.tasks.first(where: { $0.code == "1023" })?.isDone != true {
+                activeActionText = "4/4 正在执行发帖领分…"
+                let text = postContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "今日骑行打卡，安全出行！"
+                    : postContent
+                do {
+                    let msg = try await ZeehoCloudClient.shared.performPostForPoints(
+                        content: text,
+                        autoDeleteAfterPost: autoDeletePost,
+                        token: acc.token,
+                        userId: acc.userId
+                    )
+                    appendLog("✓ 发帖：\(msg)")
+                } catch {
+                    appendLog("× 发帖：\(error.localizedDescription)")
+                }
+            } else {
+                appendLog("· 发帖：今日已完成，自动跳过")
+            }
+
+            activeActionText = "正在回读任务与积分流水…"
+            await reload()
+            appendLog("全部流程结束，当前总积分：\(appState.pointsDashboard.totalPoints)")
+            appState.showToast("一键任务已执行完毕")
+            activeActionText = ""
+            isBusy = false
+        }
+    }
+
     private func performSignIn() {
         guard let acc = appState.activeAccount else { return }
         isBusy = true
+        activeActionText = "正在签到…"
         Task {
             do {
                 let (msg, _) = try await ZeehoCloudClient.shared.performDailySignIn(token: acc.token, userId: acc.userId)
+                appendLog("✓ 签到：\(msg)")
                 appState.showToast(msg)
                 await reload()
             } catch {
+                appendLog("× 签到：\(error.localizedDescription)")
                 appState.showToast(error.localizedDescription)
             }
+            activeActionText = ""
             isBusy = false
         }
     }
@@ -780,14 +1013,64 @@ struct PointsAndSignInView: View {
     private func performShareTask() {
         guard let acc = appState.activeAccount else { return }
         isBusy = true
+        activeActionText = "正在分享领分…"
         Task {
             do {
                 let msg = try await ZeehoCloudClient.shared.performShareForPoints(token: acc.token, userId: acc.userId)
+                appendLog("✓ 分享：\(msg)")
                 appState.showToast(msg)
                 await reload()
             } catch {
+                appendLog("× 分享：\(error.localizedDescription)")
                 appState.showToast(error.localizedDescription)
             }
+            activeActionText = ""
+            isBusy = false
+        }
+    }
+
+    private func performLikeTask() {
+        guard let acc = appState.activeAccount else { return }
+        isBusy = true
+        activeActionText = "正在点赞领分…"
+        Task {
+            do {
+                let msg = try await ZeehoCloudClient.shared.performLikeForPoints(token: acc.token, userId: acc.userId)
+                appendLog("✓ 点赞：\(msg)")
+                appState.showToast(msg)
+                await reload()
+            } catch {
+                appendLog("× 点赞：\(error.localizedDescription)")
+                appState.showToast(error.localizedDescription)
+            }
+            activeActionText = ""
+            isBusy = false
+        }
+    }
+
+    private func performPostTask() {
+        guard let acc = appState.activeAccount else { return }
+        isBusy = true
+        activeActionText = "正在发帖领分…"
+        let text = postContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "今日骑行打卡，安全出行！"
+            : postContent
+        Task {
+            do {
+                let msg = try await ZeehoCloudClient.shared.performPostForPoints(
+                    content: text,
+                    autoDeleteAfterPost: autoDeletePost,
+                    token: acc.token,
+                    userId: acc.userId
+                )
+                appendLog("✓ 发帖：\(msg)")
+                appState.showToast(msg)
+                await reload()
+            } catch {
+                appendLog("× 发帖：\(error.localizedDescription)")
+                appState.showToast(error.localizedDescription)
+            }
+            activeActionText = ""
             isBusy = false
         }
     }
@@ -795,14 +1078,18 @@ struct PointsAndSignInView: View {
     private func openBlindBox() {
         guard let acc = appState.activeAccount else { return }
         isBusy = true
+        activeActionText = "正在开启盲盒…"
         Task {
             do {
                 let (msg, _) = try await ZeehoCloudClient.shared.openSignInBlindBox(token: acc.token, userId: acc.userId)
+                appendLog("✓ 盲盒：\(msg)")
                 appState.showToast(msg)
                 await reload()
             } catch {
+                appendLog("× 盲盒：\(error.localizedDescription)")
                 appState.showToast(error.localizedDescription)
             }
+            activeActionText = ""
             isBusy = false
         }
     }

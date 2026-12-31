@@ -725,12 +725,15 @@ struct BatteryParametersAndLedgerView: View {
 
     private func applyTextInputsAndSave(vin: String) {
         guard !vin.isEmpty else { return }
-        if let v = Double(voltageText), (12.0...200.0).contains(v) { draft.nominalVoltageV = v }
+        if let v = Double(voltageText), (12.0...200.0).contains(v) {
+            draft.nominalVoltageV = v
+            draft.userLockedNominalVoltage = true
+        }
         if let ah = Double(capacityText), (5.0...400.0).contains(ah) { draft.capacityAh = ah }
         if let c = Int(cellsText), (1...40).contains(c) { draft.seriesCells = c }
         if let cr = Double(customRangeText), (15.0...500.0).contains(cr) { draft.customFullRangeKm = cr }
         saveImmediately()
-        appState.showToast("电池参数已保存并同步至灵动岛")
+        appState.showToast("电池参数已保存锁定，不会被蓝牙自动改写")
     }
 
     private func saveImmediately() {

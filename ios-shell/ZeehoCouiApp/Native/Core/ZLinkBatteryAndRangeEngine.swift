@@ -40,8 +40,34 @@ struct VehicleBatteryPreferences: Codable, Equatable {
     var chemistry: String = "三元锂"
     var dualBatteryDisplay: Bool = false
     var autoSyncedFromBms: Bool = false
+    var userLockedNominalVoltage: Bool = false
+    var bmsSyncedSignature: String = ""
     var chargeCorrectionEnabled: Bool = true
     var chargeTimeScale: Double = 1.00
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case rangeMode, customFullRangeKm, nominalVoltageV, capacityAh, seriesCells, chemistry
+        case dualBatteryDisplay, autoSyncedFromBms, userLockedNominalVoltage, bmsSyncedSignature
+        case chargeCorrectionEnabled, chargeTimeScale
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rangeMode = (try? c.decode(RangeDisplayMode.self, forKey: .rangeMode)) ?? .estimated
+        customFullRangeKm = (try? c.decode(Double.self, forKey: .customFullRangeKm)) ?? 120.0
+        nominalVoltageV = (try? c.decode(Double.self, forKey: .nominalVoltageV)) ?? 72.0
+        capacityAh = (try? c.decode(Double.self, forKey: .capacityAh)) ?? 70.0
+        seriesCells = try? c.decodeIfPresent(Int.self, forKey: .seriesCells)
+        chemistry = (try? c.decode(String.self, forKey: .chemistry)) ?? "三元锂"
+        dualBatteryDisplay = (try? c.decode(Bool.self, forKey: .dualBatteryDisplay)) ?? false
+        autoSyncedFromBms = (try? c.decode(Bool.self, forKey: .autoSyncedFromBms)) ?? false
+        userLockedNominalVoltage = (try? c.decode(Bool.self, forKey: .userLockedNominalVoltage)) ?? false
+        bmsSyncedSignature = (try? c.decode(String.self, forKey: .bmsSyncedSignature)) ?? ""
+        chargeCorrectionEnabled = (try? c.decode(Bool.self, forKey: .chargeCorrectionEnabled)) ?? true
+        chargeTimeScale = (try? c.decode(Double.self, forKey: .chargeTimeScale)) ?? 1.00
+    }
 
     var ratedWh: Double {
         let base = nominalVoltageV * capacityAh * (dualBatteryDisplay ? 2.0 : 1.0)
@@ -665,7 +691,8 @@ final class BatteryAndRangeStore: ObservableObject {
         savePreferences(fresh, for: vin, currentEstimate: nil)
     }
 
-    /// 连接蓝牙保护板（如 ANT~BLE24EKCB-3A8L）获取到真实串数与总容量后，自动覆盖电池设置并持久化！
+    /// 连接蓝牙保护板（如 ANT~BLE24EKCB-3A8L）获取到真实串数与总容量后，初次自动同步并持久化；
+    /// 已同步过的同一块电池或用户手动保存过的额定电压绝不被反复覆写跳变！
     func autoOverwriteFromLiveBmsIfNeeded(
         vin: String,
         cellCount: Int,
@@ -683,22 +710,40 @@ final class BatteryAndRangeStore: ObservableObject {
         }()
         let derivedNominalV = (Double(cellCount) * cellNominalV * 10.0).rounded() / 10.0
         let roundedAh = (totalCapacityAh * 10.0).rounded() / 10.0
+        let signature = "\(cellCount)|\(String(format: "%.1f", roundedAh))"
 
         var cur = preferences(for: key)
-        let changed = abs(cur.nominalVoltageV - derivedNominalV) >= 0.2
-            || abs(cur.capacityAh - roundedAh) >= 0.2
-            || cur.seriesCells != cellCount
-            || cur.chemistry != chemistryName
-            || !cur.autoSyncedFromBms
+        // 若同一块电池已同步过，绝不再因化学体系推断波动或用户手调电压而反复覆盖！
+        if cur.autoSyncedFromBms && cur.bmsSyncedSignature == signature {
+            return
+        }
+
+        var changed = false
+        if !cur.userLockedNominalVoltage && abs(cur.nominalVoltageV - derivedNominalV) >= 0.2 {
+            cur.nominalVoltageV = derivedNominalV
+            changed = true
+        }
+        if abs(cur.capacityAh - roundedAh) >= 0.2 {
+            cur.capacityAh = roundedAh
+            changed = true
+        }
+        if cur.seriesCells != cellCount {
+            cur.seriesCells = cellCount
+            changed = true
+        }
+        if !chemistryName.isEmpty && cur.chemistry != chemistryName {
+            cur.chemistry = chemistryName
+            changed = true
+        }
+        if !cur.autoSyncedFromBms || cur.bmsSyncedSignature != signature {
+            cur.autoSyncedFromBms = true
+            cur.bmsSyncedSignature = signature
+            changed = true
+        }
         guard changed else { return }
 
-        cur.nominalVoltageV = derivedNominalV
-        cur.capacityAh = roundedAh
-        cur.seriesCells = cellCount
-        if !chemistryName.isEmpty { cur.chemistry = chemistryName }
-        cur.autoSyncedFromBms = true
         savePreferences(cur, for: key)
-        DiagnosticsStore.log("BMS", "已按保护板真实数据覆盖并持久化电池设置：\(cellCount)串(\(chemistryName)) · \(derivedNominalV)V × \(roundedAh)Ah", level: .ok)
+        DiagnosticsStore.log("BMS", "已按保护板初次同步并锁定电池规格：\(cellCount)串(\(chemistryName)) · \(cur.nominalVoltageV)V × \(roundedAh)Ah", level: .ok)
     }
 
     private func loadRecordsFromDisk(key: String, vin: String, accountId: String, ownerAccountId: String) -> ([NativeBatteryRecord], Bool) {

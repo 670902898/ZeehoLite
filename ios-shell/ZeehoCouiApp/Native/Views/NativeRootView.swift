@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 应用内所有二级路由枚举（统一由各 Tab 独立的原生 NavigationStack 托管，支持 120Hz 原生边缘侧滑返回）
 enum NativeRoute: Hashable {
@@ -162,9 +163,11 @@ struct NativeRootView: View {
     private var tab0NavigationStack: some View {
         NavigationStack(path: $tab0Path) {
             HomeTabView(path: $tab0Path)
+                .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
                     destinationView(for: route, path: $tab0Path)
                         .toolbar(.hidden, for: .tabBar)
+                        .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
@@ -172,9 +175,11 @@ struct NativeRootView: View {
     private var tab1NavigationStack: some View {
         NavigationStack(path: $tab1Path) {
             TodayAndRidesTabView(path: $tab1Path, initialShowAllMonth: false)
+                .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
                     destinationView(for: route, path: $tab1Path)
                         .toolbar(.hidden, for: .tabBar)
+                        .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
@@ -182,9 +187,11 @@ struct NativeRootView: View {
     private var tab2NavigationStack: some View {
         NavigationStack(path: $tab2Path) {
             ParametersTabView(path: $tab2Path)
+                .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
                     destinationView(for: route, path: $tab2Path)
                         .toolbar(.hidden, for: .tabBar)
+                        .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
@@ -192,9 +199,11 @@ struct NativeRootView: View {
     private var tab3NavigationStack: some View {
         NavigationStack(path: $tab3Path) {
             SettingsTabView(path: $tab3Path)
+                .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
                     destinationView(for: route, path: $tab3Path)
                         .toolbar(.hidden, for: .tabBar)
+                        .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
@@ -258,6 +267,48 @@ struct NativeRootView: View {
             GarageAndAccountsView()
         case .diagnosticsLog:
             DiagnosticsLogView()
+        }
+    }
+}
+
+/// 同步设置二级页 UIHostingController.hidesBottomBarWhenPushed = true，
+/// 使 UINavigationController 在点击返回或侧滑退栈时由原生过渡协调器平滑滑出底部导航栏，避免退栈结束后导航栏突兀飞入。
+private struct SubpageTabBarTransitionAnchor: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> AnchorViewController {
+        AnchorViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {
+        uiViewController.syncHidesBottomBar()
+    }
+
+    final class AnchorViewController: UIViewController {
+        override func willMove(toParent parent: UIViewController?) {
+            super.willMove(toParent: parent)
+            syncHidesBottomBar(candidateParent: parent)
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            syncHidesBottomBar(candidateParent: parent)
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            syncHidesBottomBar()
+        }
+
+        func syncHidesBottomBar(candidateParent: UIViewController? = nil) {
+            var cursor = candidateParent ?? parent
+            while let vc = cursor {
+                if let nav = vc.navigationController, nav.viewControllers.first !== vc {
+                    if !vc.hidesBottomBarWhenPushed {
+                        vc.hidesBottomBarWhenPushed = true
+                    }
+                    break
+                }
+                cursor = vc.parent
+            }
         }
     }
 }
