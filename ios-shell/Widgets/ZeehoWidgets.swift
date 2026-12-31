@@ -1036,8 +1036,6 @@ struct ZeehoWidgets: WidgetBundle {
     var body: some Widget {
         ZeehoVehicleWidget()
         if #available(iOS 18.0, *) {
-            ZeehoWatchAwareLiveActivityWidget()
-        } else if #available(iOS 16.1, *) {
             ZeehoLiveActivityWidget()
         }
     }

@@ -353,7 +353,6 @@ struct SystemSurfacesSettingsView: View {
                     }
 
                     ShortcutsLink()
-                        .shortcutsLinkStyle(.automatic)
                 }
                 .padding(.vertical, 4)
 

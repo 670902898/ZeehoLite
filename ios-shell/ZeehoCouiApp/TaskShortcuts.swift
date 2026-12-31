@@ -467,7 +467,7 @@ struct VehicleShortcutSnippetView: View {
 
     private var socColor: Color {
         guard let soc = payload.socPercent else { return .primary }
-        if payload.isCharging { return .green }
+        if payload.isCharging { return .blue }
         return soc <= payload.lowSocThreshold ? .red : .green
     }
 

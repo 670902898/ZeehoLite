@@ -574,12 +574,14 @@ private struct LiveActivityWatchAwareBanner: View {
 }
 
 @available(iOS 18.0, *)
-struct ZeehoWatchAwareLiveActivityWidget: Widget {
+struct ZeehoLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ZeehoActivityAttributes.self) { context in
+            // 锁屏/横幅 + Apple Watch 智能叠放（.small）共用单一 Live Activity 配置。
             LiveActivityWatchAwareBanner(context: context)
                 .widgetURL(URL(string: "zeehocoui://open"))
         } dynamicIsland: { context in
+            // 仅支持 Dynamic Island 的设备由系统展示这些标准区域；其他设备仍有锁屏与手表智能叠放布局。
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     LiveActivityExpandedLeading(context: context)
@@ -600,36 +602,5 @@ struct ZeehoWatchAwareLiveActivityWidget: Widget {
             .widgetURL(URL(string: "zeehocoui://open"))
         }
         .supplementalActivityFamilies([.small])
-    }
-}
-
-@available(iOS 16.1, *)
-struct ZeehoLiveActivityWidget: Widget {
-    var body: some WidgetConfiguration {
-        ActivityConfiguration(for: ZeehoActivityAttributes.self) { context in
-            // 锁屏/横幅都是系统 Live Activity，不用另一种 ExtensionKit target。
-            LiveActivityBanner(context: context)
-                .widgetURL(URL(string: "zeehocoui://open"))
-        } dynamicIsland: { context in
-            // 仅支持 Dynamic Island 的设备由系统展示这些标准区域；其他设备仍有锁屏布局。
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    LiveActivityExpandedLeading(context: context)
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    LiveActivityExpandedTrailing(context: context)
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    LiveActivityExpandedBottom(context: context)
-                }
-            } compactLeading: {
-                LiveActivityCompactLeading(context: context)
-            } compactTrailing: {
-                LiveActivityCompactTrailing(context: context)
-            } minimal: {
-                LiveActivityMinimal(context: context)
-            }
-            .widgetURL(URL(string: "zeehocoui://open"))
-        }
     }
 }
