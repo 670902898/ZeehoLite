@@ -940,24 +940,14 @@ struct VehicleLocationFullMapView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Map(position: $cameraPosition, interactionModes: .all) {
-                UserAnnotation()
+                UserAnnotation {
+                    UserBluePersonMapBadgeView(label: "我的位置")
+                }
                 if let vc = vehicleCoordinate {
-                    Annotation(appState.selectedVehicle?.name ?? "车辆位置", coordinate: vc) {
-                        VStack(spacing: 2) {
-                            Image(systemName: "scooter")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(9)
-                                .background(Color.blue, in: Circle())
-                                .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                                .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
-                            Text(appState.selectedVehicle?.name ?? "车辆")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
+                    Annotation("", coordinate: vc) {
+                        VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "车辆")
                     }
+                    .annotationTitles(.hidden)
                 }
             }
             .mapStyle(useSatellite ? .hybrid(elevation: .realistic) : .standard(elevation: .realistic))
@@ -1198,4 +1188,64 @@ private final class FullMapLocationHelper: NSObject, ObservableObject, CLLocatio
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}
+
+/// 地图统一车辆蓝圆徽章（首页小图与全屏大地图共用）
+struct VehicleMapBadgeView: View {
+    let title: String
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Image(systemName: "scooter")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(Color.blue, in: Circle())
+                .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+}
+
+/// 地图统一「我的位置」小蓝人徽章（替代默认蓝点，带淡蓝定位光晕与同款白边圆标）
+struct UserBluePersonMapBadgeView: View {
+    var label: String = "我的位置"
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                Circle()
+                    .fill(Color.blue.opacity(0.20))
+                    .frame(width: 44, height: 44)
+                Image(systemName: "figure.stand")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 0.14, green: 0.62, blue: 1.0), Color.blue],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        in: Circle()
+                    )
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
+            }
+            if !label.isEmpty {
+                Text(label)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+        }
+    }
 }

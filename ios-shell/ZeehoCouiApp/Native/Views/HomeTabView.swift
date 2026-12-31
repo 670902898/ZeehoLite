@@ -454,10 +454,14 @@ struct HomeTabView: View {
             if activeCoord != nil {
                 ZStack(alignment: .bottomTrailing) {
                     Map(position: $mapCameraPosition, interactionModes: []) {
-                        UserAnnotation()
+                        UserAnnotation {
+                            UserBluePersonMapBadgeView(label: "我")
+                        }
                         if let vc = vCoord {
-                            Marker(vehicle.name, systemImage: "scooter", coordinate: vc)
-                                .tint(.blue)
+                            Annotation("", coordinate: vc) {
+                                VehicleMapBadgeView(title: vehicle.name)
+                            }
+                            .annotationTitles(.hidden)
                         }
                     }
                     .frame(height: 185)
