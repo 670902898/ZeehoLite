@@ -109,9 +109,9 @@ jobs:
             ${{ runner.temp }}/xcodebuild.log
             ios-shell/build/ci/*/DerivedData/Logs
 
-      - name: Publish source-repository ${{ env.RELEASE_CHANNEL }}
+      - name: Prepare IPA artifact
+        id: pkg
         env:
-          GH_TOKEN: ${{ github.token }}
           IPA_PATH: ${{ steps.build.outputs.ipa_path }}
         run: |
           set -euo pipefail
@@ -124,8 +124,36 @@ jobs:
           artifact_path="$RUNNER_TEMP/$artifact_name"
           cp "$IPA_PATH" "$artifact_path"
           sha256="$(shasum -a 256 "$artifact_path" | awk '{print $1}')"
-          tag="ios-${RELEASE_CHANNEL}-v${version_name}-build${version_code}-${short_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          title="Zeeho Dashboard (Pure Swift) · iOS · v${version_name} (${version_code}) · ${RELEASE_CHANNEL} · ${short_sha}"
+          {
+            echo "version_name=${version_name}"
+            echo "version_code=${version_code}"
+            echo "short_sha=${short_sha}"
+            echo "artifact_name=${artifact_name}"
+            echo "artifact_path=${artifact_path}"
+            echo "sha256=${sha256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact (backup)
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: ${{ steps.pkg.outputs.artifact_path }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish source-repository ${{ env.RELEASE_CHANNEL }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.pkg.outputs.version_name }}
+          VERSION_CODE: ${{ steps.pkg.outputs.version_code }}
+          SHORT_SHA: ${{ steps.pkg.outputs.short_sha }}
+          ARTIFACT_NAME: ${{ steps.pkg.outputs.artifact_name }}
+          ARTIFACT_PATH: ${{ steps.pkg.outputs.artifact_path }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tag="ios-${RELEASE_CHANNEL}-v${VERSION_NAME}-build${VERSION_CODE}-${SHORT_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          title="Zeeho Dashboard (Pure Swift) · iOS · v${VERSION_NAME} (${VERSION_CODE}) · ${RELEASE_CHANNEL} · ${SHORT_SHA}"
           flags=(--latest=false)
           if [[ "$RELEASE_CHANNEL" == prerelease ]]; then flags+=(--prerelease); fi
           notes="$RUNNER_TEMP/ios-release-notes.txt"
@@ -133,17 +161,35 @@ jobs:
             '# Zeeho Dashboard Release (100% Pure Native Swift)' '' \
             '- Platform: iOS (Pure Swift / SwiftUI / UIKit)' \
             "- Channel: ${RELEASE_CHANNEL}" \
-            "- Version: ${version_name}" \
-            "- Build: ${version_code}" \
+            "- Version: ${VERSION_NAME}" \
+            "- Build: ${VERSION_CODE}" \
             "- Commit: ${GITHUB_SHA}" \
-            "- Artifact: ${artifact_name}" \
-            "- SHA-256: ${sha256}" \
+            "- Artifact: ${ARTIFACT_NAME}" \
+            "- SHA-256: ${SHA256}" \
             "- Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             '- Signing: unsigned; sign separately before installation' \
             > "$notes"
-          gh release create "$tag" "$artifact_path" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "$title" \
-            --notes-file "$notes" \
-            "${flags[@]}"
+          for attempt in 1 2 3 4; do
+            echo "Publishing GitHub release (attempt ${attempt}/4)..."
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if gh release upload "$tag" "$ARTIFACT_PATH" --repo "$GITHUB_REPOSITORY" --clobber; then
+                exit 0
+              fi
+            else
+              if gh release create "$tag" "$ARTIFACT_PATH" \
+                --repo "$GITHUB_REPOSITORY" \
+                --target "$GITHUB_SHA" \
+                --title "$title" \
+                --notes-file "$notes" \
+                "${flags[@]}"; then
+                exit 0
+              fi
+            fi
+            if [[ "$attempt" -lt 4 ]]; then
+              wait_s=$((attempt * 10))
+              echo "GitHub Releases API transient failure; retrying in ${wait_s}s..." >&2
+              sleep "$wait_s"
+            fi
+          done
+          echo "Failed to publish GitHub Release after 4 attempts; IPA is still available in workflow Artifacts." >&2
+          exit 1
