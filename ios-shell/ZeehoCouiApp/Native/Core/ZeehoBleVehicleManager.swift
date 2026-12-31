@@ -335,7 +335,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         var isRunning: Bool = false
         var currentStep: Int = 0 // 0..6
         var stepTitle: String = "准备就绪"
-        var detailText: String = "请靠近车辆并点亮仪表屏幕，完全退出官方极核 App 后台后点击「一键配对双蓝牙 3.0」。"
+        var detailText: String = "请靠近车辆并点亮仪表屏幕，完全退出其他控车 App 后台后点击「一键配对双蓝牙 3.0」。"
         var ble1Summary: String = "待配对"
         var ble2Summary: String = "待配对"
         var cloudSummary: String = "待备案"
@@ -609,7 +609,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         guard !combinedBle1.isEmpty else {
             pairingProgress.isRunning = false
             pairingProgress.stepTitle = "未发现 BLE1 (ZEEHOK1)"
-            pairingProgress.detailText = "未扫到车机主蓝牙 ZEEHOK1。请点亮车辆仪表、贴近车头，并确保官方极核 App 已完全上滑退出后台（避免抢占单连接）后重试。"
+            pairingProgress.detailText = "未扫到车机主蓝牙 ZEEHOK1。请点亮车辆仪表、贴近车头，并确保其他控车 App 已完全上滑退出后台（避免抢占单连接）后重试。"
             pairingProgress.ble1Summary = "未发现"
             return
         }

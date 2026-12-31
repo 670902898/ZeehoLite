@@ -359,7 +359,7 @@ enum LegacyCouiSnapshotMigrator {
 final class NativeAccountStore {
     static let shared = NativeAccountStore()
 
-    private let service = "io.github.lswlc33.zeehocoui.native.accounts.v1"
+    private let service = "io.github.Tam.zeehocoui.native.accounts.v1"
     private let accountKey = "snapshot"
     private let lock = NSLock()
 

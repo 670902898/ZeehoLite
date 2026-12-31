@@ -712,7 +712,7 @@ struct OffscreenNavCastView: View {
                         Image(systemName: AmapNativeSdkRuntime.isCompiledWithSdk ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(AmapNativeSdkRuntime.isCompiledWithSdk ? .green : .orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(AmapNativeSdkRuntime.isCompiledWithSdk ? "已内嵌官方高德原生 iOS SDK (v9.8.1)" : "当前构建未包含高德原生 SDK")
+                            Text(AmapNativeSdkRuntime.isCompiledWithSdk ? "已内嵌高德原生 iOS SDK (v11.3.300)" : "当前构建未包含高德原生 SDK")
                                 .font(.caption.weight(.semibold))
                             Text("当前运行包名：\(AmapNativeSdkRuntime.currentBundleIdentifier)")
                                 .font(.caption2.monospaced())
@@ -1409,13 +1409,13 @@ struct CarPlayHostView: View {
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
-                // AE3 Pro 左侧车把物理按键映射配置卡片（1:1 对齐 Z-Link 0x1030/0x1050/0x1051/0x1070/0x0414）
+                // AE3 Pro 左车把 6 键物理映射配置卡片（OK + BACK + 四向独立方向键 ▲▼◀▶，非滚轮）
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("AE3 Pro 车把按键映射")
+                            Text("AE3 Pro 左车把按键映射")
                                 .font(.headline)
-                            Text("车机投屏连接后自动接收左把件物理按键控制 CarPlay")
+                            Text("OK / BACK + 四向独立方向键（点击图示可试按）")
                                 .font(.caption2)
                                 .foregroundStyle(Color.secondary)
                         }
@@ -1430,14 +1430,20 @@ struct CarPlayHostView: View {
                         .controlSize(.small)
                     }
 
-                    handlebarKeyPickerRow("* 自定义键 · 短按", selection: $keyMap.customShort)
-                    handlebarKeyPickerRow("* 自定义键 · 双击", selection: $keyMap.customDouble)
-                    handlebarKeyPickerRow("* 自定义键 · 长按", selection: $keyMap.customLong)
+                    ae3ProHandlebarDiagram
+
+                    Divider()
+                    handlebarKeyPickerRow("OK 确认键 · 短按", selection: $keyMap.okShort)
+                    handlebarKeyPickerRow("OK 确认键 · 双击", selection: $keyMap.okDouble)
+                    handlebarKeyPickerRow("OK 确认键 · 长按", selection: $keyMap.okLong)
+                    Divider()
+                    handlebarKeyPickerRow("BACK 返回键 · 短按", selection: $keyMap.backShort)
+                    handlebarKeyPickerRow("BACK 返回键 · 长按", selection: $keyMap.backLong)
                     Divider()
                     handlebarKeyPickerRow("▲ 上键（支持长按连发）", selection: $keyMap.upAction)
                     handlebarKeyPickerRow("▼ 下键（支持长按连发）", selection: $keyMap.downAction)
-                    handlebarKeyPickerRow("SET 确认键", selection: $keyMap.setAction)
-                    handlebarKeyPickerRow("BACK 返回键", selection: $keyMap.backAction)
+                    handlebarKeyPickerRow("◀ 左键", selection: $keyMap.leftAction)
+                    handlebarKeyPickerRow("▶ 右键", selection: $keyMap.rightAction)
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -1626,6 +1632,97 @@ struct CarPlayHostView: View {
             .padding(.vertical, 7)
             .background(Color(.tertiarySystemFill), in: Capsule())
             .foregroundStyle(Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var ae3ProHandlebarDiagram: some View {
+        HStack(spacing: 14) {
+            // 左侧纵排独立键：OK（上）/ BACK（下）
+            VStack(spacing: 10) {
+                ae3ProDiagramKeyButton(
+                    keyTitle: "OK",
+                    actionLabel: keyMap.okShort.shortLabel,
+                    accent: .green,
+                    action: keyMap.okShort
+                )
+                ae3ProDiagramKeyButton(
+                    keyTitle: "BACK",
+                    actionLabel: keyMap.backShort.shortLabel,
+                    accent: .orange,
+                    action: keyMap.backShort
+                )
+            }
+            .frame(width: 82)
+
+            // 右侧四向独立方向键（▲ ▼ ◀ ▶）
+            VStack(spacing: 8) {
+                ae3ProDiagramKeyButton(
+                    keyTitle: "▲",
+                    actionLabel: keyMap.upAction.shortLabel,
+                    accent: .primary,
+                    action: keyMap.upAction
+                )
+                .frame(width: 88)
+
+                HStack(spacing: 10) {
+                    ae3ProDiagramKeyButton(
+                        keyTitle: "◀",
+                        actionLabel: keyMap.leftAction.shortLabel,
+                        accent: .blue,
+                        action: keyMap.leftAction
+                    )
+                    ae3ProDiagramKeyButton(
+                        keyTitle: "▶",
+                        actionLabel: keyMap.rightAction.shortLabel,
+                        accent: .blue,
+                        action: keyMap.rightAction
+                    )
+                }
+
+                ae3ProDiagramKeyButton(
+                    keyTitle: "▼",
+                    actionLabel: keyMap.downAction.shortLabel,
+                    accent: .primary,
+                    action: keyMap.downAction
+                )
+                .frame(width: 88)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(12)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func ae3ProDiagramKeyButton(
+        keyTitle: String,
+        actionLabel: String,
+        accent: Color,
+        action: ZeehoHandlebarButtonAction
+    ) -> some View {
+        Button {
+            AppleHaptics.rigid()
+            if let ctrl = action.control {
+                NativeCarPlayDelegate.shared.press(ctrl)
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Text(keyTitle)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+                Text(actionLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 6)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(accent.opacity(0.28), lineWidth: 1)
+            )
         }
         .buttonStyle(.plain)
     }
@@ -2132,7 +2229,7 @@ struct InductiveUnlock3WizardView: View {
                     }
 
                     Divider()
-                    Text("重要提示：配对前请务必【上滑彻底关闭官方极核 App 后台】（避免抢占车机单蓝牙连接）；若之前配对残留导致不弹系统配对框，请先到 iPhone「设置 → 蓝牙」点击 ZEEHOK1 / ZEEHOK2 右侧 ⓘ 选择「忽略此设备」后再点一键配对。")
+                    Text("重要提示：配对前请务必【上滑彻底关闭其他控车 App 后台】（避免抢占车机单蓝牙连接）；若之前配对残留导致不弹系统配对框，请先到 iPhone「设置 → 蓝牙」点击 ZEEHOK1 / ZEEHOK2 右侧 ⓘ 选择「忽略此设备」后再点一键配对。")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                 }

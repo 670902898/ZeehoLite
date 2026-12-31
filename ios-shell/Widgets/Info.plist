@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>$(DEVELOPMENT_LANGUAGE)</string>
-    <key>CFBundleDisplayName</key><string>几何面板</string>
+    <key>CFBundleDisplayName</key><string>极核面板</string>
     <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -11,8 +11,8 @@
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
-    <key>ZeehoAppGroupIdentifier</key><string>group.io.github.lswlc33.zeehocoui.ios</string>
-    <key>ZeehoWidgetKeychainAccessGroup</key><string>$(AppIdentifierPrefix)io.github.lswlc33.zeehocoui.widgets</string>
+    <key>ZeehoAppGroupIdentifier</key><string>group.io.github.Tam.zeehocoui.ios</string>
+    <key>ZeehoWidgetKeychainAccessGroup</key><string>$(AppIdentifierPrefix)io.github.Tam.zeehocoui.widgets</string>
     <key>NSExtension</key><dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
     </dict>

@@ -89,8 +89,8 @@ assert.ok(!project.includes('Embed Frameworks'),'static ZeehoCoui framework must
 assert.ok(info.includes('<key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>'));
 assert.match(info,/<key>NSExtensionPointIdentifier<\/key><string>com\.apple\.broadcast-services-upload<\/string>/);
 assert.match(info,/<key>NSExtensionPrincipalClass<\/key><string>\$\(PRODUCT_MODULE_NAME\)\.SampleHandler<\/string>/);
-assert.ok(extensionEntitlements.includes('group.io.github.lswlc33.zeehocoui.ios'));
-assert.ok(appEntitlements.includes('group.io.github.lswlc33.zeehocoui.ios'));
+assert.ok(extensionEntitlements.includes('group.io.github.Tam.zeehocoui.ios'));
+assert.ok(appEntitlements.includes('group.io.github.Tam.zeehocoui.ios'));
 assert.match(scheme,new RegExp('BlueprintIdentifier="'+extensionTargetId+'"'));
 assert.match(scheme,/BuildableName="BroadcastUpload\.appex"/);
 assert.match(source,/ScreenCastShared\.publish\("active"\)/,'extension must publish active state to the shared App Group');

@@ -83,10 +83,10 @@ struct SettingsTabView: View {
             }
 
             Section("电池、胎压与仪表个性化") {
-                settingsNavRow("电池参数与续航自学习", subtitle: "Z-Link 额定能量 kWh 与充电时间校准", icon: "slider.horizontal.below.square.and.square.filled", tint: .orange, route: .batteryParameters)
+                settingsNavRow("电池参数与续航自学习", subtitle: "额定能量 kWh 与充电时间校准", icon: "slider.horizontal.below.square.and.square.filled", tint: .orange, route: .batteryParameters)
                 settingsNavRow("电池充放电历史与趋势曲线", subtitle: "31 天台账 · 充电记录 · 电压/温度/SOC 曲线", icon: "chart.xyaxis.line", tint: .green, route: .batteryHistory)
                 settingsNavRow("胎压曲线与云端报警阈值", subtitle: "24h / 7d 胎压胎温走势与安全区间设置", icon: "tirepressure", tint: .cyan, route: .tireDetail)
-                settingsNavRow("AE3 Pro 3D 车模与涂装", subtitle: "Z-Link 同款影棚 3D 渲染、车灯座垫联动与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
+                settingsNavRow("AE3 Pro 3D 车模与涂装", subtitle: "影棚级 3D 渲染、车灯座垫联动与改色", icon: "cube.transparent.fill", tint: .pink, route: .artworkSettings)
                 settingsNavRow("仪表壁纸库与上传", subtitle: "相册裁切上传云端 · 一键下发车机仪表", icon: "photo.on.rectangle.angled", tint: .purple, route: .meterWallpapers)
                 settingsNavRow("官方仪表主题商城", subtitle: "浏览官方仪表主题与一键应用下发", icon: "paintbrush.pointed.fill", tint: .indigo, route: .meterThemes)
                 settingsNavRow("自定义音效（4 槽位 / 市场 / BLE2）", subtitle: "云端槽位绑定、上传删除、试听与 BLE2 传输", icon: "music.quarternote.3", tint: .red, route: .audioMarket)
@@ -665,7 +665,7 @@ struct OtaFirmwareInfoView: View {
                                 Text("发现 \(max(1, info.availablePackages.count)) 个新固件")
                                     .font(.headline)
                                     .foregroundStyle(Color.primary)
-                                Text(info.availablePackages.first?.title ?? info.targetVersion ?? "检测到可升级固件，请在车辆通电后前往仪表或官方 App 确认刷写")
+                                Text(info.availablePackages.first?.title ?? info.targetVersion ?? "检测到可升级固件，请在车辆通电后前往仪表确认刷写")
                                     .font(.caption)
                                     .foregroundStyle(Color.secondary)
                             }

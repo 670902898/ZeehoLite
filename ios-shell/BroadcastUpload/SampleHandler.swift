@@ -11,7 +11,7 @@ import VideoToolbox
 import os
 
 private enum ScreenCastShared {
-    private static let defaultGroup = "group.io.github.lswlc33.zeehocoui.ios"
+    private static let defaultGroup = "group.io.github.Tam.zeehocoui.ios"
     private static let legacyPrefix = "group.io.github.lswlc33." + "dashboard"
     private static let stateKey = "zeehocoui.screen-cast.state.v1"
     private static let commandKey = "zeehocoui.screen-cast.command.v1"
@@ -225,8 +225,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 }
 
 private final class ReplayCastServer {
-    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.broadcast", qos: .userInitiated)
-    private let logger = Logger(subsystem: "io.github.lswlc33.zeehocoui.broadcast", category: "ReplayCast")
+    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.broadcast", qos: .userInitiated)
+    private let logger = Logger(subsystem: "io.github.Tam.zeehocoui.broadcast", category: "ReplayCast")
     // ReplayKit Broadcast Upload Extension 只有 50 MB 硬内存上限，关闭中间缓存防止高分屏 OOM；
     // 视频缩放使用明确 sRGB 色彩管理上下文，杜绝 P3/YCbCr 转换产生亮绿边栏与偏色马赛克
     private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -533,7 +533,7 @@ private final class ReplayCastServer {
             "phoneModel": "iPhone",
             "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "phoneOs": "iOS",
-            "package": "io.github.lswlc33.zeehocoui",
+            "package": "io.github.Tam.zeehocoui",
             "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 107,
             "token": 0,
             "pubkey": pubSpki.base64EncodedString(),
@@ -875,7 +875,7 @@ private final class ReplayCastServer {
 
     private func sendAnnouncementProbeOnceLocked() {
         let targets = Self.candidateGatewayIPs()
-        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
         for host in targets {

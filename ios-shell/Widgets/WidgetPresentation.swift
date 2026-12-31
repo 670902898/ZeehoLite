@@ -9,7 +9,7 @@ enum WidgetStrings {
     private static func localized(_ zh: String, _ en: String) -> String {
         Locale.preferredLanguages.first?.hasPrefix("zh") == true ? zh : en
     }
-    static var title: String { localized("几何面板", "Zeeho Panel") }
+    static var title: String { localized("极核面板", "Zeeho Panel") }
     static var vehicle: String { localized("车辆", "Vehicle") }
     static var displayName: String { localized("车辆状态", "Vehicle status") }
     static var description: String { localized("显示电量、充电状态与车况统计；系统决定刷新时间。在 App 的「系统展示」里可改外观与统计项。", "Battery, charging and vehicle statistics. iOS controls refresh timing. Configure in System Surfaces.") }

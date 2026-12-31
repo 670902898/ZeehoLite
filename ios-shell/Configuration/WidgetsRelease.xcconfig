@@ -1,7 +1,7 @@
 #include "Release.xcconfig"
 PRODUCT_NAME = ZeehoCouiWidgets
 PRODUCT_MODULE_NAME = ZeehoCouiWidgets
-PRODUCT_BUNDLE_IDENTIFIER = io.github.lswlc33.zeehocoui.ios.widgets
+PRODUCT_BUNDLE_IDENTIFIER = io.github.Tam.zeehocoui.ios.widgets
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 INFOPLIST_FILE = Widgets/Info.plist
 CODE_SIGN_ENTITLEMENTS = Entitlements/Widgets.entitlements

@@ -467,7 +467,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return view
     }
 
-    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.navcast", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.navcast", qos: .userInitiated)
     private let stateLock = NSLock()
     private let phoneUUID = UUID().uuidString
 
@@ -2436,7 +2436,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
     private func sendAnnouncementProbeOnceLocked() {
         let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: nil)
-        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
         for host in targets {
@@ -2763,7 +2763,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             "phoneModel": "iPhone",
             "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "phoneOs": "iOS",
-            "package": "io.github.lswlc33.zeehocoui",
+            "package": "io.github.Tam.zeehocoui",
             "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 105,
             "token": 0,
             "pubkey": pubSpki.base64EncodedString(),
@@ -3030,7 +3030,7 @@ private final class OffscreenCpuMapTileStore {
 final class ZeehoCarPlayInstrumentBridge {
     static let shared = ZeehoCarPlayInstrumentBridge()
 
-    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.carplay-instrument", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.carplay-instrument", qos: .userInitiated)
     private let stateLock = NSLock()
     private let phoneUUID = UUID().uuidString
 
@@ -3615,7 +3615,7 @@ final class ZeehoCarPlayInstrumentBridge {
 
     private func sendAnnouncementProbeOnceLocked() {
         let targets = ZeehoCastNetHelper.candidateGatewayIPs(override: targetIPOverride)
-        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.lswlc33.zeehocoui"])) ?? Data()
+        let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
         for host in targets {
@@ -3944,7 +3944,7 @@ final class ZeehoCarPlayInstrumentBridge {
             "phoneModel": "iPhone",
             "phoneOsVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "phoneOs": "iOS",
-            "package": "io.github.lswlc33.zeehocoui",
+            "package": "io.github.Tam.zeehocoui",
             "versionCode": Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 105,
             "token": 0,
             "pubkey": pubSpki.base64EncodedString(),

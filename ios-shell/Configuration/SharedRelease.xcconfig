@@ -1,7 +1,7 @@
 #include "Release.xcconfig"
 PRODUCT_NAME = ZeehoSystemShared
 PRODUCT_MODULE_NAME = ZeehoSystemShared
-PRODUCT_BUNDLE_IDENTIFIER = io.github.lswlc33.zeehocoui.ios.systemshared
+PRODUCT_BUNDLE_IDENTIFIER = io.github.Tam.zeehocoui.ios.systemshared
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 MACH_O_TYPE = staticlib
 DEFINES_MODULE = YES

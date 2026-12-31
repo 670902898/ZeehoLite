@@ -1,8 +1,8 @@
 // Independent iOS identity; 100% Pure Native Swift architecture.
-PRODUCT_BUNDLE_IDENTIFIER = io.github.lswlc33.zeehocoui.ios
+PRODUCT_BUNDLE_IDENTIFIER = io.github.Tam.zeehocoui.ios
 PRODUCT_NAME = ZeehoCouiApp
 MARKETING_VERSION = 0.27.0
-CURRENT_PROJECT_VERSION = 114
+CURRENT_PROJECT_VERSION = 115
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 TARGETED_DEVICE_FAMILY = 1,2
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator

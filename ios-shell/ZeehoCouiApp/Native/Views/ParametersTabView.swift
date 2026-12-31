@@ -1,12 +1,11 @@
 import SwiftUI
 
-/// Tab 2：车辆参数全量页（100% 对齐原版 0.26.8 协议目录、能力表过滤、滑块/双写/动态功率档位、自定义模式 M1/M2 10 段曲线、胎压/壁纸/主题/音效/NFC/共享入口）
+/// Tab 2：AE3 Pro 车辆参数页（仅保留 AE3 Pro 原厂支持及可改装适配功能）
 struct ParametersTabView: View {
     @EnvironmentObject private var appState: NativeAppState
     @Binding var path: [NativeRoute]
 
     @State private var searchText = ""
-    @State private var showUnsupported = false
     @State private var pendingValues: [String: String] = [:]
     @State private var sliderDrafts: [String: Double] = [:]
 
@@ -20,10 +19,10 @@ struct ParametersTabView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 16) {
-                // 搜索框 + 能力表过滤开关
+                // 搜索框
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Color.secondary)
-                    TextField("搜索全部车辆参数项…", text: $searchText)
+                    TextField("搜索 AE3 Pro 车辆参数…", text: $searchText)
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
@@ -39,22 +38,6 @@ struct ParametersTabView: View {
                     advancedFeatureGrid
                 }
 
-                if appState.vehicleCapabilities.hasLoaded {
-                    HStack {
-                        Text("已根据当前车辆能力表自动匹配可写项")
-                            .font(.caption)
-                            .foregroundStyle(Color.secondary)
-                        Spacer()
-                        Button(showUnsupported ? "仅看本车支持" : "显示全部协议项") {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showUnsupported.toggle()
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 4)
-                }
-
                 ForEach(filteredGroups) { group in
                     VStack(alignment: .leading, spacing: 10) {
                         Text(group.title)
@@ -64,8 +47,7 @@ struct ParametersTabView: View {
 
                         VStack(spacing: 0) {
                             ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
-                                let supported = appState.vehicleCapabilities.isSupported(item.capabilityCodes)
-                                settingRow(item, isSupported: supported != false)
+                                settingRow(item)
                                 if idx < group.items.count - 1 {
                                     Divider().padding(.leading, 48)
                                 }
@@ -104,8 +86,12 @@ struct ParametersTabView: View {
             let matches = grp.items.filter { item in
                 let textMatch = q.isEmpty || item.title.lowercased().contains(q) || item.subtitle.lowercased().contains(q)
                 guard textMatch else { return false }
-                if !q.isEmpty || showUnsupported || !caps.hasLoaded { return true }
-                return caps.isSupported(item.capabilityCodes) != false
+                guard caps.hasLoaded else { return !item.requiresExplicitSupport }
+                let verdict = caps.isSupported(item.capabilityCodes)
+                if item.requiresExplicitSupport {
+                    return verdict == true
+                }
+                return verdict != false
             }
             return matches.isEmpty ? nil : VehicleSettingGroup(title: grp.title, items: matches)
         }
@@ -116,13 +102,13 @@ struct ParametersTabView: View {
             navCard(title: "驾驶模式 M1/M2", subtitle: "三档极速·十段功率曲线", icon: "dial.high.fill", tint: .orange) {
                 path.append(.customModes)
             }
-            navCard(title: "胎压曲线与阈值", subtitle: "24h/7d 统计·报警上下限", icon: "tirepressure", tint: .cyan) {
+            navCard(title: "胎压曲线与阈值", subtitle: "24h/7d 统计·改装胎压适配", icon: "tirepressure", tint: .cyan) {
                 path.append(.tireDetail)
             }
             navCard(title: "仪表壁纸库", subtitle: "相册裁切上传·下发仪表", icon: "photo.on.rectangle.angled", tint: .pink) {
                 path.append(.meterWallpapers)
             }
-            navCard(title: "仪表主题商城", subtitle: "官方表盘主题·一键应用", icon: "paintbrush.pointed.fill", tint: .indigo) {
+            navCard(title: "仪表主题商城", subtitle: "表盘主题·一键应用", icon: "paintbrush.pointed.fill", tint: .indigo) {
                 path.append(.meterThemes)
             }
             navCard(title: "云端自定义音效", subtitle: "4 槽位配置·市场与 BLE2", icon: "music.quarternote.3", tint: .red) {
@@ -157,27 +143,17 @@ struct ParametersTabView: View {
     }
 
     @ViewBuilder
-    private func settingRow(_ item: VehicleSettingItem, isSupported: Bool) -> some View {
+    private func settingRow(_ item: VehicleSettingItem) -> some View {
         let curVal = readValue(for: item)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: item.icon)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(isSupported ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(Color.accentColor)
                     .frame(width: 30)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(item.title).font(.body)
-                        if !isSupported {
-                            Text("能力表未开放")
-                                .font(.system(size: 9, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.16), in: Capsule())
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
+                    Text(item.title).font(.body)
                     Text(item.subtitle).font(.caption2).foregroundStyle(Color.secondary)
                 }
 
@@ -192,9 +168,16 @@ struct ParametersTabView: View {
                         }
                     ))
                     .labelsHidden()
-                    .disabled(!isSupported)
 
                 case .select(let options):
+                    let displayLabel: String = {
+                        if let matched = options.first(where: { $0.value == curVal })?.label {
+                            return matched
+                        }
+                        if curVal.isEmpty { return "未读" }
+                        if item.key == "inductiveDistance" && curVal == "0" { return "未开启" }
+                        return curVal
+                    }()
                     Menu {
                         ForEach(options) { opt in
                             Button {
@@ -210,18 +193,17 @@ struct ParametersTabView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(options.first(where: { $0.value == curVal })?.label ?? (curVal.isEmpty ? "未读" : curVal))
+                            Text(displayLabel)
                                 .font(.subheadline)
-                                .foregroundStyle(isSupported ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(Color.accentColor)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
                                 .foregroundStyle(Color.secondary)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background((isSupported ? Color.accentColor : Color.secondary).opacity(0.10), in: Capsule())
+                        .background(Color.accentColor.opacity(0.10), in: Capsule())
                     }
-                    .disabled(!isSupported)
 
                 case .slider(let minV, let maxV, _, let unit):
                     let shown = Int((sliderDrafts[item.key] ?? Double(curVal) ?? Double(minV)).rounded())
@@ -254,11 +236,9 @@ struct ParametersTabView: View {
                         }
                     }
                 )
-                .disabled(!isSupported)
                 .padding(.leading, 42)
             }
         }
-        .opacity(isSupported ? 1.0 : 0.55)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
     }
@@ -276,7 +256,7 @@ struct ParametersTabView: View {
                         Text(opt.label).tag(opt)
                     }
                 }
-                Text("仅用于蓝牙孪生仪表实时轮速的轮胎周长修正，不会改变官方云端总里程与年/月骑行记录。")
+                Text("适配 AE3 Pro 原厂与改装轮胎规格，仅用于蓝牙孪生仪表实时轮速周长修正，不会改变云端总里程与年/月骑行记录。")
                     .font(.caption2)
                     .foregroundStyle(Color.secondary)
             }

@@ -59,7 +59,7 @@ public enum ZeehoWidgetCommandMailbox {
                 let data = try JSONEncoder().encode(payload)
                 try data.write(to: directory.appendingPathComponent(fileName), options: [.atomic])
             }
-            NotificationCenter.default.post(name: Notification.Name("io.github.lswlc33.zeehocoui.vehicle-command-posted"), object: nil)
+            NotificationCenter.default.post(name: Notification.Name("io.github.Tam.zeehocoui.vehicle-command-posted"), object: nil)
             return true
         } catch { return false }
     }

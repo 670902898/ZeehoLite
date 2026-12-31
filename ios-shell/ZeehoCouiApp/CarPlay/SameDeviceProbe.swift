@@ -69,7 +69,7 @@ private struct CarPlayRecoveryLedger {
 /// 2) 当 Wi-Fi SSID 为空或密码格式不完整时自动跳过 Wi-Fi 组（不再抛 malformed 报错中断）；
 /// 3) 支持 0x4303/0x4304 干净清场与多轮端点 MAC 轮换恢复。
 final class SameDeviceProbe {
-    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.samedevice", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.samedevice", qos: .userInitiated)
     private let transport = DirectAccessoryTransport()
     private var parser = IAP2Parser()
     private var generation = UUID()

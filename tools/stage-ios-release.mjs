@@ -5,7 +5,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {ROOT, zipEntries} from './release-inspect.mjs';
 
-const PACKAGE = 'io.github.lswlc33.zeehocoui.ios';
+const PACKAGE = 'io.github.Tam.zeehocoui.ios';
 const IPA_NAME = 'zeehocoui-ios.ipa';
 const SOURCE_NAME = 'version2.json';
 // 产物仓库默认走 CF 源下载，其余镜像只是同一个仓库的另一种读法。
@@ -80,13 +80,13 @@ const date = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 const downloadURL = DOWNLOAD_BASE + IPA_NAME + '?sha256=' + sha256;
 const iconURL = process.env.IOS_ICON_URL || existing?.iconURL || source.sourceicon || source.iconURL || '';
 const entry = {
-  name: existing?.name || '几何面板',
+  name: existing?.name || '极核面板',
   type: existing?.type || '1',
   bundleIdentifier: PACKAGE,
-  developerName: existing?.developerName || 'lswlc33',
+  developerName: existing?.developerName || 'Tam',
   subtitle: existing?.subtitle || '极核电动车车况与骑行数据面板',
   localizedDescription: existing?.localizedDescription
-    || '几何面板是独立的极核电动车数据面板，提供车况、电量、骑行记录和已适配车辆设置。',
+    || '极核面板是独立的极核电动车数据面板，提供车况、电量、骑行记录和已适配车辆设置。',
   category: existing?.category || 'public.app-category.utilities',
   ...(iconURL ? {iconURL} : {}),
   version: versionName,

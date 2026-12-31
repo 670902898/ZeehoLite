@@ -13,8 +13,8 @@ const shared=readdirSync(resolve(root,'Shared')).filter(x=>x.endsWith('.swift'))
 const widgets=readdirSync(resolve(root,'Widgets')).filter(x=>x.endsWith('.swift'));
 assert.equal(shared.length,14);assert.equal(widgets.length,6);assertions+=2;
 for(const f of shared)for(const m of ['import Dashboard','import ZeehoCoui','WebBridge','IOSBridge','IOSStore'])not(read('Shared/'+f),m);
-const group=read('Shared/AppGroup.swift');has(group,'group.io.github.lswlc33.zeehocoui.ios');
-const appEntitlements=read('Entitlements/App.entitlements');has(appEntitlements,'io.github.lswlc33.zeehocoui.widgets');not(appEntitlements,'io.github.lswlc33.zeehocoui.private');
+const group=read('Shared/AppGroup.swift');has(group,'group.io.github.Tam.zeehocoui.ios');
+const appEntitlements=read('Entitlements/App.entitlements');has(appEntitlements,'io.github.Tam.zeehocoui.widgets');not(appEntitlements,'io.github.lswlc33.zeehocoui.private');
 const appInfo=read('ZeehoCouiApp/Info.plist');has(appInfo,'ZeehoLegacyPrivateKeychainAccessGroup');not(appInfo,'ZeehoPrivateKeychainAccessGroup');
 const widgetInfo=read('Widgets/Info.plist');not(widgetInfo,'ZeehoPrivateKeychainAccessGroup');not(widgetInfo,'ZeehoLegacyPrivateKeychainAccessGroup');
 const nativeKeychain=read('ZeehoCouiApp/Native/Core/GatewayCryptoAndKeychain.swift');

@@ -220,7 +220,7 @@ enum Vehicle3DAssetManager {
         name: "AE3 Pro 官方 3D 车模",
         file: "AE3-Pro-ZH1300DT-6.glb",
         origin: "https://oss-cfmoto.zeehoev.com/uploads/zeeho-client-pc/model3d/1787569458862.glb",
-        note: "ZH1300DT-6 · Z-Link 同款影棚光效"
+        note: "ZH1300DT-6 · 影棚实时光效"
     )
 
     static let ae3ProOfficial2DURL = "https://oss-cfmoto.zeehoev.com/uploads/zeeho-client-pc/media/1776758716914.png"
@@ -236,7 +236,7 @@ enum Vehicle3DAssetManager {
 
     static func strippedModelsDirectory() throws -> URL {
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = caches.appendingPathComponent("zlink-ae3pro-glb-v3", isDirectory: true)
+        let dir = caches.appendingPathComponent("ae3pro-glb-v3", isDirectory: true)
         if !FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -1455,7 +1455,7 @@ struct VehicleArtworkSettingsView: View {
                 }
 
                 if draft.mode == .model3D {
-                    Section("Z-Link 实时交互试玩") {
+                    Section("3D 实时交互试玩") {
                         Toggle("点亮全车 LED 灯光与近远光束", isOn: $previewLightsOn)
                         Toggle("展开 3D 座垫动画（55° 缓动开合）", isOn: $previewSeatOpen)
                         Button {

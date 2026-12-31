@@ -80,7 +80,7 @@ public enum WidgetCredentialStore {
     private static let directoryName = "WidgetCredentials-v1"
     private static let fileName = "widget-credential.aesgcm"
     private static let maxBytes = 20 * 1024
-    private static let service = "io.github.lswlc33.zeehocoui.widget-key.v1"
+    private static let service = "io.github.Tam.zeehocoui.widget-key.v1"
     private static let lock = NSRecursiveLock()
 
     private static func directoryURL() throws -> URL {
@@ -111,7 +111,7 @@ public enum WidgetCredentialStore {
         ]
         if useSharedGroup,
            let group = Bundle.main.object(forInfoDictionaryKey: "ZeehoWidgetKeychainAccessGroup") as? String,
-           !group.isEmpty, !group.contains("$("), group.hasSuffix("io.github.lswlc33.zeehocoui.widgets") {
+           !group.isEmpty, !group.contains("$("), group.hasSuffix("io.github.Tam.zeehocoui.widgets") {
             base[kSecAttrAccessGroup as String] = group
         }
         return base

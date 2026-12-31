@@ -14,7 +14,7 @@ final class CarPlaySessionController {
     var onPreviewState: ((Bool) -> Void)?
     var onInstrumentVideo: ((Data, VideoCodec, Bool) -> Void)?
     var onDashboardState: ((Bool, String) -> Void)?
-    private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.carplay")
+    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.carplay")
     private let keepAlive = BackgroundKeepAlive()
     private var touchSlots = TouchSlots(count: CarPlayInfo.touchContacts)
     private var dashboardCastEnabled = true

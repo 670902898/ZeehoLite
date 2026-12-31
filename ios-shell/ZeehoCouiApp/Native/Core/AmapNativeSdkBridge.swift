@@ -13,7 +13,7 @@ enum AmapNativeSdkRuntime {
 
     /// 当前运行包的真实 Bundle Identifier（自签/全能签修改包名后会实时反映，便于一键复制去高德开放平台绑定）
     static var currentBundleIdentifier: String {
-        Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "io.github.lswlc33.zeehocoui.ios"
+        Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "io.github.Tam.zeehocoui.ios"
     }
 
     @discardableResult

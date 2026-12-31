@@ -399,7 +399,7 @@ struct HomeTabView: View {
             quickEntryTile(title: "无感解锁 3.0", subtitle: "AE3 Pro 双蓝牙系统配对", icon: "wave.3.forward.circle.fill", tint: .green) {
                 path.append(.inductiveUnlock3)
             }
-            quickEntryTile(title: "电池参数", subtitle: "Z-Link 续航与充电校准", icon: "battery.100percent.bolt", tint: .orange) {
+            quickEntryTile(title: "电池参数", subtitle: "续航与充电校准", icon: "battery.100percent.bolt", tint: .orange) {
                 path.append(.batteryParameters)
             }
         }
@@ -673,7 +673,7 @@ private struct HomeHeroStatusPillsView: View {
             } else if let seatClosed = vehicle.isSeatClosed {
                 pill(seatClosed ? "座垫已锁" : "座垫未锁", tint: seatClosed ? .green : .red)
             }
-            pill(vehicle.isLocked ? "已关锁" : "未关锁", tint: vehicle.isLocked ? .green : .red)
+            pill(vehicle.isLocked ? "已关锁" : "未关锁", tint: vehicle.isLocked ? .green : .blue)
         }
     }
 

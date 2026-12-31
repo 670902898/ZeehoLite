@@ -7,7 +7,7 @@ import {planVersion, parseVersion} from './android-version.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const COUI_ANDROID_PACKAGE = 'io.github.lswlc33.zeehocoui';
-export const COUI_IOS_BUNDLE = 'io.github.lswlc33.zeehocoui.ios';
+export const COUI_IOS_BUNDLE = 'io.github.Tam.zeehocoui.ios';
 const DEFAULT_PUBLISHED = [
   path.resolve(ROOT, '../zeeho-3d-models/app/version3.json'),
   path.resolve(ROOT, '../zeeho-3d-models/app/version2.json'),

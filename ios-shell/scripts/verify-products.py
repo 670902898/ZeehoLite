@@ -9,8 +9,8 @@ from pathlib import Path
 app, products, settings_file, signing, sdk = map(str, sys.argv[1:])
 require_sdk = {'iphoneos': 'IOS', 'iphonesimulator': 'IOSSIMULATOR'}[sdk]
 app, products = Path(app), Path(products)
-group = 'group.io.github.lswlc33.zeehocoui.ios'
-keychain_suffix = 'io.github.lswlc33.zeehocoui.widgets'
+group = 'group.io.github.Tam.zeehocoui.ios'
+keychain_suffix = 'io.github.Tam.zeehocoui.widgets'
 legacy_private_keychain_suffix = 'io.github.lswlc33.zeehocoui.private'
 
 def require(condition, message):
@@ -71,16 +71,16 @@ shared_settings = settings['ZeehoSystemShared']
 require(shared_settings['MACH_O_TYPE'] == 'staticlib' and shared_settings['DEFINES_MODULE'] == 'YES', 'Shared module must be a static framework')
 require(shared_settings['IPHONEOS_DEPLOYMENT_TARGET'] == '17.0', 'Shared framework must match iOS 17 host')
 
-host = binary(app, 'io.github.lswlc33.zeehocoui.ios')
+host = binary(app, 'io.github.Tam.zeehocoui.ios')
 # The legacy iOS CarPlay receiver was intentionally removed. The current app target
 # does not package CarPlay sources or third-party CarPlay resources, so do not require
 # stale license files in the host bundle. A future CarPlay module must add its own
 # resource phase and license verification together.
 extension = app / 'PlugIns' / 'ZeehoCouiWidgets.appex'
-widget = binary(extension, 'io.github.lswlc33.zeehocoui.ios.widgets')
+widget = binary(extension, 'io.github.Tam.zeehocoui.ios.widgets')
 require(widget['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.widgetkit-extension', 'Expected WidgetKit extension point')
 broadcast_extension = app / 'PlugIns' / 'BroadcastUpload.appex'
-broadcast = extension_binary(broadcast_extension, 'io.github.lswlc33.zeehocoui.ios.broadcast')
+broadcast = extension_binary(broadcast_extension, 'io.github.Tam.zeehocoui.ios.broadcast')
 require(broadcast['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.broadcast-services-upload', 'Expected Broadcast Upload extension point')
 require(broadcast['NSExtension']['NSExtensionPrincipalClass'].endswith('.SampleHandler'), 'Expected Broadcast Upload SampleHandler principal class')
 require(host.get('NSSupportsLiveActivities') is True, 'Host must declare Live Activities support')

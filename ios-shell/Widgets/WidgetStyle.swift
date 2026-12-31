@@ -243,19 +243,19 @@ enum WidgetStatusText {
         default: return ("状态未知", .normal)
         }
     }
-    /// 语义状态胶囊（对齐 Z-Link 绿/红圆点胶囊：已上锁/座垫已关为绿，未上锁/座垫未关为红）。
-    enum PillTone { case good, alert, neutral }
+    /// 语义状态胶囊（已上锁/座垫已关为绿，车辆未上锁为蓝，座垫未关为红）。
+    enum PillTone { case good, info, alert, neutral }
 
     struct StatusPillSpec {
         let text: String
         let tone: PillTone
     }
 
-    /// 锁车胶囊：1 = 已上锁（绿），0 = 未上锁（红），未知不显示。
+    /// 锁车胶囊：1 = 已上锁（绿），0 = 未上锁（蓝），未知不显示。
     static func lockPillSpec(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> StatusPillSpec? {
         switch vehicle?.visibleLockState(at: date, maxAgeSeconds: freshWindow) {
         case .some(1): return StatusPillSpec(text: "已上锁", tone: .good)
-        case .some(0): return StatusPillSpec(text: "未上锁", tone: .alert)
+        case .some(0): return StatusPillSpec(text: "未上锁", tone: .info)
         default: return nil
         }
     }

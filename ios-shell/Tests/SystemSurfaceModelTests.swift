@@ -105,7 +105,7 @@ final class SystemSurfaceModelTests: XCTestCase {
             XCTAssertFalse(candidate.hasPrefix("group.io.github.lswlc33.dashboard"), "must never probe legacy dashboard group")
             return nil
         })
-        XCTAssertEqual(identifier, "group.io.github.lswlc33.zeehocoui.ios")
-        XCTAssertTrue(probed.contains("group.io.github.lswlc33.zeehocoui.ios"))
+        XCTAssertEqual(identifier, "group.io.github.Tam.zeehocoui.ios")
+        XCTAssertTrue(probed.contains("group.io.github.Tam.zeehocoui.ios"))
     }
 }

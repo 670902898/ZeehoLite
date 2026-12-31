@@ -599,7 +599,7 @@ enum InstalledMapNavigator {
 
         case "baidu":
             // 百度地图支持 coord_type=gcj02 自动转换，无需手算误差
-            let urlStr = "baidumap://map/direction?destination=latlng:\(lat),\(lon)|name:\(encodedName)&coord_type=gcj02&mode=riding&src=io.github.lswlc33.zeehocoui.ios"
+            let urlStr = "baidumap://map/direction?destination=latlng:\(lat),\(lon)|name:\(encodedName)&coord_type=gcj02&mode=riding&src=io.github.Tam.zeehocoui.ios"
             if let url = URL(string: urlStr) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 return
@@ -792,7 +792,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         var detailTitle: String {
             switch self {
             case .auto: return "智能双模（亮屏实景地图 · 锁屏自动切纯 CPU 矢量）"
-            case .vector: return "Z-Link 纯黑 OLED 矢量仪表（全天候纯 CPU 省电高对比）"
+            case .vector: return "纯黑 OLED 矢量仪表（全天候纯 CPU 省电高对比）"
             }
         }
     }

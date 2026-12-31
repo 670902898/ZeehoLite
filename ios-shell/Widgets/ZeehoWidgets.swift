@@ -397,6 +397,10 @@ private struct StatePill: View {
             return isDark
                 ? Color(red: 0.24, green: 0.86, blue: 0.48)
                 : Color(red: 0.09, green: 0.62, blue: 0.32)
+        case .info:
+            return isDark
+                ? Color(red: 0.34, green: 0.68, blue: 1.00)
+                : Color(red: 0.12, green: 0.46, blue: 0.90)
         case .alert:
             return isDark
                 ? Color(red: 1.00, green: 0.36, blue: 0.34)
@@ -409,6 +413,7 @@ private struct StatePill: View {
     private var pillBackground: Color {
         switch tone {
         case .good: return accentColor.opacity(isDark ? 0.20 : 0.13)
+        case .info: return accentColor.opacity(isDark ? 0.22 : 0.13)
         case .alert: return accentColor.opacity(isDark ? 0.22 : 0.13)
         case .neutral: return colors.pillBg
         }

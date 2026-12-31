@@ -595,6 +595,7 @@ struct VehicleSettingItem: Identifiable, Sendable {
     let readKeys: [String]
     var gateKey: String? = nil
     var capabilityCodes: Set<String> = []
+    var requiresExplicitSupport: Bool = false
     var endpoint: VehicleSettingEndpoint = .property
 
     var id: String { key }
@@ -604,32 +605,6 @@ struct VehicleSettingGroup: Identifiable, Sendable {
     let title: String
     let items: [VehicleSettingItem]
     var id: String { title }
-
-    static let buttonActionsLegacy: [VehicleSettingOption] = [
-        .init(value: "31", label: "无操作"),
-        .init(value: "1", label: "Hello 音效 1"),
-        .init(value: "2", label: "Hello 音效 2"),
-        .init(value: "3", label: "解锁座垫"),
-        .init(value: "4", label: "截图"),
-        .init(value: "5", label: "TCS 设置"),
-        .init(value: "6", label: "ACC 车距调节"),
-        .init(value: "7", label: "切换信息组"),
-        .init(value: "8", label: "解锁座垫 (备用)"),
-        .init(value: "9", label: "车辆音效静音"),
-        .init(value: "10", label: "媒体音量静音"),
-        .init(value: "11", label: "动能回收设置"),
-        .init(value: "12", label: "BSD 灵敏度"),
-        .init(value: "13", label: "FCW 预警灵敏度"),
-        .init(value: "14", label: "RCW 预警灵敏度"),
-        .init(value: "15", label: "导航"),
-        .init(value: "16", label: "录屏"),
-        .init(value: "17", label: "极速限制"),
-        .init(value: "18", label: "熄屏"),
-        .init(value: "19", label: "陡坡缓降强度"),
-        .init(value: "20", label: "媒体音量调节"),
-        .init(value: "21", label: "切换曲目"),
-        .init(value: "28", label: "音乐播放/暂停"),
-    ]
 
     static let buttonActionsGen3: [VehicleSettingOption] = [
         .init(value: "0", label: "无操作"),
@@ -642,13 +617,11 @@ struct VehicleSettingGroup: Identifiable, Sendable {
         .init(value: "19", label: "陡坡缓降设置"),
     ]
 
+    /// 极核 AE3 Pro 专属参数目录（仅保留 AE3 Pro 原厂支持及可改装适配的功能，移除非 AE3 Pro 车型专属项）
     static func catalog(inductiveGen: Int = 3, chargePowerOptions: [ChargePowerOptionItem] = []) -> [VehicleSettingGroup] {
-        let powerOpts: [VehicleSettingOption] = (chargePowerOptions.isEmpty
-            ? ChargePowerOptionItem.defaultOptions
-            : chargePowerOptions).map { opt in
-            VehicleSettingOption(value: "\(opt.watts)", label: opt.watts == 1900 ? "无限制 (1900W)" : "\(opt.watts) W")
-        }
-        let btnOpts = inductiveGen == 3 ? buttonActionsGen3 : buttonActionsLegacy
+        _ = inductiveGen
+        _ = chargePowerOptions
+        let btnOpts = buttonActionsGen3
 
         return [
             VehicleSettingGroup(title: "解锁与便捷骑行", items: [
@@ -667,10 +640,6 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                 VehicleSettingItem(
                     key: "easyReadyGo", title: "便捷骑行 (Easy Ride)", subtitle: "自动开启高效起步与动能联动", icon: "figure.outdoor.cycle",
                     cmd: "63", kind: .toggle, readKeys: ["easyReadyGo"], capabilityCodes: ["EASY_RIDE", "QUICK_RIDE"], endpoint: .easyReadyGo
-                ),
-                VehicleSettingItem(
-                    key: "easyReadyGoV2", title: "快速骑行独立开关", subtitle: "独立控制仪表快捷上电通道 (38)", icon: "bolt.circle",
-                    cmd: "38", kind: .toggle, readKeys: ["easyReadyGo"], capabilityCodes: ["EASY_RIDE", "QUICK_RIDE"]
                 ),
                 VehicleSettingItem(
                     key: "cushionSensor", title: "座垫落座感应", subtitle: "落座后方允许挂挡骑行", icon: "chair.lounge.fill",
@@ -699,7 +668,7 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                     ]), readKeys: ["kineticEnergyRecovery"], capabilityCodes: ["KINETIC_ENERGY_RECOVERY"]
                 ),
                 VehicleSettingItem(
-                    key: "maximumSpeed", title: "最高车速限制", subtitle: "限速保护开关与限速档位 (71+69)", icon: "speedometer",
+                    key: "maximumSpeed", title: "最高车速限制", subtitle: "限速保护开关与限速档位", icon: "speedometer",
                     cmd: "71", kind: .select([
                         .init(value: "0", label: "关闭限速"),
                         .init(value: "10", label: "10 km/h"),
@@ -709,7 +678,7 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                     ]), readKeys: ["maximumSpeedLimit", "maximumSpeed"], gateKey: "maximumSpeed", capabilityCodes: ["MAXIMUM_SPEED"], endpoint: .maxSpeedPair
                 ),
                 VehicleSettingItem(
-                    key: "cruiseControlHold", title: "定速巡航保持", subtitle: "长按巡航键保持当前车速巡航", icon: "gauge.with.dots.needle.67percent",
+                    key: "cruiseControlHold", title: "定速巡航保持", subtitle: "按巡航键保持当前车速巡航", icon: "gauge.with.dots.needle.67percent",
                     cmd: "64", kind: .toggle, readKeys: ["cruiseControlHold"], capabilityCodes: ["CRUISE_CONTROL_HOLD"]
                 ),
                 VehicleSettingItem(
@@ -717,38 +686,8 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                     cmd: "51", kind: .toggle, readKeys: ["automaticParking", "slopeParking"], capabilityCodes: ["AUTOMATIC_PARKING_GO"]
                 ),
                 VehicleSettingItem(
-                    key: "steepSlopeDescent", title: "陡坡缓降辅助", subtitle: "下陡坡自动限速控车 (109)", icon: "arrow.down.right.circle",
+                    key: "steepSlopeDescent", title: "陡坡缓降辅助", subtitle: "下陡坡自动限速控车", icon: "arrow.down.right.circle",
                     cmd: "109", kind: .toggle, readKeys: ["steepSlopeDescent"], capabilityCodes: ["STEEP_SLOPE_DESCENT"]
-                ),
-                VehicleSettingItem(
-                    key: "nitro", title: "NITRO 氮气加速模式", subtitle: "短时爆发最高功率输出 (161)", icon: "flame.fill",
-                    cmd: "161", kind: .toggle, readKeys: ["nitro"], capabilityCodes: ["NITRO"]
-                ),
-            ]),
-            VehicleSettingGroup(title: "辅助驾驶与预警", items: [
-                VehicleSettingItem(
-                    key: "radarBsd", title: "BSD 盲区监测雷达", subtitle: "侧后方来车盲区雷达预警", icon: "sensor.tag.radiowaves.forward",
-                    cmd: "81", kind: .select([
-                        .init(value: "0", label: "关闭"),
-                        .init(value: "1", label: "标准"),
-                        .init(value: "2", label: "灵敏"),
-                    ]), readKeys: ["radarBsd"], capabilityCodes: ["RADAR_BLIND_MONITOR"]
-                ),
-                VehicleSettingItem(
-                    key: "radarRcw", title: "RCW 后向碰撞预警", subtitle: "后方快速逼近车辆警示", icon: "exclamationmark.triangle",
-                    cmd: "82", kind: .select([
-                        .init(value: "0", label: "关闭"),
-                        .init(value: "1", label: "标准"),
-                        .init(value: "2", label: "灵敏"),
-                    ]), readKeys: ["radarRcw"], capabilityCodes: ["RADAR_RCW", "RADAR_BLIND_MONITOR"]
-                ),
-                VehicleSettingItem(
-                    key: "laneAssist", title: "视觉辅助驾驶提示", subtitle: "车道偏离与视觉辅助告警", icon: "road.lanes",
-                    cmd: "180", kind: .toggle, readKeys: ["driverAssistSetting.laneAssist"], capabilityCodes: ["VISUAL_ASSIST_DRIVING"]
-                ),
-                VehicleSettingItem(
-                    key: "reverseImage", title: "倒车后视影像", subtitle: "切换倒车挡自动拉起后视画面", icon: "video.circle",
-                    cmd: "181", kind: .toggle, readKeys: ["driverAssistSetting.reverseImage"], capabilityCodes: ["REVERSE_IMAGING"]
                 ),
             ]),
             VehicleSettingGroup(title: "仪表显示与按键", items: [
@@ -774,11 +713,11 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                     ]), readKeys: ["timeFormat"], capabilityCodes: ["INSTRUMENT_SETTING", "TIME_FORMAT"]
                 ),
                 VehicleSettingItem(
-                    key: "customButtonSingle", title: "自定义快捷键功能", subtitle: "车把自定义单键短按/长按动作 (142)", icon: "command.square",
-                    cmd: "142", kind: .select(btnOpts), readKeys: ["customButtonSingle"], capabilityCodes: ["CUSTOM_KEY_SET"]
+                    key: "customButtonSingle", title: "自定义快捷键功能", subtitle: "车把自定义键快捷触发动作", icon: "command.square",
+                    cmd: "142", kind: .select(btnOpts), readKeys: ["customButtonSingle"], capabilityCodes: ["CUSTOM_KEY_SET"], requiresExplicitSupport: true
                 ),
             ]),
-            VehicleSettingGroup(title: "电池与充电管理", items: [
+            VehicleSettingGroup(title: "电池与低电提醒", items: [
                 VehicleSettingItem(
                     key: "precisionEndurance", title: "精准续航模式", subtitle: "由车机动态修正剩余续航", icon: "leaf.arrow.circlepath",
                     cmd: "55", version: "", kind: .toggle, readKeys: ["precisionEndurance"], capabilityCodes: ["PRECISION_ENDURANCE"]
@@ -788,11 +727,7 @@ struct VehicleSettingGroup: Identifiable, Sendable {
                     cmd: "72", version: "", kind: .toggle, readKeys: ["extendedRange"], capabilityCodes: ["LOW_BATTERY_LONG_RANGE", "EXTENDED_RANGE"]
                 ),
                 VehicleSettingItem(
-                    key: "chargePower", title: "充电功率限制", subtitle: "按车辆支持档位调节交流充电功率 (45)", icon: "bolt.fill",
-                    cmd: "45", version: "", kind: .select(powerOpts), readKeys: ["chargingPower"], capabilityCodes: ["CHARGING_POWER_AE8", "CHARGING_POWER_STANDARD", "BATTERY_INFO_AND_SETTINGS"], endpoint: .chargePower
-                ),
-                VehicleSettingItem(
-                    key: "lowPower", title: "低电量告警阈值", subtitle: "电量低于该百分比时推送提醒", icon: "battery.25",
+                    key: "lowPower", title: "低电量告警阈值", subtitle: "电量低于该百分比时提醒并灵动岛标红", icon: "battery.25",
                     cmd: "", kind: .slider(min: 10, max: 50, step: 5, unit: "%"), readKeys: ["lowPower"], capabilityCodes: ["LOW_BATTERY_WARN"], endpoint: .lowPower
                 ),
                 VehicleSettingItem(

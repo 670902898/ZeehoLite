@@ -5,7 +5,7 @@ import Foundation
 /// by probing the default group, Info.plist overrides, ALTAppGroups, embedded.mobileprovision entitlements,
 /// and bundle-derived candidates while strictly rejecting the legacy dashboard container.
 public enum AppGroup {
-    public static let defaultIdentifier = "group.io.github.lswlc33.zeehocoui.ios"
+    public static let defaultIdentifier = "group.io.github.Tam.zeehocoui.ios"
     private static let legacyPrefix = "group.io.github.lswlc33." + "dashboard"
 
     public struct ResolutionResult: Equatable, Sendable {

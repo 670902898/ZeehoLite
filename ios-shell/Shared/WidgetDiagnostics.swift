@@ -37,7 +37,7 @@ public enum WidgetDiagnostics {
     private static let directoryName = "WidgetDiagnostics-v1"
     private static let maxBytes = 2048
     private static let maxHistoryBytes = 64 * 1024
-    private static let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.widget-diagnostics", qos: .utility)
+    private static let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.widget-diagnostics", qos: .utility)
     private static let maxAgeSeconds: TimeInterval = 24 * 60 * 60
 
     public static func record(_ phase: Phase, snapshot: SystemSnapshot? = nil,
