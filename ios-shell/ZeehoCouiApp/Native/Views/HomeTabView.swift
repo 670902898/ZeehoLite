@@ -166,15 +166,16 @@ struct HomeTabView: View {
     // MARK: - 核心车况与 3D 展台大卡（将 BMS 高频指标拆到独立子视图，确保 3D 展台与地图零重绘）
 
     private func heroVehicleCard(_ vehicle: Vehicle) -> some View {
-        VStack(spacing: 8) {
-            HomeHeroStatusPillsView(vehicle: vehicle)
+        let seatVisuallyOpen = appState.isSeatVisuallyOpen(for: vehicle)
+        return VStack(spacing: 8) {
+            HomeHeroStatusPillsView(vehicle: vehicle, seatVisuallyOpen: seatVisuallyOpen)
 
-            // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，座垫实时联动 55° 开合，切离自动暂停省电）
+            // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，远程开座垫与实车座垫状态实时联动 55° 开合，切离自动暂停省电）
             VehicleHeroStageView(
                 vehicle: vehicle,
                 preference: appState.artworkPreference(for: vehicle.vinNo),
                 isSpinActive: isTabActive && path.isEmpty,
-                seatOpen: vehicle.isSeatClosed == false,
+                seatOpen: seatVisuallyOpen,
                 reuseScope: "hero"
             )
             .frame(height: 164)
@@ -656,6 +657,7 @@ private final class SingleShotLocationHelper: NSObject, ObservableObject, CLLoca
 
 private struct HomeHeroStatusPillsView: View {
     let vehicle: Vehicle
+    let seatVisuallyOpen: Bool
     @ObservedObject private var bmsManager = ExternalBmsManager.shared
 
     var body: some View {
@@ -666,7 +668,9 @@ private struct HomeHeroStatusPillsView: View {
             pill(vehicle.isOnline ? "在线" : "离线", tint: vehicle.isOnline ? .green : .secondary)
             pill(isCharging ? "充电中" : "未充电", tint: isCharging ? .green : .secondary)
             Spacer()
-            if let seatClosed = vehicle.isSeatClosed {
+            if seatVisuallyOpen {
+                pill("座垫未锁", tint: .red)
+            } else if let seatClosed = vehicle.isSeatClosed {
                 pill(seatClosed ? "座垫已锁" : "座垫未锁", tint: seatClosed ? .green : .red)
             }
             pill(vehicle.isLocked ? "已关锁" : "未关锁", tint: vehicle.isLocked ? .green : .red)

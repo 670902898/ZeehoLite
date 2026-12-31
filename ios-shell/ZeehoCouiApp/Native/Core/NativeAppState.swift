@@ -217,6 +217,9 @@ final class NativeAppState: ObservableObject {
     @Published var toastMessage: String?
     @Published var errorBanner: String?
     @Published var pendingWidgetCommand: String?
+    /// 远程「开座垫」指令送达后的 3D 车模座垫展开即时保持窗口（按 VIN 记录，确保 4G 状态未回传前 3D 座垫立即呈现 55° 展开动作）
+    @Published private(set) var remoteSeatOpenHoldUntilByVin: [String: Date] = [:]
+    private var seatHoldClearTasks: [String: Task<Void, Never>] = [:]
 
     /// Tab 导航状态
     @Published var activeTabIndex: Int = 0
@@ -878,6 +881,16 @@ final class NativeAppState: ObservableObject {
         if !modes.isEmpty { drivingModes = modes }
     }
 
+    /// 综合实车座垫状态与远程「开座垫」即时触发窗口，驱动首页 3D 车模 55° 座垫开合动画与状态胶囊
+    func isSeatVisuallyOpen(for vehicle: Vehicle) -> Bool {
+        if vehicle.isSeatClosed == false { return true }
+        let key = vehicle.vinNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let until = remoteSeatOpenHoldUntilByVin[key], until > Date() {
+            return true
+        }
+        return false
+    }
+
     func executeRemoteControl(_ action: ZeehoCloudClient.RemoteControlAction) async {
         guard let vehicle = selectedVehicle,
               let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
@@ -886,10 +899,55 @@ final class NativeAppState: ObservableObject {
         do {
             let msg = try await ZeehoCloudClient.shared.sendRemoteControl(vin: vehicle.vinNo, action: action, token: ownerAcc.token, userId: ownerAcc.userId)
             showToast(msg)
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            applyOptimisticControlFeedback(action: action, vin: vehicle.vinNo)
+            synchronizeWidgetsAndLiveActivity()
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             await refreshCurrentVehicleDetail(silent: true)
         } catch {
             showToast(error.localizedDescription)
+        }
+    }
+
+    /// 远程控车指令确认送达后立即更新本地视觉状态（开座垫立即触发首页 3D 车模 55° 展开动作并平滑保持 10 秒，随后与实车传感器自动同步）
+    private func applyOptimisticControlFeedback(action: ZeehoCloudClient.RemoteControlAction, vin: String) {
+        let vinKey = vin.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch action {
+        case .openSeat:
+            let holdDuration: TimeInterval = 10.0
+            remoteSeatOpenHoldUntilByVin[vinKey] = Date().addingTimeInterval(holdDuration)
+            if var cur = selectedVehicle, cur.vinNo.caseInsensitiveCompare(vin) == .orderedSame {
+                cur.isSeatClosed = false
+                selectedVehicle = cur
+            }
+            if let idx = vehicles.firstIndex(where: { $0.vinNo.caseInsensitiveCompare(vin) == .orderedSame }) {
+                vehicles[idx].isSeatClosed = false
+            }
+            seatHoldClearTasks[vinKey]?.cancel()
+            seatHoldClearTasks[vinKey] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(holdDuration * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.remoteSeatOpenHoldUntilByVin.removeValue(forKey: vinKey)
+                self.seatHoldClearTasks.removeValue(forKey: vinKey)
+                await self.refreshCurrentVehicleDetail(silent: true)
+            }
+        case .unlock:
+            if var cur = selectedVehicle, cur.vinNo.caseInsensitiveCompare(vin) == .orderedSame {
+                cur.isLocked = false
+                selectedVehicle = cur
+            }
+            if let idx = vehicles.firstIndex(where: { $0.vinNo.caseInsensitiveCompare(vin) == .orderedSame }) {
+                vehicles[idx].isLocked = false
+            }
+        case .lock:
+            if var cur = selectedVehicle, cur.vinNo.caseInsensitiveCompare(vin) == .orderedSame {
+                cur.isLocked = true
+                selectedVehicle = cur
+            }
+            if let idx = vehicles.firstIndex(where: { $0.vinNo.caseInsensitiveCompare(vin) == .orderedSame }) {
+                vehicles[idx].isLocked = true
+            }
+        case .findFlash, .findHorn:
+            break
         }
     }
 

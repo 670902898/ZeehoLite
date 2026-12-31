@@ -1580,7 +1580,7 @@ struct VehicleArtworkSettingsView: View {
             if let v = appState.selectedVehicle {
                 hasLoadedDraft = false
                 draft = appState.artworkPreference(for: v.vinNo)
-                previewSeatOpen = (v.isSeatClosed == false)
+                previewSeatOpen = appState.isSeatVisuallyOpen(for: v)
                 // 自动清理历史遗留的非 AE3 Pro 预设 ID
                 if !draft.custom3dUrlOrPreset.isEmpty && draft.custom3dUrlOrPreset != Vehicle3DAssetManager.ae3ProOfficialEntry.id {
                     draft.custom3dUrlOrPreset = Vehicle3DAssetManager.ae3ProOfficialEntry.id
