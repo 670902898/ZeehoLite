@@ -20,6 +20,8 @@ enum BikeFrameCodec {
         static let telemetryStart: UInt8 = 0x7C
         static let pairStatusQuery: UInt8 = 0x7F
         static let customAudioChunk: UInt8 = 0x13
+        static let bleRssiResult: UInt8 = 0x18
+        static let mmiRssiResult: UInt8 = 0x19
 
         static let customAudioAck: UInt8 = 0x93
         static let defaultAck: UInt8 = 0xF2
@@ -348,6 +350,13 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     @Published private(set) var isConnected = false
     @Published private(set) var isAuthenticated = false
     @Published private(set) var connectedName: String?
+    @Published private(set) var isBluetoothKeyConnected = false
+    @Published private(set) var bluetoothKeyConnectedName: String?
+    @Published private(set) var isCalibratingDistance = false
+    @Published private(set) var calibrationLiveRssi: Int?
+    @Published private(set) var calibrationBle1Rssi: Int?
+    @Published private(set) var calibrationBle2Rssi: Int?
+    @Published private(set) var calibrationSamplesCount: Int = 0
     @Published private(set) var statusMessage: String = "未连接车机蓝牙"
     @Published private(set) var telemetry = BikeFrameCodec.TelemetryReading()
     @Published private(set) var pairingProgress = InductivePairingProgress()
@@ -413,6 +422,9 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     private var readContinuation: CheckedContinuation<(Data?, String), Never>?
     private var pendingNotifyCharUUID: CBUUID?
     private var notifyContinuation: CheckedContinuation<(Bool, String), Never>?
+    private var rssiReadContinuation: CheckedContinuation<Int?, Never>?
+    private var lastMonitoredVehicle: Vehicle?
+    private var calibrationCollector: [(role: Int, rssi: Int)] = []
     private var activeAesKey: String = ""
     private var scanVehicleHintMac1: String = ""
     private var scanVehicleHintMac2: String = ""
@@ -443,6 +455,249 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         if central == nil {
             central = CBCentralManager(delegate: self, queue: .main)
         }
+    }
+
+    struct DistanceCalibrationRecord: Codable, Equatable {
+        let vin: String
+        let avgRssi: Int
+        let ble1Rssi: Int?
+        let ble2Rssi: Int?
+        let estimatedMeters: Double
+        let calibratedAt: Date
+    }
+
+    static func loadCalibrationRecord(for vin: String) -> DistanceCalibrationRecord? {
+        guard !vin.isEmpty,
+              let data = UserDefaults.standard.data(forKey: "zeehocoui.inductive.distance_calib.v1.\(vin)"),
+              let rec = try? JSONDecoder().decode(DistanceCalibrationRecord.self, from: data) else {
+            return nil
+        }
+        return rec
+    }
+
+    static func saveCalibrationRecord(_ record: DistanceCalibrationRecord) {
+        if let data = try? JSONEncoder().encode(record) {
+            UserDefaults.standard.set(data, forKey: "zeehocoui.inductive.distance_calib.v1.\(record.vin)")
+        }
+    }
+
+    static func estimateDistanceMeters(fromRssi rssi: Int) -> Double {
+        // 典型蓝牙 1 米基准约 -55 dBm，环境路径损耗指数约 2.4
+        let ratio = (-55.0 - Double(rssi)) / (10.0 * 2.4)
+        let meters = pow(10.0, ratio)
+        return min(15.0, max(0.3, (meters * 10.0).rounded() / 10.0))
+    }
+
+    /// 零功耗实时检测当前车辆蓝牙钥匙连接状态（同时覆盖 App 内 GATT 连接与 iOS 系统级 HID 蓝牙钥匙连接）
+    func refreshBluetoothKeyConnectionStatus(vehicle: Vehicle? = nil, allowCreateCentral: Bool = false) {
+        if let vehicle {
+            lastMonitoredVehicle = vehicle
+        }
+        let target = vehicle ?? lastMonitoredVehicle
+
+        if isConnected {
+            isBluetoothKeyConnected = true
+            bluetoothKeyConnectedName = connectedName ?? "蓝牙钥匙"
+            return
+        }
+
+        if central == nil {
+            guard allowCreateCentral || CBManager.authorization == .allowedAlways else {
+                isBluetoothKeyConnected = false
+                bluetoothKeyConnectedName = nil
+                return
+            }
+            ensureCentral()
+        }
+
+        guard let central, central.state == .poweredOn else {
+            isBluetoothKeyConnected = false
+            bluetoothKeyConnectedName = nil
+            return
+        }
+
+        let ble1Mac = target?.bluetoothMac ?? ""
+        let ble2Mac = target?.hmiBluetoothMac ?? ""
+        let vin = target?.vinNo ?? ""
+        let vinSuffix = String(vin.suffix(6)).uppercased()
+
+        let sysConnected = central.retrieveConnectedPeripherals(withServices: [
+            Self.ble1ServiceUUID, Self.ble2ServiceUUID, Self.hidServiceUUID
+        ])
+        for p in sysConnected {
+            let name = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let upper = name.uppercased()
+            // 排除外接第三方蓝牙 BMS 保护板，避免误判为车机蓝牙钥匙
+            if upper.hasPrefix("ANT") || upper.hasPrefix("JK") || upper.hasPrefix("JBD") || upper.contains("XIAOXIANG") {
+                continue
+            }
+            let role = classifyRole(
+                name: name,
+                serviceUuids: [Self.hidServiceUUID],
+                mfgData: Data(),
+                ble1Mac: ble1Mac,
+                ble2Mac: ble2Mac,
+                vin: vin
+            )
+            let matched = role > 0
+                || upper.contains("ZEEHO")
+                || upper.contains("CFMOTO")
+                || (!vinSuffix.isEmpty && vinSuffix.count == 6 && upper.contains(vinSuffix))
+            if matched {
+                isBluetoothKeyConnected = true
+                bluetoothKeyConnectedName = name.isEmpty ? "蓝牙钥匙" : name
+                return
+            }
+        }
+
+        isBluetoothKeyConnected = false
+        bluetoothKeyConnectedName = nil
+    }
+
+    private func connectTransientForRssi(_ peripheral: CBPeripheral, timeoutSeconds: Double = 2.5) async -> Bool {
+        guard let central else { return false }
+        if peripheral.state == .connected { return true }
+        return await withCheckedContinuation { cont in
+            self.connectContinuation = cont
+            peripheral.delegate = self
+            central.connect(peripheral, options: nil)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                if let pending = self?.connectContinuation {
+                    self?.connectContinuation = nil
+                    pending.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    private func readPeripheralRssiOnce(_ peripheral: CBPeripheral, timeoutSeconds: Double = 1.2) async -> Int? {
+        guard peripheral.state == .connected else { return nil }
+        return await withCheckedContinuation { cont in
+            self.rssiReadContinuation = cont
+            peripheral.delegate = self
+            peripheral.readRSSI()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                if let pending = self?.rssiReadContinuation {
+                    self?.rssiReadContinuation = nil
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// 现场标定蓝牙解锁距离：采集当前站位下的实时 BLE1/BLE2 RSSI 样本（同时兼容已连接 readRSSI、车机 0x18 RSSI 帧及广播扫描）
+    func measureLiveRssiForCalibration(vehicle: Vehicle) async -> (avgRssi: Int?, ble1Rssi: Int?, ble2Rssi: Int?, samples: Int, detail: String) {
+        ensureCentral()
+        if central?.state == .unknown {
+            for _ in 0..<20 {
+                if central?.state != .unknown { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard let central, central.state == .poweredOn else {
+            return (nil, nil, nil, 0, "系统蓝牙未开启或未授权，请先开启蓝牙后重试")
+        }
+
+        scanVehicleHintMac1 = vehicle.bluetoothMac ?? ""
+        scanVehicleHintMac2 = vehicle.hmiBluetoothMac ?? ""
+        scanVehicleHintVin = vehicle.vinNo
+
+        isCalibratingDistance = true
+        calibrationCollector.removeAll()
+        calibrationLiveRssi = nil
+        calibrationBle1Rssi = nil
+        calibrationBle2Rssi = nil
+        calibrationSamplesCount = 0
+
+        defer {
+            central.stopScan()
+            isCalibratingDistance = false
+        }
+
+        // 启动实时广播 RSSI 采样（允许重复上报以获得连续实时信号）
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+
+        var transientPeripheral: CBPeripheral?
+        var readTarget: CBPeripheral? = (activePeripheral?.state == .connected) ? activePeripheral : nil
+
+        if readTarget == nil {
+            let sysConnected = central.retrieveConnectedPeripherals(withServices: [
+                Self.ble1ServiceUUID, Self.ble2ServiceUUID, Self.hidServiceUUID
+            ])
+            let vinSuffix = String(vehicle.vinNo.suffix(6)).uppercased()
+            if let matched = sysConnected.first(where: { p in
+                let upper = (p.name ?? "").uppercased()
+                if upper.hasPrefix("ANT") || upper.hasPrefix("JK") || upper.hasPrefix("JBD") { return false }
+                let role = classifyRole(
+                    name: p.name ?? "",
+                    serviceUuids: [Self.hidServiceUUID],
+                    mfgData: Data(),
+                    ble1Mac: scanVehicleHintMac1,
+                    ble2Mac: scanVehicleHintMac2,
+                    vin: scanVehicleHintVin
+                )
+                return role > 0 || upper.contains("ZEEHO") || upper.contains("CFMOTO") || (!vinSuffix.isEmpty && upper.contains(vinSuffix))
+            }) {
+                // 系统已连 HID 外设：建立短暂 App 层连接以读取精确实时 RSSI
+                let connected = await connectTransientForRssi(matched, timeoutSeconds: 2.5)
+                if connected {
+                    readTarget = matched
+                    transientPeripheral = matched
+                }
+            }
+        }
+
+        for _ in 0..<7 {
+            if let target = readTarget, let val = await readPeripheralRssiOnce(target, timeoutSeconds: 0.9) {
+                let role = classifyRole(
+                    name: target.name ?? "",
+                    serviceUuids: [],
+                    mfgData: Data(),
+                    ble1Mac: scanVehicleHintMac1,
+                    ble2Mac: scanVehicleHintMac2,
+                    vin: scanVehicleHintVin
+                )
+                recordCalibrationSample(role: role == 0 ? 1 : role, rssi: val)
+            }
+            try? await Task.sleep(nanoseconds: 420_000_000)
+        }
+
+        if let transient = transientPeripheral, transient.identifier != activePeripheral?.identifier {
+            central.cancelPeripheralConnection(transient)
+        }
+        refreshBluetoothKeyConnectionStatus(vehicle: vehicle)
+
+        guard !calibrationCollector.isEmpty else {
+            return (nil, nil, nil, 0, "未检测到车辆蓝牙信号，请确认车辆未断电且手机蓝牙已连接车机后站在目标位置重试")
+        }
+
+        func medianInt(_ arr: [Int]) -> Int? {
+            guard !arr.isEmpty else { return nil }
+            let sorted = arr.sorted()
+            return sorted[sorted.count / 2]
+        }
+
+        let allVals = calibrationCollector.map(\.rssi)
+        let b1Vals = calibrationCollector.filter { $0.role == 1 }.map(\.rssi)
+        let b2Vals = calibrationCollector.filter { $0.role == 2 }.map(\.rssi)
+        let avg = medianInt(allVals)
+        let b1 = medianInt(b1Vals)
+        let b2 = medianInt(b2Vals)
+        let meters = avg.map { Self.estimateDistanceMeters(fromRssi: $0) } ?? 0
+        let msg = "标定采样完成（共 \(allVals.count) 组样本，中位信号 \(avg ?? -70) dBm，约 \(String(format: "%.1f", meters)) 米）"
+        DiagnosticsStore.log("BLE3", msg, level: .ok)
+        return (avg, b1, b2, allVals.count, msg)
+    }
+
+    private func recordCalibrationSample(role: Int, rssi: Int) {
+        guard rssi < 0 && rssi > -115 else { return }
+        calibrationCollector.append((role: role, rssi: rssi))
+        calibrationLiveRssi = rssi
+        if role == 1 { calibrationBle1Rssi = rssi }
+        else if role == 2 { calibrationBle2Rssi = rssi }
+        calibrationSamplesCount = calibrationCollector.count
     }
 
     // MARK: - 扫描与候选分级
@@ -1387,6 +1642,7 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         if let f = frameContinuation { awaitedCommand = nil; frameContinuation = nil; f.resume(returning: nil) }
         if let r = readContinuation { pendingReadCharUUID = nil; readContinuation = nil; r.resume(returning: (nil, "disconnected")) }
         if let n = notifyContinuation { pendingNotifyCharUUID = nil; notifyContinuation = nil; n.resume(returning: (false, "disconnected")) }
+        if let rr = rssiReadContinuation { rssiReadContinuation = nil; rr.resume(returning: nil) }
     }
 
     private func updateGpsTrackingState(forceActive: Bool = false) {
@@ -1416,7 +1672,11 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
             if central.state != .poweredOn {
                 self.isScanning = false
                 self.isConnected = false
+                self.isBluetoothKeyConnected = false
+                self.bluetoothKeyConnectedName = nil
                 self.resumeAllContinuationsOnAbort()
+            } else {
+                self.refreshBluetoothKeyConnectionStatus()
             }
         }
     }
@@ -1468,6 +1728,9 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
                 self.candidates.append(item)
             }
             self.candidates.sort { $0.rssi > $1.rssi }
+            if self.isCalibratingDistance {
+                self.recordCalibrationSample(role: role == 0 ? 1 : role, rssi: rssiVal)
+            }
         }
     }
 
@@ -1475,6 +1738,8 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.isConnected = true
             self.connectedName = peripheral.name ?? "ZEEHO"
+            self.isBluetoothKeyConnected = true
+            self.bluetoothKeyConnectedName = self.connectedName
             if let cont = self.connectContinuation {
                 self.connectContinuation = nil
                 cont.resume(returning: true)
@@ -1486,6 +1751,7 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.isConnected = false
             self.resumeAllContinuationsOnAbort()
+            self.refreshBluetoothKeyConnectionStatus()
         }
     }
 
@@ -1498,6 +1764,7 @@ extension ZeehoBleVehicleManager: CBCentralManagerDelegate {
                 self.connectedName = nil
                 self.resumeAllContinuationsOnAbort()
             }
+            self.refreshBluetoothKeyConnectionStatus()
         }
     }
 }
@@ -1606,11 +1873,33 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
                 if frame.command == BikeFrameCodec.Cmd.periodicTelemetry || frame.command == BikeFrameCodec.Cmd.dashTelemetry {
                     self.telemetry = BikeFrameCodec.parseTelemetry(frame: frame, existing: self.telemetry)
                 }
+                if frame.command == BikeFrameCodec.Cmd.bleRssiResult && self.isCalibratingDistance {
+                    let fields = BikeFrameCodec.decodeFields(frame.payload)
+                    for field in fields where field.wireType == 0 {
+                        let signed = Int(Int32(bitPattern: UInt32(truncatingIfNeeded: field.varint)))
+                        let normalized = signed > 0 ? -signed : signed
+                        if field.number == 1 {
+                            self.recordCalibrationSample(role: 1, rssi: normalized)
+                        } else if field.number == 2 {
+                            self.recordCalibrationSample(role: 2, rssi: normalized)
+                        }
+                    }
+                }
                 if let expected = self.awaitedCommand, frame.command == expected, let cont = self.frameContinuation {
                     self.awaitedCommand = nil
                     self.frameContinuation = nil
                     cont.resume(returning: frame)
                 }
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        let val: Int? = (error == nil && RSSI.intValue != 127) ? RSSI.intValue : nil
+        Task { @MainActor in
+            if let cont = self.rssiReadContinuation {
+                self.rssiReadContinuation = nil
+                cont.resume(returning: val)
             }
         }
     }

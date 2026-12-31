@@ -2117,6 +2117,29 @@ struct InductiveUnlock3WizardView: View {
                         .foregroundStyle(.white)
                     }
                     .disabled(prog.isRunning || appState.selectedVehicle == nil)
+
+                    NavigationLink(value: NativeRoute.inductiveDistance) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.headline)
+                                .foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("解锁距离调节与自定义标定")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                Text("支持自定义现场标定 / 更近 / 默认 / 更远")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(12)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -2306,6 +2329,600 @@ private final class AutoSizingHostView: UIView {
         super.layoutSubviews()
         ensureAttached()
         child.frame = bounds
+    }
+}
+
+// MARK: - 6. 蓝牙解锁距离调节与自定义现场标定页
+
+struct InductiveDistanceSettingsView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
+
+    private struct StopSpec: Equatable {
+        let index: Int
+        let wireValue: String
+        let title: String
+    }
+
+    private let stops: [StopSpec] = [
+        StopSpec(index: 0, wireValue: "0", title: "自定义"),
+        StopSpec(index: 1, wireValue: "1", title: "更近"),
+        StopSpec(index: 2, wireValue: "3", title: "默认"),
+        StopSpec(index: 3, wireValue: "5", title: "更远"),
+    ]
+
+    @State private var selectedIndex: Int = 2
+    @State private var dragFraction: CGFloat?
+    @State private var isWriting = false
+    @State private var showCalibration = false
+    @State private var savedRecord: ZeehoBleVehicleManager.DistanceCalibrationRecord?
+
+    private var currentWireValue: String {
+        JSONValue.string(appState.vehicleSettingsMap["inductiveDistance"]) ?? ""
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                // 顶部说明卡片
+                Text("蓝牙连接后，在设定的距离内可解锁车辆。如解锁慢或者解锁反应不灵敏，可适当调远解锁距离。")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.primary)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                // 解锁距离调节主卡片（4 档交互滑块 + 自定义入口）
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack {
+                        Text("解锁距离调节")
+                            .font(.headline)
+                        Spacer()
+                        if isWriting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(stops[selectedIndex].title)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.blue)
+                        }
+                    }
+
+                    distanceSliderControl
+                        .padding(.top, 8)
+
+                    Divider()
+
+                    Button {
+                        AppleHaptics.light()
+                        showCalibration = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.blue.opacity(0.14))
+                                    .frame(width: 44, height: 44)
+                                Image(systemName: "lock.fill")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.blue)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("解锁距离不精准？")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                HStack(spacing: 2) {
+                                    Text("建议")
+                                        .foregroundStyle(Color.secondary)
+                                    Text("自定义")
+                                        .foregroundStyle(.blue)
+                                        .fontWeight(.semibold)
+                                    Text("解锁距离，提升适配率")
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                .font(.caption)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(18)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                if let rec = savedRecord {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("最近自定义标定记录", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.blue)
+                            Spacer()
+                            Text(rec.calibratedAt, format: .dateTime.month().day().hour().minute())
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        HStack(spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("标定信号")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                Text("\(rec.avgRssi) dBm")
+                                    .font(.headline.monospacedDigit())
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("参考距离")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                Text(String(format: "约 %.1f 米", rec.estimatedMeters))
+                                    .font(.headline.monospacedDigit())
+                            }
+                            Spacer()
+                            Button("重新标定") {
+                                AppleHaptics.light()
+                                showCalibration = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
+        .navigationTitle("解锁距离调节")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            syncSelectionFromCloud()
+            reloadSavedRecord()
+            bleManager.refreshBluetoothKeyConnectionStatus(vehicle: appState.selectedVehicle)
+        }
+        .onChange(of: currentWireValue) { _, _ in
+            syncSelectionFromCloud()
+        }
+        .navigationDestination(isPresented: $showCalibration) {
+            CustomInductiveDistanceCalibrationView {
+                reloadSavedRecord()
+                syncSelectionFromCloud()
+            }
+        }
+    }
+
+    private var distanceSliderControl: some View {
+        let activeFraction: CGFloat = dragFraction ?? (CGFloat(selectedIndex) / 3.0)
+        return VStack(spacing: 14) {
+            // 顶部浮动状态文字（当前选中档位在滑块上方蓝色高亮）
+            GeometryReader { geo in
+                let usableW = max(1, geo.size.width - 44)
+                let centerX = 22 + usableW * activeFraction
+                let hoveredIdx = min(3, max(0, Int((activeFraction * 3.0).rounded())))
+                Text(stops[hoveredIdx].title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.blue)
+                    .position(x: min(max(30, centerX), geo.size.width - 30), y: 10)
+            }
+            .frame(height: 22)
+
+            // 轨道 + 刻度点 + 双向箭头圆角滑块
+            GeometryReader { geo in
+                let trackW = geo.size.width
+                let thumbW: CGFloat = 46
+                let usableW = max(1, trackW - thumbW)
+                let thumbX = usableW * activeFraction
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color(.tertiarySystemFill))
+                        .frame(height: 10)
+
+                    Capsule()
+                        .fill(Color.blue)
+                        .frame(width: max(thumbW * 0.5, thumbX + thumbW * 0.5), height: 10)
+
+                    // 4 个档位刻度小圆点
+                    ForEach(0..<4, id: \.self) { idx in
+                        let dotX = thumbW * 0.5 + usableW * (CGFloat(idx) / 3.0)
+                        Circle()
+                            .fill(idx <= selectedIndex ? Color.white.opacity(0.85) : Color.blue.opacity(0.45))
+                            .frame(width: 5, height: 5)
+                            .position(x: dotX, y: 16)
+                    }
+
+                    // 白色双向箭头滑块手柄
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(.systemBackground))
+                        .frame(width: thumbW, height: 32)
+                        .shadow(color: Color.black.opacity(0.16), radius: 5, x: 0, y: 2)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                        .overlay(
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrowtriangle.left.fill")
+                                Image(systemName: "arrowtriangle.right.fill")
+                            }
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Color.primary)
+                        )
+                        .offset(x: thumbX)
+                }
+                .frame(height: 32)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard !isWriting else { return }
+                            let raw = (value.location.x - thumbW * 0.5) / usableW
+                            dragFraction = min(1, max(0, raw))
+                        }
+                        .onEnded { value in
+                            guard !isWriting else { return }
+                            let raw = (value.location.x - thumbW * 0.5) / usableW
+                            let clamped = min(1, max(0, raw))
+                            let targetIdx = min(3, max(0, Int((clamped * 3.0).rounded())))
+                            dragFraction = nil
+                            handleSelectStop(targetIdx)
+                        }
+                )
+            }
+            .frame(height: 34)
+
+            // 底部 4 个档位点击标签
+            HStack {
+                ForEach(0..<4, id: \.self) { idx in
+                    Button {
+                        guard !isWriting else { return }
+                        handleSelectStop(idx)
+                    } label: {
+                        Text(stops[idx].title)
+                            .font(.subheadline.weight(selectedIndex == idx ? .semibold : .regular))
+                            .foregroundStyle(selectedIndex == idx ? Color.blue : Color.primary)
+                            .frame(maxWidth: .infinity, alignment: idx == 0 ? .leading : (idx == 3 ? .trailing : .center))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func syncSelectionFromCloud() {
+        let raw = currentWireValue
+        if let matched = stops.first(where: { $0.wireValue == raw }) {
+            selectedIndex = matched.index
+        }
+    }
+
+    private func reloadSavedRecord() {
+        if let vin = appState.selectedVehicle?.vinNo {
+            savedRecord = ZeehoBleVehicleManager.loadCalibrationRecord(for: vin)
+        }
+    }
+
+    private func handleSelectStop(_ targetIndex: Int) {
+        AppleHaptics.selection()
+        if targetIndex == 0 {
+            showCalibration = true
+            return
+        }
+        let target = stops[targetIndex]
+        let prevIdx = selectedIndex
+        selectedIndex = targetIndex
+        applyPresetDistance(wireValue: target.wireValue, label: target.title, fallbackIndex: prevIdx)
+    }
+
+    private func applyPresetDistance(wireValue: String, label: String, fallbackIndex: Int) {
+        guard let vehicle = appState.selectedVehicle,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? appState.activeAccount else {
+            selectedIndex = fallbackIndex
+            return
+        }
+        isWriting = true
+        let item = VehicleSettingItem(
+            key: "inductiveDistance",
+            title: "蓝牙感应距离",
+            subtitle: "",
+            icon: "dot.radiowaves.left.and.right",
+            cmd: "54",
+            kind: .toggle,
+            readKeys: ["inductiveDistance"]
+        )
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.updateVehicleSetting(
+                    vin: vehicle.vinNo,
+                    item: item,
+                    value: wireValue,
+                    beforeSettings: appState.vehicleSettingsMap,
+                    token: acc.token,
+                    userId: acc.userId
+                )
+                await appState.reloadVehicleSettings()
+                isWriting = false
+                AppleHaptics.success()
+                appState.showToast("解锁距离已切换为「\(label)」")
+            } catch {
+                isWriting = false
+                selectedIndex = fallbackIndex
+                AppleHaptics.error()
+                appState.showToast(error.localizedDescription)
+            }
+        }
+    }
+}
+
+struct CustomInductiveDistanceCalibrationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
+    let onCompleted: () -> Void
+
+    @State private var wavePulse = false
+    @State private var measuredAvgRssi: Int?
+    @State private var measuredBle1Rssi: Int?
+    @State private var measuredBle2Rssi: Int?
+    @State private var measuredSamples: Int = 0
+    @State private var statusHint: String = ""
+    @State private var isSubmitting = false
+
+    private var hasMeasured: Bool { measuredAvgRssi != nil }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 24) {
+                    // 顶部车辆与同心蓝牙感应波纹舞台
+                    ZStack {
+                        ForEach(0..<4, id: \.self) { idx in
+                            let baseSize = CGFloat(130 + idx * 54)
+                            Circle()
+                                .stroke(
+                                    Color.blue.opacity(bleManager.isCalibratingDistance ? (0.38 - Double(idx) * 0.08) : (0.18 - Double(idx) * 0.035)),
+                                    lineWidth: idx == 0 ? 2.0 : 1.4
+                                )
+                                .frame(width: baseSize, height: baseSize)
+                                .scaleEffect(bleManager.isCalibratingDistance && wavePulse ? 1.07 : 1.0)
+                                .animation(
+                                    bleManager.isCalibratingDistance
+                                        ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true).delay(Double(idx) * 0.16)
+                                        : .easeOut(duration: 0.25),
+                                    value: wavePulse
+                                )
+                        }
+
+                        Circle()
+                            .fill(Color.blue.opacity(0.08))
+                            .frame(width: 118, height: 118)
+
+                        AsyncImage(url: URL(string: VehicleArtworkRepository.ae3ProOfficial2DURL)) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 126, height: 96)
+                            default:
+                                Image(systemName: "scooter")
+                                    .font(.system(size: 52, weight: .semibold))
+                                    .foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                    .frame(height: 310)
+                    .padding(.top, 8)
+
+                    // 实时信号与标定读数胶囊
+                    if bleManager.isCalibratingDistance {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            if let rssi = bleManager.calibrationLiveRssi {
+                                Text("正在采样蓝牙信号：\(rssi) dBm（已采 \(bleManager.calibrationSamplesCount) 组）")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                            } else {
+                                Text("正在连接并采样 AE3 Pro 蓝牙信号…")
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.blue)
+                    } else if let avg = measuredAvgRssi {
+                        let meters = ZeehoBleVehicleManager.estimateDistanceMeters(fromRssi: avg)
+                        VStack(spacing: 4) {
+                            Label("已标定位置：\(avg) dBm（约 \(String(format: "%.1f", meters)) 米）", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.green)
+                            Text("采集样本 \(measuredSamples) 组 · BLE1 \(measuredBle1Rssi.map { "\($0) dBm" } ?? "--") · BLE2 \(measuredBle2Rssi.map { "\($0) dBm" } ?? "--")")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    } else if !statusHint.isEmpty {
+                        Text(statusHint)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 20)
+                    }
+
+                    // 两步引导文案（1:1 对齐交互流程）
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("1.")
+                                .font(.title3.bold())
+                                .foregroundStyle(hasMeasured ? Color.secondary : Color.primary)
+                            Text("请站定理想的解锁位置\n点击开始标定")
+                                .font(.title3.weight(hasMeasured ? .regular : .semibold))
+                                .foregroundStyle(hasMeasured ? Color.secondary : Color.primary)
+                                .lineSpacing(4)
+                        }
+
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("2.")
+                                .font(.title3.bold())
+                                .foregroundStyle(hasMeasured ? Color.primary : Color.secondary)
+                            Text("点击确定，完成自定义设置")
+                                .font(.title3.weight(hasMeasured ? .semibold : .regular))
+                                .foregroundStyle(hasMeasured ? Color.primary : Color.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 6)
+                }
+                .padding(.bottom, 24)
+            }
+
+            // 底部主操作区
+            VStack(spacing: 10) {
+                if hasMeasured {
+                    Button {
+                        AppleHaptics.medium()
+                        commitCustomCalibration()
+                    } label: {
+                        HStack {
+                            if isSubmitting { ProgressView().tint(Color(.systemBackground)) }
+                            Text(isSubmitting ? "正在写入自定义解锁距离…" : "确定")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(Color.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(Color(.systemBackground))
+                    }
+                    .disabled(isSubmitting)
+
+                    Button("重新标定当前位置") {
+                        AppleHaptics.light()
+                        startCalibration()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.blue)
+                    .disabled(isSubmitting || bleManager.isCalibratingDistance)
+                } else {
+                    Button {
+                        AppleHaptics.medium()
+                        startCalibration()
+                    } label: {
+                        HStack {
+                            if bleManager.isCalibratingDistance { ProgressView().tint(Color(.systemBackground)) }
+                            Text(bleManager.isCalibratingDistance ? "正在标定…" : "开始标定")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(Color.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(Color(.systemBackground))
+                    }
+                    .disabled(bleManager.isCalibratingDistance || appState.selectedVehicle == nil)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 18)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("自定义解锁距离")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func startCalibration() {
+        guard let vehicle = appState.selectedVehicle else { return }
+        measuredAvgRssi = nil
+        measuredBle1Rssi = nil
+        measuredBle2Rssi = nil
+        measuredSamples = 0
+        statusHint = ""
+        wavePulse = true
+
+        Task {
+            let result = await bleManager.measureLiveRssiForCalibration(vehicle: vehicle)
+            wavePulse = false
+            if let avg = result.avgRssi {
+                measuredAvgRssi = avg
+                measuredBle1Rssi = result.ble1Rssi
+                measuredBle2Rssi = result.ble2Rssi
+                measuredSamples = result.samples
+                statusHint = result.detail
+                AppleHaptics.success()
+            } else {
+                statusHint = result.detail
+                AppleHaptics.warning()
+            }
+        }
+    }
+
+    private func commitCustomCalibration() {
+        guard let vehicle = appState.selectedVehicle,
+              let avg = measuredAvgRssi,
+              let acc = appState.accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? appState.activeAccount else {
+            return
+        }
+        isSubmitting = true
+        let record = ZeehoBleVehicleManager.DistanceCalibrationRecord(
+            vin: vehicle.vinNo,
+            avgRssi: avg,
+            ble1Rssi: measuredBle1Rssi,
+            ble2Rssi: measuredBle2Rssi,
+            estimatedMeters: ZeehoBleVehicleManager.estimateDistanceMeters(fromRssi: avg),
+            calibratedAt: Date()
+        )
+        ZeehoBleVehicleManager.saveCalibrationRecord(record)
+
+        let item = VehicleSettingItem(
+            key: "inductiveDistance",
+            title: "自定义解锁距离",
+            subtitle: "",
+            icon: "dot.radiowaves.left.and.right",
+            cmd: "54",
+            kind: .toggle,
+            readKeys: ["inductiveDistance"]
+        )
+        Task {
+            do {
+                try await ZeehoCloudClient.shared.updateVehicleSetting(
+                    vin: vehicle.vinNo,
+                    item: item,
+                    value: "0",
+                    beforeSettings: appState.vehicleSettingsMap,
+                    token: acc.token,
+                    userId: acc.userId
+                )
+                await appState.reloadVehicleSettings()
+                isSubmitting = false
+                AppleHaptics.success()
+                appState.showToast("自定义解锁距离标定已完成（\(avg) dBm）")
+                onCompleted()
+                dismiss()
+            } catch {
+                isSubmitting = false
+                // 若车辆当前已处于自定义档（0），云端可能无需重复写 0，保留本地标定记录并给出清晰提示
+                if JSONValue.string(appState.vehicleSettingsMap["inductiveDistance"]) == "0" {
+                    AppleHaptics.success()
+                    appState.showToast("已记录自定义标定信号（\(avg) dBm）")
+                    onCompleted()
+                    dismiss()
+                } else {
+                    AppleHaptics.warning()
+                    statusHint = "标定信号（\(avg) dBm）已保存，但云端切换自定义档返回：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 }
 

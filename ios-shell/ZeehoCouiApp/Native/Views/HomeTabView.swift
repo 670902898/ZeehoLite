@@ -126,6 +126,14 @@ struct HomeTabView: View {
 
             Spacer()
 
+            HomeBluetoothKeyStatusButton(
+                vehicle: appState.selectedVehicle,
+                isActive: isTabActive && path.isEmpty
+            ) {
+                AppleHaptics.light()
+                path.append(.inductiveUnlock3)
+            }
+
             Button {
                 path.append(.messages)
             } label: {
@@ -651,6 +659,83 @@ private final class SingleShotLocationHelper: NSObject, ObservableObject, CLLoca
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}
+
+// MARK: - 独立蓝牙钥匙连接状态圆钮（隔离 BLE 状态刷新，连上整体为蓝色，未连上保持原色）
+
+private struct BluetoothRuneShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let cx = rect.midX
+        let top = rect.minY + h * 0.08
+        let bot = rect.maxY - h * 0.08
+        let midY = rect.midY
+        let rightX = cx + w * 0.34
+        let leftX = cx - w * 0.32
+        let upperY = top + (midY - top) * 0.56
+        let lowerY = midY + (bot - midY) * 0.44
+
+        var p = Path()
+        p.move(to: CGPoint(x: leftX, y: upperY - h * 0.02))
+        p.addLine(to: CGPoint(x: rightX, y: lowerY))
+        p.addLine(to: CGPoint(x: cx, y: bot))
+        p.addLine(to: CGPoint(x: cx, y: top))
+        p.addLine(to: CGPoint(x: rightX, y: upperY))
+        p.addLine(to: CGPoint(x: leftX, y: lowerY + h * 0.02))
+        return p
+    }
+}
+
+private struct HomeBluetoothKeyStatusButton: View {
+    let vehicle: Vehicle?
+    let isActive: Bool
+    let onTap: () -> Void
+    @ObservedObject private var bleManager = ZeehoBleVehicleManager.shared
+
+    var body: some View {
+        let connected = bleManager.isBluetoothKeyConnected
+        Button(action: onTap) {
+            ZStack {
+                if connected {
+                    Circle()
+                        .fill(Color.blue)
+                        .shadow(color: Color.blue.opacity(0.35), radius: 5, x: 0, y: 2)
+                } else {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                }
+
+                ZStack(alignment: .bottomTrailing) {
+                    BluetoothRuneShape()
+                        .stroke(
+                            connected ? Color.white : Color.primary,
+                            style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                        )
+                        .frame(width: 15, height: 18)
+                        .offset(x: -2, y: 0)
+
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(connected ? Color.white : Color.primary)
+                        .offset(x: 4, y: 2)
+                }
+            }
+            .frame(width: 38, height: 38)
+            .animation(.easeInOut(duration: 0.22), value: connected)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(connected ? "蓝牙钥匙已连接" : "蓝牙钥匙未连接")
+        .task(id: "\(vehicle?.vinNo ?? "")|\(isActive)") {
+            bleManager.refreshBluetoothKeyConnectionStatus(vehicle: vehicle)
+            guard isActive else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { break }
+                bleManager.refreshBluetoothKeyConnectionStatus(vehicle: vehicle)
+            }
+        }
+    }
 }
 
 // MARK: - 独立 BMS 隔离刷新子视图（杜绝每 2.2 秒蓝牙保护板收包触发整个首页 3D 展台与地图重绘！）

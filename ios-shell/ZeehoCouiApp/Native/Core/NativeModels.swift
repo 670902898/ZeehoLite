@@ -626,10 +626,11 @@ struct VehicleSettingGroup: Identifiable, Sendable {
         return [
             VehicleSettingGroup(title: "解锁与便捷骑行", items: [
                 VehicleSettingItem(
-                    key: "inductiveDistance", title: "蓝牙感应距离", subtitle: "无感靠近解锁 / 离车落锁灵敏度", icon: "dot.radiowaves.left.and.right",
+                    key: "inductiveDistance", title: "蓝牙感应距离", subtitle: "无感靠近解锁 / 支持自定义现场标定", icon: "dot.radiowaves.left.and.right",
                     cmd: "54", kind: .select([
+                        .init(value: "0", label: "自定义"),
                         .init(value: "1", label: "更近"),
-                        .init(value: "3", label: "标准"),
+                        .init(value: "3", label: "默认"),
                         .init(value: "5", label: "更远"),
                     ]), readKeys: ["inductiveDistance"], capabilityCodes: ["INDUCTIVE_UNLOCKING_2", "INDUCTIVE_UNLOCKING"]
                 ),

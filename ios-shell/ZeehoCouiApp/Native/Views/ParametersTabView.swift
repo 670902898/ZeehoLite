@@ -175,34 +175,53 @@ struct ParametersTabView: View {
                             return matched
                         }
                         if curVal.isEmpty { return "未读" }
-                        if item.key == "inductiveDistance" && curVal == "0" { return "未开启" }
                         return curVal
                     }()
-                    Menu {
-                        ForEach(options) { opt in
-                            Button {
-                                writeSetting(item: item, newValue: opt.value)
-                            } label: {
-                                HStack {
-                                    Text(opt.label)
-                                    if curVal == opt.value {
-                                        Image(systemName: "checkmark")
+                    if item.key == "inductiveDistance" {
+                        Button {
+                            AppleHaptics.light()
+                            path.append(.inductiveDistance)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(displayLabel)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Menu {
+                            ForEach(options) { opt in
+                                Button {
+                                    writeSetting(item: item, newValue: opt.value)
+                                } label: {
+                                    HStack {
+                                        Text(opt.label)
+                                        if curVal == opt.value {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(displayLabel)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.accentColor)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(displayLabel)
-                                .font(.subheadline)
-                                .foregroundStyle(Color.accentColor)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(Color.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.accentColor.opacity(0.10), in: Capsule())
                     }
 
                 case .slider(let minV, let maxV, _, let unit):

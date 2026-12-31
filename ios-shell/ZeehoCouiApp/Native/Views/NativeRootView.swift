@@ -17,6 +17,7 @@ enum NativeRoute: Hashable {
     case carPlayHost
     case bluetoothGauge
     case inductiveUnlock3
+    case inductiveDistance
     case rideDay(String)
     case rideMonthAll
     case rideDetail(String)
@@ -433,6 +434,8 @@ private struct NativeRouteDestinationView: View {
             BluetoothTwinGaugeView()
         case .inductiveUnlock3:
             InductiveUnlock3WizardView()
+        case .inductiveDistance:
+            InductiveDistanceSettingsView()
         case .rideDay(let dateDash):
             RideDayDetailView(dateDash: dateDash, path: $path)
         case .rideMonthAll:
