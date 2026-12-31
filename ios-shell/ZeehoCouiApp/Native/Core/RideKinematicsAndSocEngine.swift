@@ -1,3 +1,5 @@
+import AVFoundation
+import Combine
 import CoreLocation
 import Foundation
 import MapKit
@@ -620,5 +622,960 @@ enum InstalledMapNavigator {
         let item = MKMapItem(placemark: placemark)
         item.name = destinationName
         item.openInMaps(launchOptions: [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeWalking])
+    }
+}
+
+// MARK: - Z-Link 同款实时逐路口导航与语音引擎（支持零配置 Apple 地图 + 可选高德 Web 服务 Key 专属电动车路线 + 锁屏后台持续更新）
+
+struct NativeNavPOI: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let address: String
+    let district: String
+    let latitude: Double
+    let longitude: Double
+    let distanceMeters: Int?
+    let source: String // "amap" | "apple"
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+struct NativeNavStep: Identifiable, Equatable {
+    let id: Int
+    let instruction: String
+    let roadName: String
+    let action: String
+    let distanceMeters: Int
+    let durationSeconds: Int
+    let coordinates: [CLLocationCoordinate2D]
+
+    static func == (lhs: NativeNavStep, rhs: NativeNavStep) -> Bool {
+        lhs.id == rhs.id && lhs.instruction == rhs.instruction && lhs.distanceMeters == rhs.distanceMeters
+    }
+
+    var turnSymbolName: String {
+        let text = action + " " + instruction
+        if text.contains("左前") || text.contains("微左") { return "arrow.up.left" }
+        if text.contains("右前") || text.contains("微右") { return "arrow.up.right" }
+        if text.contains("左转") || text.contains("向左") { return "arrow.turn.up.left" }
+        if text.contains("右转") || text.contains("向右") { return "arrow.turn.up.right" }
+        if text.contains("掉头") { return "arrow.uturn.down" }
+        if text.contains("到达") || text.contains("目的地") { return "flag.checkered" }
+        return "arrow.up"
+    }
+
+    var castActionCode: String {
+        let text = action + " " + instruction
+        if text.contains("左前") || text.contains("微左") { return "SLIGHT_LEFT" }
+        if text.contains("右前") || text.contains("微右") { return "SLIGHT_RIGHT" }
+        if text.contains("左转") || text.contains("向左") { return "LEFT" }
+        if text.contains("右转") || text.contains("向右") { return "RIGHT" }
+        if text.contains("掉头") { return "UTURN" }
+        if text.contains("到达") || text.contains("目的地") { return "ARRIVE" }
+        return "STRAIGHT"
+    }
+}
+
+struct NativeNavRoutePlan: Equatable {
+    let engineName: String
+    let modeTitle: String
+    let destinationName: String
+    let destinationCoordinate: CLLocationCoordinate2D
+    let totalDistanceMeters: Int
+    let totalDurationSeconds: Int
+    let steps: [NativeNavStep]
+    let fullPolyline: [CLLocationCoordinate2D]
+
+    static func == (lhs: NativeNavRoutePlan, rhs: NativeNavRoutePlan) -> Bool {
+        lhs.destinationName == rhs.destinationName
+            && lhs.totalDistanceMeters == rhs.totalDistanceMeters
+            && lhs.steps.count == rhs.steps.count
+            && lhs.engineName == rhs.engineName
+    }
+
+    var distanceText: String {
+        Self.formatDistance(totalDistanceMeters)
+    }
+
+    var durationText: String {
+        Self.formatDuration(totalDurationSeconds)
+    }
+
+    static func formatDistance(_ meters: Int) -> String {
+        if meters >= 1000 {
+            return String(format: "%.1f km", Double(meters) / 1000.0)
+        }
+        return "\(max(0, meters)) m"
+    }
+
+    static func formatDuration(_ seconds: Int) -> String {
+        let mins = max(1, (seconds + 30) / 60)
+        if mins >= 60 {
+            return "\(mins / 60) 小时 \(mins % 60) 分"
+        }
+        return "\(mins) 分钟"
+    }
+}
+
+@MainActor
+final class NativeNavigationManager: NSObject, ObservableObject {
+    static let shared = NativeNavigationManager()
+
+    enum TravelMode: String, CaseIterable, Identifiable {
+        case electrobike = "电动车"
+        case bicycling = "骑行"
+        case driving = "驾车"
+
+        var id: String { rawValue }
+
+        var amapEndpoint: String {
+            switch self {
+            case .electrobike: return "https://restapi.amap.com/v5/direction/electrobike"
+            case .bicycling: return "https://restapi.amap.com/v5/direction/bicycling"
+            case .driving: return "https://restapi.amap.com/v5/direction/driving"
+            }
+        }
+
+        var amapEngineLabel: String {
+            switch self {
+            case .electrobike: return "高德电动车"
+            case .bicycling: return "高德骑行"
+            case .driving: return "高德驾车"
+            }
+        }
+    }
+
+    enum CastRenderStyle: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case vector = "vector"
+
+        var id: String { rawValue }
+
+        var shortTitle: String {
+            switch self {
+            case .auto: return "实景·锁屏切矢量"
+            case .vector: return "纯黑 OLED 矢量"
+            }
+        }
+
+        var detailTitle: String {
+            switch self {
+            case .auto: return "智能双模（亮屏实景地图 · 锁屏自动切纯 CPU 矢量）"
+            case .vector: return "Z-Link 纯黑 OLED 矢量仪表（全天候纯 CPU 省电高对比）"
+            }
+        }
+    }
+
+    struct ResolutionProfile: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let width: Int
+        let height: Int
+    }
+
+    static let resolutionProfiles: [ResolutionProfile] = [
+        ResolutionProfile(id: "ZEEHO_AE3", title: "AE3 / AE3 Pro (1600×770)", width: 1600, height: 770),
+        ResolutionProfile(id: "HD_16_9", title: "标准 720p (1280×720)", width: 1280, height: 720),
+        ResolutionProfile(id: "ZEEHO_AE5I", title: "AE5i (1024×600)", width: 1024, height: 600),
+        ResolutionProfile(id: "ZEEHO_AE4I", title: "AE4i / AE6 (2048×968)", width: 2048, height: 968),
+        ResolutionProfile(id: "ZEEHO_SEPLUS", title: "SE+ (800×480)", width: 800, height: 480),
+    ]
+
+    // 持久化配置
+    @Published var amapWebKey: String {
+        didSet { UserDefaults.standard.set(amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.amapKeyStorage) }
+    }
+    @Published var travelMode: TravelMode {
+        didSet { UserDefaults.standard.set(travelMode.rawValue, forKey: Self.travelModeStorage) }
+    }
+    @Published var voiceEnabled: Bool {
+        didSet { UserDefaults.standard.set(voiceEnabled, forKey: Self.voiceStorage) }
+    }
+    @Published var castRenderStyle: CastRenderStyle {
+        didSet {
+            UserDefaults.standard.set(castRenderStyle.rawValue, forKey: Self.renderStyleStorage)
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var castDarkMap: Bool {
+        didSet {
+            UserDefaults.standard.set(castDarkMap, forKey: Self.darkMapStorage)
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var castHeadingMode: String {
+        didSet {
+            UserDefaults.standard.set(castHeadingMode, forKey: Self.headingModeStorage)
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var castResolutionId: String {
+        didSet { UserDefaults.standard.set(castResolutionId, forKey: Self.resIdStorage) }
+    }
+    @Published var castOverviewMode: Bool = false {
+        didSet { pushLiveHudToCastEngine(includeRoute: false) }
+    }
+
+    // 实时位置、路线与导航状态
+    @Published private(set) var currentGcjCoord: CLLocationCoordinate2D?
+    @Published private(set) var currentSpeedKph: Double = 0
+    @Published private(set) var currentHeading: Double = 0
+    @Published private(set) var locationStatusText = "等待获取 GPS 定位"
+
+    @Published private(set) var searchResults: [NativeNavPOI] = []
+    @Published private(set) var isSearching = false
+    @Published private(set) var isRouting = false
+    @Published private(set) var routeError: String?
+
+    @Published private(set) var activePlan: NativeNavRoutePlan?
+    @Published private(set) var selectedPOI: NativeNavPOI?
+    @Published private(set) var isNavigating = false
+    @Published private(set) var activeStepIndex = 0
+    @Published private(set) var distanceToNextTurnMeters: Int = 0
+    @Published private(set) var remainingDistanceMeters: Int = 0
+    @Published private(set) var remainingDurationSeconds: Int = 0
+    @Published private(set) var lastUpdateClockText: String = ""
+
+    private static let amapKeyStorage = "zeehocoui.native.amap_web_key.v1"
+    private static let travelModeStorage = "zeehocoui.native.nav_travel_mode.v1"
+    private static let voiceStorage = "zeehocoui.native.nav_voice.v1"
+    private static let renderStyleStorage = "zeehocoui.native.cast_render_style.v1"
+    private static let darkMapStorage = "zeehocoui.native.cast_dark_map.v1"
+    private static let headingModeStorage = "zeehocoui.native.cast_heading_mode.v1"
+    private static let resIdStorage = "zeehocoui.native.cast_res_id.v1"
+
+    private let locationManager = CLLocationManager()
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private let navKeepAlive = BackgroundKeepAlive()
+    private var lastSpokenStepIndex = -1
+    private var preAnnouncedStepIndex = -1
+    private var lastRerouteAt: Date = .distantPast
+    private var lastCastPushAt: Date = .distantPast
+
+    private static let hhmmFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    private static let hhmmssFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    private override init() {
+        self.amapWebKey = UserDefaults.standard.string(forKey: Self.amapKeyStorage) ?? ""
+        let savedMode = UserDefaults.standard.string(forKey: Self.travelModeStorage) ?? TravelMode.electrobike.rawValue
+        self.travelMode = TravelMode(rawValue: savedMode) ?? .electrobike
+        self.voiceEnabled = UserDefaults.standard.object(forKey: Self.voiceStorage) as? Bool ?? true
+        let savedStyle = UserDefaults.standard.string(forKey: Self.renderStyleStorage) ?? CastRenderStyle.auto.rawValue
+        self.castRenderStyle = CastRenderStyle(rawValue: savedStyle) ?? .auto
+        self.castDarkMap = UserDefaults.standard.object(forKey: Self.darkMapStorage) as? Bool ?? true
+        self.castHeadingMode = UserDefaults.standard.string(forKey: Self.headingModeStorage) ?? "Route"
+        self.castResolutionId = UserDefaults.standard.string(forKey: Self.resIdStorage) ?? "ZEEHO_AE3"
+        super.init()
+
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        locationManager.activityType = .automotiveNavigation
+        locationManager.distanceFilter = 3
+        let hasBgLocation = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("location") == true
+        locationManager.allowsBackgroundLocationUpdates = hasBgLocation
+        locationManager.showsBackgroundLocationIndicator = hasBgLocation
+        locationManager.pausesLocationUpdatesAutomatically = false
+    }
+
+    var hasAmapKey: Bool {
+        !amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var engineBadgeText: String {
+        hasAmapKey ? travelMode.amapEngineLabel : "Apple 地图（免 Key）"
+    }
+
+    var currentStep: NativeNavStep? {
+        guard let plan = activePlan, activeStepIndex < plan.steps.count else { return nil }
+        return plan.steps[activeStepIndex]
+    }
+
+    var nextStep: NativeNavStep? {
+        guard let plan = activePlan, activeStepIndex + 1 < plan.steps.count else { return nil }
+        return plan.steps[activeStepIndex + 1]
+    }
+
+    var etaClockText: String {
+        let secs = max(60, remainingDurationSeconds)
+        let etaDate = Date().addingTimeInterval(TimeInterval(secs))
+        return Self.hhmmFormatter.string(from: etaDate)
+    }
+
+    /// 融合车速：优先使用蓝牙直连车机实时车速，否则使用 GPS 速度并叠加后轮胎径修正系数
+    var effectiveDisplaySpeedKph: Double {
+        let ble = ZeehoBleVehicleManager.shared
+        if ble.isConnected && ble.effectiveGaugeSpeedKph > 0 {
+            return Double(ble.effectiveGaugeSpeedKph)
+        }
+        return max(0, currentSpeedKph * NativeAppState.shared.rearTireSpec.factor)
+    }
+
+    func startLocationUpdates() {
+        let auth = locationManager.authorizationStatus
+        if auth == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        }
+        if auth == .authorizedWhenInUse || auth == .authorizedAlways {
+            locationManager.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() {
+                locationManager.startUpdatingHeading()
+            }
+        }
+    }
+
+    func stopLocationUpdatesIfIdle() {
+        if !isNavigating && !NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+            locationManager.stopUpdatingLocation()
+            locationManager.stopUpdatingHeading()
+        }
+    }
+
+    // MARK: - 双引擎 POI 搜索（有高德 Key 走高德 v3，无 Key 自动走 Apple MapKit）
+
+    func searchPOI(keyword: String, fallbackOrigin: CLLocationCoordinate2D? = nil) async {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else {
+            searchResults = []
+            return
+        }
+        isSearching = true
+        routeError = nil
+        defer { isSearching = false }
+
+        if hasAmapKey {
+            let amapSuccess = await searchAmapPOI(keyword: kw, fallbackOrigin: fallbackOrigin)
+            if amapSuccess { return }
+            // 若高德 Key 异常，仍自动回退 Apple 搜索保证用户随时可用
+        }
+        await searchApplePOI(keyword: kw, fallbackOrigin: fallbackOrigin)
+    }
+
+    private func searchAmapPOI(keyword: String, fallbackOrigin: CLLocationCoordinate2D?) async -> Bool {
+        var comps = URLComponents(string: "https://restapi.amap.com/v3/place/text")
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "key", value: amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+            URLQueryItem(name: "keywords", value: keyword),
+            URLQueryItem(name: "offset", value: "15"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "extensions", value: "base"),
+        ]
+        if let loc = currentGcjCoord ?? fallbackOrigin {
+            items.append(URLQueryItem(name: "location", value: String(format: "%.6f,%.6f", loc.longitude, loc.latitude)))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return false }
+
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            guard Self.strVal(json["status"]) == "1" else {
+                routeError = "高德接口提示：\(Self.strVal(json["info"]) ?? "请核对高德 Web 服务 Key")（已自动回退 Apple 搜索）"
+                return false
+            }
+            let pois = json["pois"] as? [[String: Any]] ?? []
+            let ref = currentGcjCoord ?? fallbackOrigin
+            searchResults = pois.compactMap { row in
+                guard let locStr = Self.strVal(row["location"]) else { return nil }
+                let parts = locStr.split(separator: ",")
+                guard parts.count == 2, let lon = Double(parts[0]), let lat = Double(parts[1]) else { return nil }
+                let id = Self.strVal(row["id"]) ?? UUID().uuidString
+                let name = Self.strVal(row["name"]) ?? keyword
+                let addr = Self.strVal(row["address"]) ?? ""
+                let dist = Self.strVal(row["adname"]) ?? Self.strVal(row["cityname"]) ?? ""
+                let dMeters: Int? = ref.map { origin in
+                    Int(CLLocation(latitude: origin.latitude, longitude: origin.longitude)
+                        .distance(from: CLLocation(latitude: lat, longitude: lon)))
+                }
+                return NativeNavPOI(id: id, name: name, address: addr, district: dist, latitude: lat, longitude: lon, distanceMeters: dMeters, source: "amap")
+            }
+            return true
+        } catch {
+            routeError = "高德搜索网络异常：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func searchApplePOI(keyword: String, fallbackOrigin: CLLocationCoordinate2D?) async {
+        let req = MKLocalSearch.Request()
+        req.naturalLanguageQuery = keyword
+        let ref = currentGcjCoord ?? fallbackOrigin
+        if let ref {
+            req.region = MKCoordinateRegion(center: ref, span: MKCoordinateSpan(latitudeDelta: 0.25, longitudeDelta: 0.25))
+        }
+        let result: ([MKMapItem], Error?) = await withCheckedContinuation { cont in
+            MKLocalSearch(request: req).start { resp, err in
+                cont.resume(returning: (resp?.mapItems ?? [], err))
+            }
+        }
+        let items = result.0
+        if items.isEmpty, let err = result.1 {
+            routeError = "地点搜索失败：\(err.localizedDescription)"
+        }
+        searchResults = items.prefix(12).enumerated().map { idx, item in
+            let coord = item.placemark.coordinate
+            let dMeters: Int? = ref.map { origin in
+                Int(CLLocation(latitude: origin.latitude, longitude: origin.longitude)
+                    .distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude)))
+            }
+            return NativeNavPOI(
+                id: "apple-\(idx)-\(coord.latitude)-\(coord.longitude)",
+                name: item.name ?? keyword,
+                address: item.placemark.title ?? "",
+                district: item.placemark.subLocality ?? item.placemark.locality ?? "",
+                latitude: coord.latitude,
+                longitude: coord.longitude,
+                distanceMeters: dMeters,
+                source: "apple"
+            )
+        }
+    }
+
+    // MARK: - 双引擎路线规划（高德电动车 v5 / Apple MKDirections）
+
+    func planRoute(to destination: NativeNavPOI, fallbackOrigin: CLLocationCoordinate2D? = nil) async {
+        guard let origin = currentGcjCoord ?? fallbackOrigin else {
+            routeError = "尚未获取到当前 GPS 位置，请确认已允许定位权限"
+            startLocationUpdates()
+            return
+        }
+        isRouting = true
+        routeError = nil
+        selectedPOI = destination
+        searchResults = []
+        defer { isRouting = false }
+
+        if hasAmapKey {
+            let ok = await planAmapRoute(origin: origin, destination: destination)
+            if ok {
+                if NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+                    pushLiveHudToCastEngine(includeRoute: true)
+                }
+                return
+            }
+        }
+
+        await planAppleRoute(origin: origin, destination: destination)
+        if activePlan != nil && NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+            pushLiveHudToCastEngine(includeRoute: true)
+        }
+    }
+
+    private func planAmapRoute(origin: CLLocationCoordinate2D, destination: NativeNavPOI) async -> Bool {
+        var comps = URLComponents(string: travelMode.amapEndpoint)
+        comps?.queryItems = [
+            URLQueryItem(name: "key", value: amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+            URLQueryItem(name: "origin", value: String(format: "%.6f,%.6f", origin.longitude, origin.latitude)),
+            URLQueryItem(name: "destination", value: String(format: "%.6f,%.6f", destination.longitude, destination.latitude)),
+            URLQueryItem(name: "show_fields", value: "polyline,cost,navi"),
+        ]
+        guard let url = comps?.url else { return false }
+
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            guard Self.strVal(json["status"]) == "1",
+                  let route = json["route"] as? [String: Any],
+                  let paths = route["paths"] as? [[String: Any]],
+                  let firstPath = paths.first else {
+                routeError = "高德路线规划失败：\(Self.strVal(json["info"]) ?? "无可用路径")（已自动切换 Apple 路线）"
+                return false
+            }
+
+            let totalDist = Self.intVal(firstPath["distance"]) ?? 0
+            let costObj = firstPath["cost"] as? [String: Any]
+            let totalDur = Self.intVal(costObj?["duration"] ?? firstPath["duration"]) ?? max(60, totalDist / 6)
+            let rawSteps = firstPath["steps"] as? [[String: Any]] ?? []
+
+            var steps: [NativeNavStep] = []
+            var allCoords: [CLLocationCoordinate2D] = []
+
+            for (idx, row) in rawSteps.enumerated() {
+                let instruction = Self.strVal(row["instruction"]) ?? "沿当前道路行驶"
+                let road = Self.strVal(row["road_name"] ?? row["road"]) ?? ""
+                let dist = Self.intVal(row["step_distance"] ?? row["distance"]) ?? 0
+                let stepCost = row["cost"] as? [String: Any]
+                let dur = Self.intVal(stepCost?["duration"] ?? row["duration"]) ?? max(10, dist / 6)
+                let navi = row["navi"] as? [String: Any]
+                let action = Self.strVal(navi?["action"] ?? row["action"]) ?? Self.inferAction(from: instruction)
+                let polyStr = Self.strVal(row["polyline"] ?? navi?["polyline"]) ?? ""
+                let coords = Self.parseAmapPolyline(polyStr)
+                allCoords.append(contentsOf: coords)
+
+                steps.append(NativeNavStep(
+                    id: idx,
+                    instruction: instruction,
+                    roadName: road,
+                    action: action,
+                    distanceMeters: dist,
+                    durationSeconds: dur,
+                    coordinates: coords
+                ))
+            }
+
+            if allCoords.count < 2 {
+                allCoords = [origin, destination.coordinate]
+            }
+
+            let plan = NativeNavRoutePlan(
+                engineName: travelMode.amapEngineLabel,
+                modeTitle: travelMode.rawValue,
+                destinationName: destination.name,
+                destinationCoordinate: destination.coordinate,
+                totalDistanceMeters: totalDist,
+                totalDurationSeconds: totalDur,
+                steps: steps,
+                fullPolyline: allCoords
+            )
+            applyNewPlan(plan)
+            DiagnosticsStore.log("NAVI", "高德规划成功（\(travelMode.rawValue)）：→ \(destination.name) \(plan.distanceText) / \(plan.durationText)", level: .ok)
+            return true
+        } catch {
+            routeError = "高德路径规划异常：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func planAppleRoute(origin: CLLocationCoordinate2D, destination: NativeNavPOI) async {
+        let req = MKDirections.Request()
+        req.source = (currentGcjCoord != nil)
+            ? MKMapItem.forCurrentLocation()
+            : MKMapItem(placemark: MKPlacemark(coordinate: origin))
+        req.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination.coordinate))
+        req.transportType = (travelMode == .bicycling) ? .walking : .automobile
+
+        let result: (MKRoute?, Error?) = await withCheckedContinuation { cont in
+            MKDirections(request: req).calculate { resp, err in
+                cont.resume(returning: (resp?.routes.first, err))
+            }
+        }
+        guard let route = result.0 else {
+            routeError = "路线规划失败：\(result.1?.localizedDescription ?? "未找到可用路线")"
+            return
+        }
+
+        let fullCoords = Self.extractCoordinates(from: route.polyline)
+        let totalDist = Int(route.distance.rounded())
+        let totalDur = max(60, Int(route.expectedTravelTime.rounded()))
+
+        var steps: [NativeNavStep] = []
+        let filteredSteps = route.steps.filter { !$0.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.distance > 0 }
+        for (idx, step) in filteredSteps.enumerated() {
+            let instr = step.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "沿当前道路继续行驶"
+                : step.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sCoords = Self.extractCoordinates(from: step.polyline)
+            let distM = Int(step.distance.rounded())
+            let durS = totalDist > 0 ? max(5, Int(Double(totalDur) * (step.distance / Double(totalDist)))) : 30
+            steps.append(NativeNavStep(
+                id: idx,
+                instruction: instr,
+                roadName: Self.inferRoadName(from: instr),
+                action: Self.inferAction(from: instr),
+                distanceMeters: distM,
+                durationSeconds: durS,
+                coordinates: sCoords
+            ))
+        }
+        if steps.isEmpty {
+            steps.append(NativeNavStep(
+                id: 0,
+                instruction: "沿规划路线前往\(destination.name)",
+                roadName: "",
+                action: "直行",
+                distanceMeters: totalDist,
+                durationSeconds: totalDur,
+                coordinates: fullCoords
+            ))
+        }
+
+        let plan = NativeNavRoutePlan(
+            engineName: "Apple 地图",
+            modeTitle: travelMode.rawValue,
+            destinationName: destination.name,
+            destinationCoordinate: destination.coordinate,
+            totalDistanceMeters: totalDist,
+            totalDurationSeconds: totalDur,
+            steps: steps,
+            fullPolyline: fullCoords.count >= 2 ? fullCoords : [origin, destination.coordinate]
+        )
+        applyNewPlan(plan)
+        DiagnosticsStore.log("NAVI", "Apple 路线规划成功：→ \(destination.name) \(plan.distanceText) / \(plan.durationText)", level: .ok)
+    }
+
+    private func applyNewPlan(_ plan: NativeNavRoutePlan) {
+        activePlan = plan
+        activeStepIndex = 0
+        remainingDistanceMeters = plan.totalDistanceMeters
+        remainingDurationSeconds = plan.totalDurationSeconds
+        distanceToNextTurnMeters = plan.steps.first?.distanceMeters ?? plan.totalDistanceMeters
+    }
+
+    // MARK: - 启动 / 停止语音导航与仪表投屏联动
+
+    func startNavigation() {
+        guard let plan = activePlan, !plan.steps.isEmpty else { return }
+        isNavigating = true
+        activeStepIndex = 0
+        lastSpokenStepIndex = -1
+        preAnnouncedStepIndex = -1
+        _ = navKeepAlive.start()
+        startLocationUpdates()
+        speak("开始前往\(plan.destinationName)，全程\(plan.distanceText)，预计\(plan.durationText)。\(plan.steps[0].instruction)")
+        lastSpokenStepIndex = 0
+        pushLiveHudToCastEngine(includeRoute: true)
+    }
+
+    func stopNavigation() {
+        isNavigating = false
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        navKeepAlive.stop()
+        stopLocationUpdatesIfIdle()
+        pushLiveHudToCastEngine(includeRoute: false)
+    }
+
+    func clearRoute() {
+        stopNavigation()
+        activePlan = nil
+        selectedPOI = nil
+        activeStepIndex = 0
+        remainingDistanceMeters = 0
+        remainingDurationSeconds = 0
+        distanceToNextTurnMeters = 0
+        if NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+            let payload: [String: Any] = [
+                "cruise": true,
+                "clearDestination": true,
+                "guidanceTitle": "自由巡航模式",
+                "guidanceDistance": "",
+                "roadName": "",
+                "remainingText": "",
+                "tripTitle": "实时巡航",
+                "tripDetail": "",
+                "action": "STRAIGHT",
+                "turnSymbol": "arrow.up",
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload),
+               let json = String(data: data, encoding: .utf8) {
+                NativeScreenCastDelegate.shared.updateNavigationHud(argsJson: json)
+            }
+        }
+    }
+
+    /// 一键启动离屏仪表投屏（自动带上当前路线、实时车速/SOC/软件估算续航与锁屏保活模式）
+    @discardableResult
+    func startDashboardCast(fallbackOrigin: CLLocationCoordinate2D?) -> Bool {
+        guard let orig = currentGcjCoord ?? fallbackOrigin else {
+            startLocationUpdates()
+            return false
+        }
+        let prof = Self.resolutionProfiles.first(where: { $0.id == castResolutionId }) ?? Self.resolutionProfiles[0]
+        let cruiseOnly = (activePlan == nil)
+        var payload = buildCommonTelemetryPayload(origin: orig)
+        payload["width"] = prof.width
+        payload["height"] = prof.height
+        payload["dark"] = castDarkMap
+        payload["cruise"] = cruiseOnly
+        payload["overview"] = castOverviewMode
+        payload["renderStyle"] = castRenderStyle.rawValue
+        payload["headingMode"] = castHeadingMode
+        payload["heading"] = currentHeading
+
+        if let plan = activePlan {
+            payload["destination"] = ["lat": plan.destinationCoordinate.latitude, "lon": plan.destinationCoordinate.longitude]
+            payload["route"] = plan.fullPolyline.map { ["lat": $0.latitude, "lon": $0.longitude] }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return false }
+        let ok = NativeScreenCastDelegate.shared.startNavigationCast(argsJson: json)
+        if ok {
+            startLocationUpdates()
+        }
+        return ok
+    }
+
+    func stopDashboardCast() {
+        _ = NativeScreenCastDelegate.shared.stopNavigationCast()
+        stopLocationUpdatesIfIdle()
+    }
+
+    /// 将当前实时 GPS、转向引导、车速、电量、软件续航与 BMS 电压功率同步到离屏推流引擎（锁屏后同样持续触发！）
+    func pushLiveHudToCastEngine(includeRoute: Bool = false) {
+        guard NativeScreenCastDelegate.shared.isNavigationCastRunning() else { return }
+        let now = Date()
+        if !includeRoute && now.timeIntervalSince(lastCastPushAt) < 0.45 { return }
+        lastCastPushAt = now
+
+        var payload = buildCommonTelemetryPayload(origin: currentGcjCoord)
+        payload["dark"] = castDarkMap
+        payload["overview"] = castOverviewMode
+        payload["renderStyle"] = castRenderStyle.rawValue
+        payload["headingMode"] = castHeadingMode
+        payload["heading"] = currentHeading
+        payload["cruise"] = (activePlan == nil)
+
+        if includeRoute, let plan = activePlan {
+            payload["destination"] = ["lat": plan.destinationCoordinate.latitude, "lon": plan.destinationCoordinate.longitude]
+            payload["route"] = plan.fullPolyline.map { ["lat": $0.latitude, "lon": $0.longitude] }
+        }
+
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let json = String(data: data, encoding: .utf8) {
+            NativeScreenCastDelegate.shared.updateNavigationHud(argsJson: json)
+        }
+    }
+
+    private func buildCommonTelemetryPayload(origin: CLLocationCoordinate2D?) -> [String: Any] {
+        let app = NativeAppState.shared
+        let bms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
+        let vName = app.selectedVehicle?.name ?? "AE3 Pro"
+        let soc = app.displaySocPercent
+        let rangeKm = app.displayRangeKm
+        let speedKph = effectiveDisplaySpeedKph
+
+        var payload: [String: Any] = [
+            "vehicleName": vName,
+            "socText": "\(soc)%",
+            "rangeText": rangeKm > 0 ? String(format: "%.0f km", rangeKm) : "-- km",
+            "speedText": String(Int(speedKph.rounded())),
+            "voltageText": bms.map { String(format: "%.1fV", $0.voltageV) } ?? (app.selectedVehicle?.voltage.map { String(format: "%.1fV", $0) } ?? ""),
+            "powerText": bms.map { "\(abs($0.powerW))W" } ?? "",
+        ]
+        if let origin {
+            payload["origin"] = ["lat": origin.latitude, "lon": origin.longitude]
+        }
+
+        if let plan = activePlan {
+            let step = currentStep ?? plan.steps.first
+            let nextDistText = NativeNavRoutePlan.formatDistance(distanceToNextTurnMeters)
+            let remainStr = "剩 \(NativeNavRoutePlan.formatDistance(remainingDistanceMeters)) · \(etaClockText) 到达"
+            payload["action"] = step?.castActionCode ?? "STRAIGHT"
+            payload["turnSymbol"] = step?.turnSymbolName ?? "arrow.up"
+            payload["guidanceDistance"] = nextDistText
+            payload["guidanceTitle"] = step?.instruction ?? "沿规划路线行驶"
+            payload["roadName"] = step?.roadName ?? ""
+            payload["remainingText"] = remainStr
+            payload["tripTitle"] = plan.destinationName
+            payload["tripDetail"] = "\(plan.engineName) · \(plan.distanceText)"
+        } else {
+            payload["action"] = "STRAIGHT"
+            payload["turnSymbol"] = "arrow.up"
+            payload["guidanceDistance"] = ""
+            payload["guidanceTitle"] = "自由巡航模式"
+            payload["roadName"] = ""
+            payload["remainingText"] = ""
+            payload["tripTitle"] = "实时巡航"
+            payload["tripDetail"] = ""
+        }
+        return payload
+    }
+
+    // MARK: - 实时步进、到达检测、偏航自动重算与中文语音播报
+
+    private func updateNavigationProgress(gcjCoord: CLLocationCoordinate2D) {
+        guard isNavigating, let plan = activePlan, !plan.steps.isEmpty else { return }
+        let userLoc = CLLocation(latitude: gcjCoord.latitude, longitude: gcjCoord.longitude)
+
+        // 1) 到达终点判定（35m 内）
+        if let endCoord = plan.fullPolyline.last {
+            let endDist = userLoc.distance(from: CLLocation(latitude: endCoord.latitude, longitude: endCoord.longitude))
+            if endDist < 35 {
+                distanceToNextTurnMeters = 0
+                remainingDistanceMeters = 0
+                remainingDurationSeconds = 0
+                speak("已到达目的地\(plan.destinationName)，本次导航结束")
+                stopNavigation()
+                return
+            }
+        }
+
+        // 2) 在当前步进前后窗口查找最近轨迹点，防止 GPS 漂移回跳
+        var bestStep = activeStepIndex
+        var minDist = Double.greatestFiniteMagnitude
+        let searchEnd = min(plan.steps.count - 1, activeStepIndex + 3)
+        if activeStepIndex <= searchEnd {
+            for idx in activeStepIndex...searchEnd {
+                let coords = plan.steps[idx].coordinates
+                if coords.isEmpty { continue }
+                for pt in coords {
+                    let d = userLoc.distance(from: CLLocation(latitude: pt.latitude, longitude: pt.longitude))
+                    if d < minDist {
+                        minDist = d
+                        bestStep = idx
+                    }
+                }
+            }
+        }
+
+        // 3) 偏航检测：距离路线超过 80m 且冷却 > 12s，自动重算并推送新路线至仪表
+        if minDist.isFinite && minDist > 80,
+           let dest = selectedPOI,
+           Date().timeIntervalSince(lastRerouteAt) > 12 {
+            lastRerouteAt = Date()
+            speak("您已偏航，正在重新为您规划路线")
+            Task { @MainActor in
+                await self.planRoute(to: dest)
+                if self.activePlan != nil {
+                    self.activeStepIndex = 0
+                    self.lastSpokenStepIndex = 0
+                    self.preAnnouncedStepIndex = -1
+                    self.pushLiveHudToCastEngine(includeRoute: true)
+                }
+            }
+            return
+        }
+
+        if bestStep != activeStepIndex {
+            activeStepIndex = bestStep
+        }
+
+        let step = plan.steps[activeStepIndex]
+        if let stepEnd = step.coordinates.last {
+            distanceToNextTurnMeters = Int(userLoc.distance(from: CLLocation(latitude: stepEnd.latitude, longitude: stepEnd.longitude)))
+        }
+        let tailRemainDist = plan.steps.dropFirst(activeStepIndex + 1).reduce(0) { $0 + $1.distanceMeters }
+        remainingDistanceMeters = max(0, distanceToNextTurnMeters + tailRemainDist)
+
+        let tailRemainDur = plan.steps.dropFirst(activeStepIndex + 1).reduce(0) { $0 + $1.durationSeconds }
+        let stepRatio = step.distanceMeters > 0 ? min(1.0, Double(distanceToNextTurnMeters) / Double(step.distanceMeters)) : 0
+        remainingDurationSeconds = max(30, Int(Double(step.durationSeconds) * stepRatio) + tailRemainDur)
+
+        // 4) 切换路口立即播报；长路段临近 120m 再预告下一转弯
+        if activeStepIndex != lastSpokenStepIndex {
+            lastSpokenStepIndex = activeStepIndex
+            speak(step.instruction)
+        } else if step.distanceMeters >= 240,
+                  distanceToNextTurnMeters <= 120,
+                  distanceToNextTurnMeters >= 25,
+                  preAnnouncedStepIndex != activeStepIndex,
+                  let upcoming = nextStep {
+            preAnnouncedStepIndex = activeStepIndex
+            speak("前方\(distanceToNextTurnMeters)米，\(upcoming.instruction)")
+        }
+    }
+
+    private func speak(_ text: String) {
+        guard voiceEnabled, !text.isEmpty else { return }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = 0.52
+        speechSynthesizer.stopSpeaking(at: .word)
+        speechSynthesizer.speak(utterance)
+    }
+
+    // MARK: - 解析辅助工具
+
+    private static func strVal(_ raw: Any?) -> String? {
+        if let s = raw as? String { return s }
+        if let n = raw as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func intVal(_ raw: Any?) -> Int? {
+        if let i = raw as? Int { return i }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String { return Int(s) ?? Int(Double(s) ?? -1) }
+        return nil
+    }
+
+    private static func parseAmapPolyline(_ raw: String) -> [CLLocationCoordinate2D] {
+        guard !raw.isEmpty else { return [] }
+        return raw.split(separator: ";").compactMap { pair in
+            let parts = pair.split(separator: ",")
+            guard parts.count == 2, let lon = Double(parts[0]), let lat = Double(parts[1]) else { return nil }
+            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        }
+    }
+
+    private static func extractCoordinates(from polyline: MKPolyline) -> [CLLocationCoordinate2D] {
+        let count = polyline.pointCount
+        guard count > 0 else { return [] }
+        var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: count)
+        polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
+        return coords.filter { CLLocationCoordinate2DIsValid($0) }
+    }
+
+    private static func inferAction(from instruction: String) -> String {
+        if instruction.contains("左前") || instruction.contains("微左") { return "向左前方行驶" }
+        if instruction.contains("右前") || instruction.contains("微右") { return "向右前方行驶" }
+        if instruction.contains("左转") || instruction.contains("向左") { return "左转" }
+        if instruction.contains("右转") || instruction.contains("向右") { return "右转" }
+        if instruction.contains("掉头") { return "掉头" }
+        if instruction.contains("到达") || instruction.contains("目的地") { return "到达目的地" }
+        return "直行"
+    }
+
+    private static func inferRoadName(from instruction: String) -> String {
+        let markers = ["进入", "沿", "转入"]
+        for marker in markers {
+            if let range = instruction.range(of: marker) {
+                let tail = String(instruction[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ，。、,.;"))
+                let clipped = tail.split(whereSeparator: { " ，。,;(".contains($0) }).first.map(String.init) ?? tail
+                if !clipped.isEmpty && clipped.count <= 18 {
+                    return clipped
+                }
+            }
+        }
+        return ""
+    }
+}
+
+extension NativeNavigationManager: CLLocationManagerDelegate {
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let auth = manager.authorizationStatus
+        if auth == .authorizedWhenInUse || auth == .authorizedAlways {
+            manager.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() {
+                manager.startUpdatingHeading()
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last, loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 150 else { return }
+        let gcj = ChinaCoordinateTransform.wgs84ToGcj02(loc.coordinate)
+        let speedKph = loc.speed >= 0 ? loc.speed * 3.6 : 0
+        let course = loc.course >= 0 ? loc.course : -1
+        Task { @MainActor in
+            self.currentGcjCoord = gcj
+            self.currentSpeedKph = speedKph
+            if course >= 0 && speedKph >= 3.0 {
+                self.currentHeading = course
+            }
+            self.lastUpdateClockText = Self.hhmmssFormatter.string(from: Date())
+            self.locationStatusText = String(format: "GPS 正常 · %.0f km/h", self.effectiveDisplaySpeedKph)
+            self.updateNavigationProgress(gcjCoord: gcj)
+            self.pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let raw = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard raw.isFinite, raw >= 0 else { return }
+        Task { @MainActor in
+            if self.currentSpeedKph < 3.0 {
+                self.currentHeading = raw
+            }
+            if self.castHeadingMode == "Phone" && NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+                self.pushLiveHudToCastEngine(includeRoute: false)
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        Task { @MainActor in
+            self.locationStatusText = "定位暂不可用：\(error.localizedDescription)"
+        }
     }
 }

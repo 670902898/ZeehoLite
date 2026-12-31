@@ -358,7 +358,7 @@ private final class ScreenCastPreviewView: UIView {
     }
 }
 
-// MARK: - iOS 离屏地图导航推流引擎（MKMapSnapshotter + CoreGraphics HUD + VideoToolbox H.264 + CastWire TCP）
+// MARK: - iOS 离屏地图导航推流引擎（亮屏 MKMapSnapshotter + 锁屏纯 CPU Z-Link OLED 矢量图 + 音频/定位双保活 + VideoToolbox 自愈 + CastWire TCP）
 
 private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDelegate {
     static let shared = OffscreenNavigationCastEngine()
@@ -383,13 +383,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private let phoneUUID = UUID().uuidString
 
     // 导航参数状态（在 queue 内读写；中国大陆 Apple MapKit 底图与叠加层统一使用 GCJ-02 坐标）
-    private var maxWidth = 1280
-    private var maxHeight = 720
-    private var canvasWidth = 1280
-    private var canvasHeight = 720
+    private var maxWidth = 1600
+    private var maxHeight = 770
+    private var canvasWidth = 1600
+    private var canvasHeight = 770
     private var dark = true
     private var cruise = false
     private var overview = false
+    private var renderStyle = "auto" // "auto" = 亮屏实景地图+锁屏自动切纯CPU矢量图; "vector" = 全天候 Z-Link 纯黑 OLED 矢量模式
     private var headingMode = "Route"
     private var routeBearing: Double = 0
     private var phoneHeading: Double? = nil
@@ -398,10 +399,18 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var destinationGcj: CLLocationCoordinate2D? = nil
     private var routeGcj: [CLLocationCoordinate2D] = []
     private var guidanceAction = "STRAIGHT"
+    private var turnSymbol = "arrow.up"
     private var guidanceDistance = ""
     private var guidanceTitle = "沿路线行驶"
+    private var roadName = ""
+    private var remainingText = ""
     private var tripTitle = "导航中"
     private var tripDetail = ""
+    private var vehicleName = "AE3 Pro"
+    private var socText = "--%"
+    private var rangeText = "-- km"
+    private var voltageText = ""
+    private var powerText = ""
     private var speedUnit = "km/h"
     private var speedOverrideText: String? = nil
 
@@ -417,6 +426,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var poolWidth = 0
     private var poolHeight = 0
     private var framePumpTimer: DispatchSourceTimer?
+    private var lastClockText = ""
+    private var frameDirty = true
+    private var lastEncoderRebuildAt: CFAbsoluteTime = 0
 
     // CastWire TCP 服务端与 H.264 编码器
     private var listeners: [NWListener] = []
@@ -433,13 +445,16 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var frameIndex: Int32 = 0
     private var mediaStarted = false
 
-    // 主线程定位（GPS 车速 + 实时位置跟踪）
+    // 主线程后台保活（静音音频会话 + 后台持续定位 + 锁屏前后台生命周期监听）
     private var locationManager: CLLocationManager?
+    private let backgroundKeepAlive = BackgroundKeepAlive()
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     // 跨线程可读状态（由 stateLock 保护）
     private var _running = false
     private var _vehicleConnected = false
     private var _speedKph: Double = -1.0
+    private var _isAppInBackground = false
     private var _logs: [String] = []
     private var _latestPreviewImage: UIImage? = nil
 
@@ -458,15 +473,23 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return _speedKph
     }
 
+    private var isAppInBackground: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isAppInBackground
+    }
+
     func recentLogs() -> [String] {
         stateLock.lock(); defer { stateLock.unlock() }
         return _logs
     }
 
     private func appendLog(_ message: String) {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        let stamped = "[\(df.string(from: Date()))] \(message)"
         stateLock.lock()
-        _logs.append(message)
-        if _logs.count > 30 { _logs.removeFirst(_logs.count - 30) }
+        _logs.append(stamped)
+        if _logs.count > 40 { _logs.removeFirst(_logs.count - 40) }
         stateLock.unlock()
     }
 
@@ -490,15 +513,21 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             self.stateLock.lock()
             self._running = true
             self.stateLock.unlock()
-            self.appendLog("离屏地图推流已启动 (\(self.canvasWidth)x\(self.canvasHeight))")
+            self.appendLog("离屏地图推流已启动 (\(self.canvasWidth)x\(self.canvasHeight) · \(self.renderStyle == "vector" ? "OLED 矢量" : "智能双模"))")
             self.drawAndPushFrameLocked(forceKeyFrame: true)
-            self.requestMapSnapshotLocked(force: true)
+            if !self.isAppInBackground && self.renderStyle != "vector" {
+                self.requestMapSnapshotLocked(force: true)
+            }
             self.startFramePumpLocked()
             ok = true
         }
         if ok {
             DispatchQueue.main.async { [weak self] in
-                self?.startLocationUpdatesOnMain()
+                self?.startMainThreadServices()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stopMainThreadServices()
             }
         }
         return ok
@@ -511,22 +540,72 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             guard self.isRunning else { return }
             let prevOverview = self.overview
             let prevMode = self.headingMode
-            if let mode = obj["headingMode"] as? String, !mode.isEmpty { self.headingMode = mode }
-            if let hd = obj["phoneHeading"] as? Double, hd.isFinite { self.phoneHeading = hd }
+            let prevStyle = self.renderStyle
+            let prevDark = self.dark
+            var routeUpdated = false
+
+            if let mode = Self.nonEmptyString(obj["headingMode"]) { self.headingMode = mode }
+            if let style = Self.nonEmptyString(obj["renderStyle"]) { self.renderStyle = style }
+            if let d = obj["dark"] as? Bool { self.dark = d }
+            if let c = obj["cruise"] as? Bool { self.cruise = c }
+            if let hd = (obj["phoneHeading"] as? NSNumber)?.doubleValue, hd.isFinite { self.phoneHeading = hd }
+            if let brg = (obj["heading"] as? NSNumber)?.doubleValue, brg.isFinite { self.routeBearing = brg }
             if let ov = obj["overview"] as? Bool { self.overview = ov }
             if let sp = obj["speedText"] as? String {
                 self.speedOverrideText = sp.isEmpty ? nil : sp
-            } else {
-                self.speedOverrideText = nil
             }
-            if prevOverview != self.overview || prevMode != self.headingMode {
-                self.requestMapSnapshotLocked(force: true)
-            } else {
-                let desired = self.desiredBearingLocked()
-                let delta = abs(((desired - self.lastSnapshotHeading) + 540.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
-                if delta >= 8.0 {
-                    self.requestMapSnapshotLocked(force: false)
+            if let action = Self.nonEmptyString(obj["action"]) { self.guidanceAction = action }
+            if let sym = Self.nonEmptyString(obj["turnSymbol"]) { self.turnSymbol = sym }
+            if let gd = obj["guidanceDistance"] as? String { self.guidanceDistance = gd }
+            if let gt = obj["guidanceTitle"] as? String, !gt.isEmpty { self.guidanceTitle = gt }
+            if let rn = obj["roadName"] as? String { self.roadName = rn }
+            if let rem = obj["remainingText"] as? String { self.remainingText = rem }
+            if let tt = obj["tripTitle"] as? String, !tt.isEmpty { self.tripTitle = tt }
+            if let td = obj["tripDetail"] as? String { self.tripDetail = td }
+            if let vn = Self.nonEmptyString(obj["vehicleName"]) { self.vehicleName = vn }
+            if let soc = Self.nonEmptyString(obj["socText"]) { self.socText = soc }
+            if let rng = Self.nonEmptyString(obj["rangeText"]) { self.rangeText = rng }
+            if let vt = obj["voltageText"] as? String { self.voltageText = vt }
+            if let pt = obj["powerText"] as? String { self.powerText = pt }
+
+            if let orig = obj["origin"] as? [String: Any], let c = Self.parseGcjCoord(orig) {
+                self.originGcj = c
+            }
+            if let dest = obj["destination"] as? [String: Any], let c = Self.parseGcjCoord(dest) {
+                self.destinationGcj = c
+                routeUpdated = true
+            } else if obj["clearDestination"] as? Bool == true {
+                self.destinationGcj = nil
+                self.routeGcj = []
+                routeUpdated = true
+            }
+            if let arr = obj["route"] as? [[String: Any]] {
+                self.routeGcj = arr.compactMap { Self.parseGcjCoord($0) }
+                routeUpdated = true
+            }
+
+            self.currentHeading = self.desiredBearingLocked()
+            self.frameDirty = true
+
+            let needsSnapshot = !self.isAppInBackground && self.renderStyle != "vector"
+            if needsSnapshot {
+                if prevOverview != self.overview || prevMode != self.headingMode || prevStyle != self.renderStyle || prevDark != self.dark || routeUpdated {
+                    self.requestMapSnapshotLocked(force: true)
+                } else {
+                    let desired = self.desiredBearingLocked()
+                    let delta = abs(((desired - self.lastSnapshotHeading) + 540.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
+                    let moved: Double = {
+                        guard let prev = self.lastSnapshotOrigin, let cur = self.originGcj else { return 999.0 }
+                        return CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                            .distance(from: CLLocation(latitude: cur.latitude, longitude: cur.longitude))
+                    }()
+                    if delta >= 8.0 || moved >= 12.0 {
+                        self.requestMapSnapshotLocked(force: false)
+                    }
                 }
+            } else if self.renderStyle == "vector" {
+                self.activeSnapshotter?.cancel()
+                self.activeSnapshotter = nil
             }
             self.drawAndPushFrameLocked(forceKeyFrame: false)
         }
@@ -534,7 +613,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
     func stop() -> Bool {
         DispatchQueue.main.async { [weak self] in
-            self?.stopLocationUpdatesOnMain()
+            self?.stopMainThreadServices()
             self?._previewView?.image = nil
         }
         queue.sync {
@@ -542,6 +621,76 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             self.appendLog("离屏地图推流已停止")
         }
         return true
+    }
+
+    // MARK: - 主线程生命周期、音频保活与后台导航定位
+
+    private func startMainThreadServices() {
+        stopMainThreadServices()
+
+        let inBg = UIApplication.shared.applicationState == .background
+        stateLock.lock()
+        _isAppInBackground = inBg
+        stateLock.unlock()
+
+        // 1) 启动静音音频后台保活（与语音播报 .mixWithOthers 共存），杜绝锁屏 10 秒被 iOS 挂起杀 TCP！
+        backgroundKeepAlive.onLog = { [weak self] msg in
+            self?.appendLog(msg)
+        }
+        _ = backgroundKeepAlive.start()
+
+        // 2) 监听锁屏/前后台切换：进入后台瞬间自动切换纯 CPU 矢量渲染（避开后台 Metal GPU 禁止）
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleAppBackgroundTransition(inBackground: true, reason: "进入后台/锁屏")
+            },
+            center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleAppBackgroundTransition(inBackground: true, reason: "屏幕已锁定")
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleAppBackgroundTransition(inBackground: false, reason: "返回前台")
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleAppBackgroundTransition(inBackground: false, reason: "亮屏活跃")
+            },
+        ]
+
+        // 3) 启动导航级后台定位（蓝条指示器 + automotiveNavigation + 不自动暂停）
+        startLocationUpdatesOnMain()
+    }
+
+    private func stopMainThreadServices() {
+        lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        lifecycleObservers.removeAll()
+        stopLocationUpdatesOnMain()
+        backgroundKeepAlive.stop()
+    }
+
+    private func handleAppBackgroundTransition(inBackground: Bool, reason: String) {
+        stateLock.lock()
+        let changed = (_isAppInBackground != inBackground)
+        _isAppInBackground = inBackground
+        stateLock.unlock()
+        guard changed else { return }
+
+        queue.async { [weak self] in
+            guard let self, self.isRunning else { return }
+            if inBackground {
+                self.activeSnapshotter?.cancel()
+                self.activeSnapshotter = nil
+                self.appendLog("\(reason)：自动切换纯 CPU 锁屏矢量渲染持续推流")
+                self.frameDirty = true
+                self.drawAndPushFrameLocked(forceKeyFrame: true)
+            } else {
+                self.appendLog("\(reason)：恢复前台渲染")
+                self.frameDirty = true
+                if self.renderStyle != "vector" {
+                    self.requestMapSnapshotLocked(force: true)
+                }
+                self.drawAndPushFrameLocked(forceKeyFrame: true)
+            }
+        }
     }
 
     // MARK: - 参数解析与坐标转换
@@ -552,22 +701,31 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func applyStartArgsLocked(_ obj: [String: Any]) {
-        maxWidth = max(320, min(3840, (obj["width"] as? NSNumber)?.intValue ?? 1280))
-        maxHeight = max(240, min(2160, (obj["height"] as? NSNumber)?.intValue ?? 720))
+        maxWidth = max(320, min(3840, (obj["width"] as? NSNumber)?.intValue ?? 1600))
+        maxHeight = max(240, min(2160, (obj["height"] as? NSNumber)?.intValue ?? 770))
         canvasWidth = (maxWidth / 2) * 2
         canvasHeight = (maxHeight / 2) * 2
-        dark = (obj["dark"] as? Bool) ?? ((obj["dark"] as? String) == "true")
+        dark = (obj["dark"] as? Bool) ?? ((obj["dark"] as? String) != "false")
         cruise = (obj["cruise"] as? Bool) ?? ((obj["cruise"] as? String) == "true")
-        overview = false
+        overview = (obj["overview"] as? Bool) ?? false
+        renderStyle = Self.nonEmptyString(obj["renderStyle"]) ?? "auto"
         headingMode = Self.nonEmptyString(obj["headingMode"]) ?? "Route"
         routeBearing = (obj["heading"] as? NSNumber)?.doubleValue ?? 0.0
         guidanceAction = Self.nonEmptyString(obj["action"]) ?? "STRAIGHT"
+        turnSymbol = Self.nonEmptyString(obj["turnSymbol"]) ?? Self.symbolName(forAction: guidanceAction)
         guidanceDistance = (obj["guidanceDistance"] as? String) ?? ""
         guidanceTitle = Self.nonEmptyString(obj["guidanceTitle"]) ?? (cruise ? "自由巡航" : "沿路线行驶")
+        roadName = (obj["roadName"] as? String) ?? ""
+        remainingText = (obj["remainingText"] as? String) ?? ""
         tripTitle = Self.nonEmptyString(obj["tripTitle"]) ?? (cruise ? "巡航模式" : "导航中")
         tripDetail = (obj["tripDetail"] as? String) ?? ""
+        vehicleName = Self.nonEmptyString(obj["vehicleName"]) ?? "AE3 Pro"
+        socText = Self.nonEmptyString(obj["socText"]) ?? "--%"
+        rangeText = Self.nonEmptyString(obj["rangeText"]) ?? "-- km"
+        voltageText = (obj["voltageText"] as? String) ?? ""
+        powerText = (obj["powerText"] as? String) ?? ""
         speedUnit = Self.nonEmptyString(obj["speedUnit"]) ?? "km/h"
-        speedOverrideText = nil
+        speedOverrideText = Self.nonEmptyString(obj["speedText"])
 
         if let orig = obj["origin"] as? [String: Any], let c = Self.parseGcjCoord(orig) {
             originGcj = c
@@ -585,12 +743,24 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             routeGcj = []
         }
         currentHeading = desiredBearingLocked()
+        frameDirty = true
     }
 
     private func desiredBearingLocked() -> Double {
         if overview || headingMode == "North" { return 0.0 }
         if headingMode == "Phone", let hd = phoneHeading { return hd }
         return routeBearing
+    }
+
+    private static func symbolName(forAction action: String) -> String {
+        let upper = action.uppercased()
+        if upper.contains("SLIGHT_LEFT") || upper.contains("左前") { return "arrow.up.left" }
+        if upper.contains("SLIGHT_RIGHT") || upper.contains("右前") { return "arrow.up.right" }
+        if upper.contains("LEFT") || upper.contains("左转") { return "arrow.turn.up.left" }
+        if upper.contains("RIGHT") || upper.contains("右转") { return "arrow.turn.up.right" }
+        if upper.contains("UTURN") || upper.contains("TURN") || upper.contains("掉头") { return "arrow.uturn.down" }
+        if upper.contains("ARRIVE") || upper.contains("到达") { return "flag.checkered" }
+        return "arrow.up"
     }
 
     private static func parseGcjCoord(_ dict: [String: Any]) -> CLLocationCoordinate2D? {
@@ -603,7 +773,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
 
-    /// CoreLocation 返回硬件 WGS-84 坐标，在中国大陆需转为 GCJ-02 才能与 Apple MapKit 高德底图对齐。
+    /// CoreLocation 返回硬件 WGS-84 坐标，在中国大陆需转为 GCJ-02 才能与 Apple MapKit / 高德路线对齐。
     private static func wgs84ToGcj02(lat wgsLat: Double, lon wgsLon: Double) -> CLLocationCoordinate2D {
         if wgsLon < 72.004 || wgsLon > 137.8347 || wgsLat < 0.8293 || wgsLat > 55.8271 {
             return CLLocationCoordinate2D(latitude: wgsLat, longitude: wgsLon)
@@ -633,15 +803,18 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         return CLLocationCoordinate2D(latitude: wgsLat + dLat, longitude: wgsLon + dLon)
     }
 
-    // MARK: - 主线程实时定位（GPS 车速与位置更新）
+    // MARK: - 主线程实时定位（GPS 车速与锁屏后台位置跟踪）
 
     private func startLocationUpdatesOnMain() {
         stopLocationUpdatesOnMain()
         let mgr = CLLocationManager()
         mgr.delegate = self
         mgr.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        mgr.distanceFilter = 5
-        mgr.allowsBackgroundLocationUpdates = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("location") == true
+        mgr.activityType = .automotiveNavigation
+        mgr.distanceFilter = 3
+        let hasBgLocation = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("location") == true
+        mgr.allowsBackgroundLocationUpdates = hasBgLocation
+        mgr.showsBackgroundLocationIndicator = hasBgLocation
         mgr.pausesLocationUpdatesAutomatically = false
         let auth = mgr.authorizationStatus
         if auth == .notDetermined {
@@ -682,18 +855,23 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         queue.async {
             guard self.isRunning else { return }
             self.originGcj = coord
-            if let course, speedKph >= 4.0 {
+            if let course, speedKph >= 3.5 {
                 self.routeBearing = course
             }
-            let moved: Double
-            if let prev = self.lastSnapshotOrigin {
-                moved = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
-                    .distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude))
-            } else {
-                moved = 999.0
-            }
-            if moved >= 12.0 {
-                self.requestMapSnapshotLocked(force: false)
+            self.currentHeading = self.desiredBearingLocked()
+            self.frameDirty = true
+
+            if !self.isAppInBackground && self.renderStyle != "vector" {
+                let moved: Double
+                if let prev = self.lastSnapshotOrigin {
+                    moved = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                        .distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude))
+                } else {
+                    moved = 999.0
+                }
+                if moved >= 12.0 {
+                    self.requestMapSnapshotLocked(force: false)
+                }
             }
             self.drawAndPushFrameLocked(forceKeyFrame: false)
         }
@@ -706,17 +884,24 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             guard self.isRunning else { return }
             self.phoneHeading = raw
             if self.headingMode == "Phone" && !self.overview {
+                self.currentHeading = raw
+                self.frameDirty = true
                 let delta = abs(((raw - self.lastSnapshotHeading) + 540.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
-                if delta >= 10.0 {
-                    self.requestMapSnapshotLocked(force: false)
+                if !self.isAppInBackground && self.renderStyle != "vector" {
+                    if delta >= 10.0 {
+                        self.requestMapSnapshotLocked(force: false)
+                    }
+                } else if delta >= 5.0 {
+                    self.drawAndPushFrameLocked(forceKeyFrame: false)
                 }
             }
         }
     }
 
-    // MARK: - MKMapSnapshotter 离屏地图渲染 + CoreGraphics HUD 叠加
+    // MARK: - MKMapSnapshotter 离屏地图渲染（仅前台启用）+ 纯 CPU Z-Link OLED 矢量渲染（锁屏无缝接管）
 
     private func requestMapSnapshotLocked(force: Bool) {
+        guard !isAppInBackground, renderStyle != "vector" else { return }
         guard let origin = originGcj else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if !force && now - lastSnapshotAt < 1.2 { return }
@@ -776,9 +961,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             self.activeSnapshotter = nil
             if let snapshot {
                 self.lastSnapshot = snapshot
+                self.frameDirty = true
                 self.drawAndPushFrameLocked(forceKeyFrame: false)
             } else if let error {
-                self.appendLog("地图快照暂不可用: \(error.localizedDescription)")
+                self.appendLog("实景地图暂不可用，自动使用纯 CPU 矢量图: \(error.localizedDescription)")
+                self.frameDirty = true
+                self.drawAndPushFrameLocked(forceKeyFrame: false)
             }
         }
     }
@@ -786,16 +974,33 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private func drawAndPushFrameLocked(forceKeyFrame: Bool) {
         let size = CGSize(width: canvasWidth, height: canvasHeight)
         guard size.width >= 64, size.height >= 64 else { return }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        let clockStr = df.string(from: Date())
+        lastClockText = clockStr
+        frameDirty = false
+
+        let inBackground = isAppInBackground
         let snapshot = lastSnapshot
-        let isDark = dark
         let origin = originGcj
         let destination = destinationGcj
         let route = routeGcj
-        let vehicleConnected = isVehicleConnected
+        let heading = overview ? 0.0 : desiredBearingLocked()
+        currentHeading = heading
+
+        let snapshotStale: Bool = {
+            if snapshot == nil { return true }
+            if overview { return false }
+            guard let prev = lastSnapshotOrigin, let cur = origin else { return true }
+            let moved = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                .distance(from: CLLocation(latitude: cur.latitude, longitude: cur.longitude))
+            return moved > 55.0
+        }()
+
+        // 锁屏/后台、用户选择纯黑 OLED 矢量模式、或实景快照不可用/滞后时，无缝使用 100% 纯 CPU CoreGraphics 矢量渲染
+        let useVectorMode = (renderStyle == "vector") || inBackground || snapshotStale
+
         let speedVal = currentSpeedKph
         let speedText: String
         if let override = speedOverrideText, !override.isEmpty {
@@ -806,135 +1011,39 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             speedText = "--"
         }
 
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+
         let image = renderer.image { ctx in
             let cg = ctx.cgContext
-            let rect = CGRect(origin: .zero, size: size)
-
-            // 1) 地图底图（无快照时铺纯色底板保证不黑屏）
-            if let snapshot {
-                snapshot.image.draw(in: rect)
-            } else {
-                (isDark ? UIColor(red: 0.04, green: 0.08, blue: 0.14, alpha: 1) : UIColor(red: 0.90, green: 0.94, blue: 0.96, alpha: 1)).setFill()
-                cg.fill(rect)
+            if useVectorMode {
+                drawZLinkOledVectorFrame(
+                    cg: cg,
+                    size: size,
+                    clockStr: clockStr,
+                    speedText: speedText,
+                    speedVal: max(0, speedVal),
+                    origin: origin,
+                    destination: destination,
+                    route: route,
+                    heading: heading,
+                    inBackground: inBackground
+                )
+            } else if let snapshot {
+                drawMapKitSnapshotFrame(
+                    cg: cg,
+                    size: size,
+                    snapshot: snapshot,
+                    clockStr: clockStr,
+                    speedText: speedText,
+                    origin: origin,
+                    destination: destination,
+                    route: route,
+                    heading: heading
+                )
             }
-
-            // 2) 导航路线与起终点标记
-            if let snapshot {
-                if !cruise && route.count >= 2 {
-                    let path = UIBezierPath()
-                    for (idx, pt) in route.enumerated() {
-                        let p = snapshot.point(for: pt)
-                        if idx == 0 { path.move(to: p) } else { path.addLine(to: p) }
-                    }
-                    path.lineJoinStyle = .round
-                    path.lineCapStyle = .round
-                    UIColor(red: 0.0, green: 0.22, blue: 0.48, alpha: 0.88).setStroke()
-                    path.lineWidth = max(10, min(size.width, size.height) * 0.022)
-                    path.stroke()
-                    UIColor(red: 0.14, green: 0.72, blue: 1.0, alpha: 1.0).setStroke()
-                    path.lineWidth = max(6, min(size.width, size.height) * 0.013)
-                    path.stroke()
-                }
-                if !cruise, let dest = destination {
-                    let dp = snapshot.point(for: dest)
-                    let r = max(8, min(size.width, size.height) * 0.018)
-                    UIColor.white.setFill()
-                    cg.fillEllipse(in: CGRect(x: dp.x - r - 3, y: dp.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
-                    UIColor(red: 1.0, green: 0.34, blue: 0.20, alpha: 1).setFill()
-                    cg.fillEllipse(in: CGRect(x: dp.x - r, y: dp.y - r, width: r * 2, height: r * 2))
-                }
-                if let orig = origin {
-                    let op = snapshot.point(for: orig)
-                    let r = max(10, min(size.width, size.height) * 0.022)
-                    UIColor(red: 0.18, green: 0.65, blue: 1.0, alpha: 0.28).setFill()
-                    cg.fillEllipse(in: CGRect(x: op.x - r * 1.9, y: op.y - r * 1.9, width: r * 3.8, height: r * 3.8))
-                    UIColor.white.setFill()
-                    cg.fillEllipse(in: CGRect(x: op.x - r - 3, y: op.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
-                    UIColor(red: 0.05, green: 0.52, blue: 1.0, alpha: 1).setFill()
-                    cg.fillEllipse(in: CGRect(x: op.x - r, y: op.y - r, width: r * 2, height: r * 2))
-                }
-            }
-
-            // 3) 导航 HUD 叠加层（对齐 ProjectionHudLayout 比例）
-            let landscape = size.width >= size.height
-            let scale = min(size.width / (landscape ? 760.0 : 560.0), size.height / 480.0)
-            let inset = 16.0 * scale
-            let corner = 24.0 * scale
-            let cardW = size.width * (landscape ? 0.42 : 0.66)
-            let guidanceH = 168.0 * scale
-            let tripH = 116.0 * scale
-            let speedD = 124.0 * scale
-
-            let panelBg = isDark ? UIColor(red: 0.04, green: 0.09, blue: 0.15, alpha: 0.90) : UIColor(white: 1.0, alpha: 0.94)
-            let panelBorder = isDark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 0.0, alpha: 0.08)
-            let fgColor = isDark ? UIColor.white : UIColor(red: 0.04, green: 0.08, blue: 0.13, alpha: 1.0)
-            let mutedColor = isDark ? UIColor(red: 0.71, green: 0.78, blue: 0.87, alpha: 1.0) : UIColor(red: 0.28, green: 0.34, blue: 0.42, alpha: 1.0)
-            let accentColor = isDark ? UIColor(red: 0.35, green: 0.89, blue: 0.99, alpha: 1.0) : UIColor(red: 0.0, green: 0.42, blue: 0.71, alpha: 1.0)
-
-            // 左上：转向引导卡
-            let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
-            let gPath = UIBezierPath(roundedRect: guidanceRect, cornerRadius: corner)
-            panelBg.setFill(); gPath.fill()
-            panelBorder.setStroke(); gPath.lineWidth = max(1, 1.2 * scale); gPath.stroke()
-
-            let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 34 * scale, width: 68 * scale, height: 68 * scale)
-            Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
-
-            let textX = iconBox.maxX + 14 * scale
-            let textW = guidanceRect.maxX - textX - 16 * scale
-            let distStr = guidanceDistance.isEmpty ? (cruise ? "巡航" : "前方") : guidanceDistance
-            let distAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: max(18, 36 * scale), weight: .bold),
-                .foregroundColor: fgColor,
-            ]
-            (distStr as NSString).draw(in: CGRect(x: textX, y: guidanceRect.minY + 24 * scale, width: textW, height: 48 * scale), withAttributes: distAttr)
-
-            let titleAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: max(14, 24 * scale), weight: .semibold),
-                .foregroundColor: mutedColor,
-            ]
-            (guidanceTitle as NSString).draw(in: CGRect(x: textX, y: guidanceRect.minY + 84 * scale, width: textW, height: 62 * scale), withAttributes: titleAttr)
-
-            // 左下：行程摘要卡
-            let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
-            let tPath = UIBezierPath(roundedRect: tripRect, cornerRadius: corner)
-            panelBg.setFill(); tPath.fill()
-            panelBorder.setStroke(); tPath.lineWidth = max(1, 1.2 * scale); tPath.stroke()
-
-            let tripTitleAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: max(16, 30 * scale), weight: .bold),
-                .foregroundColor: fgColor,
-            ]
-            (tripTitle as NSString).draw(in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 18 * scale, width: tripRect.width - 40 * scale, height: 40 * scale), withAttributes: tripTitleAttr)
-
-            let tripSubAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: max(12, 20 * scale), weight: .medium),
-                .foregroundColor: mutedColor,
-            ]
-            let subText = tripDetail.isEmpty ? (vehicleConnected ? "车机已连接" : "等待车机 Wi-Fi 接入") : tripDetail
-            (subText as NSString).draw(in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 64 * scale, width: tripRect.width - 40 * scale, height: 34 * scale), withAttributes: tripSubAttr)
-
-            // 右上：实时车速圆环
-            let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
-            let sPath = UIBezierPath(ovalIn: speedRect)
-            panelBg.setFill(); sPath.fill()
-            panelBorder.setStroke(); sPath.lineWidth = max(1, 1.4 * scale); sPath.stroke()
-
-            let para = NSMutableParagraphStyle()
-            para.alignment = .center
-            let speedAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: max(18, 38 * scale), weight: .bold),
-                .foregroundColor: fgColor,
-                .paragraphStyle: para,
-            ]
-            (speedText as NSString).draw(in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), withAttributes: speedAttr)
-
-            let unitAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: max(10, 16 * scale), weight: .medium),
-                .foregroundColor: mutedColor,
-                .paragraphStyle: para,
-            ]
-            (speedUnit as NSString).draw(in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), withAttributes: unitAttr)
         }
 
         lastComposedImage = image
@@ -948,6 +1057,553 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         if let cgImage = image.cgImage, let buffer = makePixelBufferLocked(from: cgImage, width: config?.width ?? canvasWidth, height: config?.height ?? canvasHeight) {
             lastPixelBuffer = buffer
             encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || latestFrame == nil)
+        }
+    }
+
+    // MARK: - 渲染模式 A：Z-Link 纯黑 OLED 双栏矢量仪表（100% 纯 CPU CoreGraphics，锁屏永不断更）
+
+    private func drawZLinkOledVectorFrame(
+        cg: CGContext,
+        size: CGSize,
+        clockStr: String,
+        speedText: String,
+        speedVal: Double,
+        origin: CLLocationCoordinate2D?,
+        destination: CLLocationCoordinate2D?,
+        route: [CLLocationCoordinate2D],
+        heading: Double,
+        inBackground: Bool
+    ) {
+        let rect = CGRect(origin: .zero, size: size)
+        UIColor.black.setFill()
+        cg.fill(rect)
+
+        // 统一以 1024×600 逻辑坐标系按画幅等比自适应（兼容 1600×770 / 1280×720 / 1024×600 / 800×480）
+        let logicalW: CGFloat = 1024
+        let logicalH: CGFloat = max(480, min(640, logicalW * (size.height / max(1, size.width))))
+        cg.saveGState()
+        cg.scaleBy(x: size.width / logicalW, y: size.height / logicalH)
+
+        let cardBg = UIColor(red: 16/255, green: 20/255, blue: 28/255, alpha: 1)
+        let cardStroke = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.30)
+        let cyan = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
+        let blue = UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1)
+        let green = UIColor(red: 34/255, green: 197/255, blue: 94/255, alpha: 1)
+        let amber = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+
+        let pad: CGFloat = 20
+        let leftW: CGFloat = 398
+        let cardH = logicalH - pad * 2
+        let leftRect = CGRect(x: pad, y: pad, width: leftW, height: cardH)
+        Self.fillRoundedRect(cg: cg, rect: leftRect, radius: 24, fill: cardBg, stroke: cardStroke, lineWidth: 1.5)
+
+        // 顶部状态栏：车型名 + 锁屏矢量标记 + 时间
+        Self.drawText(vehicleName, in: CGRect(x: leftRect.minX + 22, y: leftRect.minY + 18, width: 170, height: 28), font: .systemFont(ofSize: 21, weight: .bold), color: .white)
+        let modeBadge = inBackground ? "锁屏保活" : "OLED 矢量"
+        let badgeRect = CGRect(x: leftRect.minX + 196, y: leftRect.minY + 18, width: 92, height: 26)
+        Self.fillRoundedRect(cg: cg, rect: badgeRect, radius: 13, fill: (inBackground ? green : cyan).withAlphaComponent(0.18), stroke: (inBackground ? green : cyan).withAlphaComponent(0.55), lineWidth: 1)
+        Self.drawText(modeBadge, in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 4, width: badgeRect.width, height: 18), font: .systemFont(ofSize: 13, weight: .bold), color: inBackground ? green : cyan, alignment: .center)
+        Self.drawText(clockStr, in: CGRect(x: leftRect.maxX - 96, y: leftRect.minY + 18, width: 76, height: 28), font: .monospacedDigitSystemFont(ofSize: 21, weight: .semibold), color: UIColor(white: 0.78, alpha: 1), alignment: .right)
+
+        let footerHeight: CGFloat = 92
+        let contentTop = leftRect.minY + 60
+        let contentBottom = leftRect.maxY - footerHeight - 10
+        let contentH = max(140, contentBottom - contentTop)
+
+        let hasRouteNav = !cruise && (destination != nil || route.count >= 2)
+        if hasRouteNav {
+            // 转向大图标（优先 SF Symbol，保持与 Z-Link 一致）
+            let iconRect = CGRect(x: leftRect.minX + 22, y: contentTop + 8, width: 96, height: 96)
+            let symCfg = UIImage.SymbolConfiguration(pointSize: 68, weight: .bold)
+            if let sym = UIImage(systemName: turnSymbol, withConfiguration: symCfg)?.withTintColor(cyan, renderingMode: .alwaysOriginal) {
+                let sz = sym.size
+                sym.draw(in: CGRect(x: iconRect.midX - sz.width * 0.5, y: iconRect.midY - sz.height * 0.5, width: sz.width, height: sz.height))
+            } else {
+                Self.drawManeuverArrow(in: cg, rect: iconRect, action: guidanceAction, color: cyan)
+            }
+
+            // 距下一路口距离 + 当前/下一道路名
+            let distStr = guidanceDistance.isEmpty ? "前方" : guidanceDistance
+            Self.drawText(distStr, in: CGRect(x: leftRect.minX + 132, y: contentTop + 12, width: leftRect.width - 152, height: 56), font: .monospacedDigitSystemFont(ofSize: 44, weight: .bold), color: .white)
+            let roadLabel = roadName.isEmpty ? "前方路口" : roadName
+            Self.drawText(roadLabel, in: CGRect(x: leftRect.minX + 132, y: contentTop + 70, width: leftRect.width - 152, height: 28), font: .systemFont(ofSize: 19, weight: .semibold), color: cyan)
+
+            // 中文转向提示（最多 2 行）
+            let hintY = contentTop + min(114, contentH * 0.42)
+            Self.drawText(guidanceTitle, in: CGRect(x: leftRect.minX + 22, y: hintY, width: leftRect.width - 44, height: 74), font: .systemFont(ofSize: 24, weight: .semibold), color: .white, lines: 2)
+
+            // 剩余里程/ETA + 终点名
+            let remainLabel = !remainingText.isEmpty ? remainingText : (!tripDetail.isEmpty ? tripDetail : "正在导航中")
+            Self.drawText(remainLabel, in: CGRect(x: leftRect.minX + 22, y: contentBottom - 62, width: leftRect.width - 44, height: 28), font: .monospacedDigitSystemFont(ofSize: 21, weight: .semibold), color: green)
+            Self.drawText("终点：\(tripTitle)", in: CGRect(x: leftRect.minX + 22, y: contentBottom - 30, width: leftRect.width - 44, height: 24), font: .systemFont(ofSize: 16, weight: .regular), color: UIColor(white: 0.65, alpha: 1))
+        } else {
+            // 自由巡航态：超大实时车速 + 车机连线提示
+            let bigY = contentTop + max(10, (contentH - 190) * 0.35)
+            Self.drawText(speedText, in: CGRect(x: leftRect.minX + 20, y: bigY, width: leftRect.width - 40, height: 112), font: .monospacedDigitSystemFont(ofSize: 100, weight: .bold), color: .white, alignment: .center)
+            Self.drawText(speedUnit, in: CGRect(x: leftRect.minX + 20, y: bigY + 108, width: leftRect.width - 40, height: 26), font: .systemFont(ofSize: 21, weight: .semibold), color: cyan, alignment: .center)
+            let stateHint = isVehicleConnected ? "极核仪表巡航推流已连接" : "等待极核车机 Wi-Fi 接入"
+            Self.drawText(stateHint, in: CGRect(x: leftRect.minX + 20, y: bigY + 144, width: leftRect.width - 40, height: 26), font: .systemFont(ofSize: 18, weight: .semibold), color: isVehicleConnected ? green : amber, alignment: .center)
+        }
+
+        // 左卡底部 3 联车况条：车速 / 电量 / 软件续航
+        let dividerY = leftRect.maxY - footerHeight
+        cg.setStrokeColor(UIColor(white: 1, alpha: 0.12).cgColor)
+        cg.setLineWidth(1)
+        cg.move(to: CGPoint(x: leftRect.minX + 22, y: dividerY))
+        cg.addLine(to: CGPoint(x: leftRect.maxX - 22, y: dividerY))
+        cg.strokePath()
+
+        let colW = (leftRect.width - 36) / 3.0
+        let colY = dividerY + 14
+        let socInt = Int(socText.filter { $0.isNumber }) ?? 80
+        let socColor = socInt <= 20 ? UIColor.systemRed : (socInt <= 45 ? amber : green)
+        Self.drawMetricColumn(title: "车速", value: speedText, unit: "km/h", x: leftRect.minX + 18, y: colY, width: colW, valueColor: .white)
+        Self.drawMetricColumn(title: "电量", value: socText, unit: "", x: leftRect.minX + 18 + colW, y: colY, width: colW, valueColor: socColor)
+        Self.drawMetricColumn(title: "预估续航", value: rangeText, unit: "", x: leftRect.minX + 18 + colW * 2, y: colY, width: colW, valueColor: blue)
+
+        // 右侧矢量导航地图面板
+        let mapX = leftRect.maxX + 18
+        let mapRect = CGRect(x: mapX, y: pad, width: logicalW - mapX - pad, height: cardH)
+        Self.fillRoundedRect(cg: cg, rect: mapRect, radius: 24, fill: UIColor(red: 10/255, green: 14/255, blue: 22/255, alpha: 1), stroke: UIColor(white: 1, alpha: 0.10), lineWidth: 1)
+
+        cg.saveGState()
+        UIBezierPath(roundedRect: mapRect, cornerRadius: 24).addClip()
+        Self.drawMapGrid(cg: cg, rect: mapRect)
+
+        if !cruise && route.count >= 2 {
+            if overview || origin == nil {
+                Self.drawOverviewVectorRoute(cg: cg, rect: mapRect, route: route, rider: origin, cyan: cyan, green: green, amber: amber, blue: blue)
+            } else if let rider = origin {
+                Self.drawHeadingUpVectorRoute(
+                    cg: cg,
+                    rect: mapRect,
+                    route: route,
+                    rider: rider,
+                    destination: destination ?? route.last,
+                    headingDeg: heading,
+                    speedKph: speedVal,
+                    cyan: cyan,
+                    green: green,
+                    amber: amber,
+                    blue: blue
+                )
+            }
+        } else {
+            Self.drawCruiseVectorRadar(
+                cg: cg,
+                rect: mapRect,
+                headingDeg: heading,
+                vehicleName: vehicleName,
+                voltageText: voltageText,
+                powerText: powerText,
+                cyan: cyan,
+                blue: blue
+            )
+        }
+
+        // 右上角罗盘 / 朝向胶囊
+        let compassRect = CGRect(x: mapRect.maxX - 134, y: mapRect.minY + 14, width: 118, height: 30)
+        Self.fillRoundedRect(cg: cg, rect: compassRect, radius: 15, fill: UIColor.black.withAlphaComponent(0.62), stroke: UIColor(white: 1, alpha: 0.16), lineWidth: 1)
+        let headingLabel = overview ? "路线全览" : (headingMode == "North" ? "正北朝上" : "车头朝上")
+        Self.drawText("N · \(headingLabel)", in: CGRect(x: compassRect.minX + 6, y: compassRect.minY + 6, width: compassRect.width - 12, height: 18), font: .systemFont(ofSize: 13, weight: .semibold), color: UIColor(white: 0.88, alpha: 1), alignment: .center)
+
+        cg.restoreGState()
+        cg.restoreGState()
+    }
+
+    // MARK: - 渲染模式 B：前台 Apple MapKit 实景地图 + Z-Link 增强 HUD 叠加
+
+    private func drawMapKitSnapshotFrame(
+        cg: CGContext,
+        size: CGSize,
+        snapshot: MKMapSnapshotter.Snapshot,
+        clockStr: String,
+        speedText: String,
+        origin: CLLocationCoordinate2D?,
+        destination: CLLocationCoordinate2D?,
+        route: [CLLocationCoordinate2D],
+        heading: Double
+    ) {
+        let rect = CGRect(origin: .zero, size: size)
+        let isDark = dark
+        snapshot.image.draw(in: rect)
+
+        // 路线与起终点标记
+        if !cruise && route.count >= 2 {
+            let path = UIBezierPath()
+            for (idx, pt) in route.enumerated() {
+                let p = snapshot.point(for: pt)
+                if idx == 0 { path.move(to: p) } else { path.addLine(to: p) }
+            }
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
+            UIColor(red: 0.0, green: 0.22, blue: 0.48, alpha: 0.88).setStroke()
+            path.lineWidth = max(10, min(size.width, size.height) * 0.022)
+            path.stroke()
+            UIColor(red: 0.14, green: 0.76, blue: 1.0, alpha: 1.0).setStroke()
+            path.lineWidth = max(6, min(size.width, size.height) * 0.013)
+            path.stroke()
+        }
+        if !cruise, let dest = destination {
+            let dp = snapshot.point(for: dest)
+            let r = max(8, min(size.width, size.height) * 0.018)
+            UIColor.white.setFill()
+            cg.fillEllipse(in: CGRect(x: dp.x - r - 3, y: dp.y - r - 3, width: (r + 3) * 2, height: (r + 3) * 2))
+            UIColor(red: 1.0, green: 0.34, blue: 0.20, alpha: 1).setFill()
+            cg.fillEllipse(in: CGRect(x: dp.x - r, y: dp.y - r, width: r * 2, height: r * 2))
+        }
+        if let orig = origin {
+            let op = snapshot.point(for: orig)
+            let r = max(12, min(size.width, size.height) * 0.024)
+            let relAngle: CGFloat = overview ? CGFloat(heading * .pi / 180.0) : 0
+            Self.drawRiderChevron(cg: cg, at: op, radius: r, rotationRad: relAngle)
+        }
+
+        // HUD 叠加层
+        let landscape = size.width >= size.height
+        let scale = min(size.width / (landscape ? 760.0 : 560.0), size.height / 480.0)
+        let inset = 16.0 * scale
+        let corner = 24.0 * scale
+        let cardW = size.width * (landscape ? 0.42 : 0.66)
+        let guidanceH = 178.0 * scale
+        let tripH = 122.0 * scale
+        let speedD = 124.0 * scale
+
+        let panelBg = isDark ? UIColor(red: 0.04, green: 0.09, blue: 0.15, alpha: 0.90) : UIColor(white: 1.0, alpha: 0.94)
+        let panelBorder = isDark ? UIColor(white: 1.0, alpha: 0.14) : UIColor(white: 0.0, alpha: 0.08)
+        let fgColor = isDark ? UIColor.white : UIColor(red: 0.04, green: 0.08, blue: 0.13, alpha: 1.0)
+        let mutedColor = isDark ? UIColor(red: 0.71, green: 0.78, blue: 0.87, alpha: 1.0) : UIColor(red: 0.28, green: 0.34, blue: 0.42, alpha: 1.0)
+        let accentColor = isDark ? UIColor(red: 0.35, green: 0.89, blue: 0.99, alpha: 1.0) : UIColor(red: 0.0, green: 0.42, blue: 0.71, alpha: 1.0)
+
+        // 左上：转向引导卡
+        let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
+        Self.fillRoundedRect(cg: cg, rect: guidanceRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+
+        let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 36 * scale, width: 72 * scale, height: 72 * scale)
+        let symCfg = UIImage.SymbolConfiguration(pointSize: max(24, 52 * scale), weight: .bold)
+        if let sym = UIImage(systemName: turnSymbol, withConfiguration: symCfg)?.withTintColor(accentColor, renderingMode: .alwaysOriginal) {
+            let sz = sym.size
+            sym.draw(in: CGRect(x: iconBox.midX - sz.width * 0.5, y: iconBox.midY - sz.height * 0.5, width: sz.width, height: sz.height))
+        } else {
+            Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
+        }
+
+        let textX = iconBox.maxX + 14 * scale
+        let textW = guidanceRect.maxX - textX - 16 * scale
+        let distStr = guidanceDistance.isEmpty ? (cruise ? "自由巡航" : "前方") : guidanceDistance
+        Self.drawText(distStr, in: CGRect(x: textX, y: guidanceRect.minY + 18 * scale, width: textW, height: 46 * scale), font: .monospacedDigitSystemFont(ofSize: max(18, 36 * scale), weight: .bold), color: fgColor)
+        if !roadName.isEmpty {
+            Self.drawText(roadName, in: CGRect(x: textX, y: guidanceRect.minY + 64 * scale, width: textW, height: 24 * scale), font: .systemFont(ofSize: max(12, 18 * scale), weight: .semibold), color: accentColor)
+        }
+        Self.drawText(guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 76 : 92) * scale, width: textW, height: 70 * scale), font: .systemFont(ofSize: max(14, 22 * scale), weight: .semibold), color: mutedColor, lines: 2)
+
+        // 左下：行程摘要 + 电量续航 + 时钟
+        let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
+        Self.fillRoundedRect(cg: cg, rect: tripRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+
+        let topLine = !remainingText.isEmpty ? remainingText : tripTitle
+        Self.drawText(topLine, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 16 * scale, width: tripRect.width - 104 * scale, height: 38 * scale), font: .systemFont(ofSize: max(16, 28 * scale), weight: .bold), color: fgColor)
+        Self.drawText(clockStr, in: CGRect(x: tripRect.maxX - 88 * scale, y: tripRect.minY + 18 * scale, width: 68 * scale, height: 32 * scale), font: .monospacedDigitSystemFont(ofSize: max(13, 21 * scale), weight: .semibold), color: mutedColor, alignment: .right)
+
+        let vehicleLine = "\(vehicleName) · 电量 \(socText) · 续航 \(rangeText)"
+        let subText = tripDetail.isEmpty ? vehicleLine : "\(tripDetail) · \(socText) · \(rangeText)"
+        Self.drawText(subText, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 62 * scale, width: tripRect.width - 40 * scale, height: 36 * scale), font: .systemFont(ofSize: max(12, 19 * scale), weight: .medium), color: mutedColor)
+
+        // 右上：实时车速圆环
+        let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
+        let sPath = UIBezierPath(ovalIn: speedRect)
+        panelBg.setFill(); sPath.fill()
+        panelBorder.setStroke(); sPath.lineWidth = max(1, 1.4 * scale); sPath.stroke()
+
+        Self.drawText(speedText, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), font: .monospacedDigitSystemFont(ofSize: max(18, 38 * scale), weight: .bold), color: fgColor, alignment: .center)
+        Self.drawText(speedUnit, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), font: .systemFont(ofSize: max(10, 16 * scale), weight: .medium), color: mutedColor, alignment: .center)
+    }
+
+    // MARK: - 纯 CPU 矢量路线与车头朝上旋转绘制
+
+    private static func drawMapGrid(cg: CGContext, rect: CGRect) {
+        cg.setStrokeColor(UIColor(white: 1, alpha: 0.045).cgColor)
+        cg.setLineWidth(1)
+        var x = rect.minX + 36
+        while x < rect.maxX {
+            cg.move(to: CGPoint(x: x, y: rect.minY))
+            cg.addLine(to: CGPoint(x: x, y: rect.maxY))
+            x += 52
+        }
+        var y = rect.minY + 36
+        while y < rect.maxY {
+            cg.move(to: CGPoint(x: rect.minX, y: y))
+            cg.addLine(to: CGPoint(x: rect.maxX, y: y))
+            y += 52
+        }
+        cg.strokePath()
+    }
+
+    private static func drawHeadingUpVectorRoute(
+        cg: CGContext,
+        rect: CGRect,
+        route: [CLLocationCoordinate2D],
+        rider: CLLocationCoordinate2D,
+        destination: CLLocationCoordinate2D?,
+        headingDeg: Double,
+        speedKph: Double,
+        cyan: UIColor,
+        green: UIColor,
+        amber: UIColor,
+        blue: UIColor
+    ) {
+        let cosLat = max(0.2, cos(rider.latitude * .pi / 180.0))
+        let theta = headingDeg * .pi / 180.0
+        let sinT = sin(theta)
+        let cosT = cos(theta)
+
+        // 按车速动态调整视野半径（低速 280m 看清近路口，高速 520m 提前看清远弯道）
+        let aheadMeters = max(280.0, min(560.0, 280.0 + speedKph * 4.5))
+        let pixelsPerMeter = (rect.height * 0.62) / CGFloat(aheadMeters)
+        let anchor = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.68)
+
+        func project(_ c: CLLocationCoordinate2D) -> CGPoint {
+            let dx = (c.longitude - rider.longitude) * cosLat * 111_320.0
+            let dy = (c.latitude - rider.latitude) * 111_320.0
+            let rightM = dx * cosT - dy * sinT
+            let forwardM = dx * sinT + dy * cosT
+            return CGPoint(
+                x: anchor.x + CGFloat(rightM) * pixelsPerMeter,
+                y: anchor.y - CGFloat(forwardM) * pixelsPerMeter
+            )
+        }
+
+        // 查找离骑手最近的轨迹点索引，将已走路段与待走路段分层渲染
+        var closestIdx = 0
+        var minDistSq = Double.greatestFiniteMagnitude
+        for (idx, pt) in route.enumerated() {
+            let dx = (pt.longitude - rider.longitude) * cosLat
+            let dy = pt.latitude - rider.latitude
+            let d2 = dx * dx + dy * dy
+            if d2 < minDistSq {
+                minDistSq = d2
+                closestIdx = idx
+            }
+        }
+
+        let projected = route.map(project)
+
+        // 1) 已驶过路段（暗灰蓝）
+        if closestIdx > 0 {
+            let passed = UIBezierPath()
+            passed.move(to: projected[0])
+            for i in 1...closestIdx { passed.addLine(to: projected[i]) }
+            passed.lineCapStyle = .round
+            passed.lineJoinStyle = .round
+            passed.lineWidth = 7
+            UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.45).setStroke()
+            passed.stroke()
+        }
+
+        // 2) 待行驶路线（外层青色辉光 + 核心高亮路径）
+        if closestIdx < projected.count - 1 {
+            let upcoming = UIBezierPath()
+            upcoming.move(to: projected[closestIdx])
+            for i in (closestIdx + 1)..<projected.count { upcoming.addLine(to: projected[i]) }
+            upcoming.lineCapStyle = .round
+            upcoming.lineJoinStyle = .round
+
+            upcoming.lineWidth = 22
+            cyan.withAlphaComponent(0.24).setStroke()
+            upcoming.stroke()
+
+            upcoming.lineWidth = 8.5
+            cyan.setStroke()
+            upcoming.stroke()
+        }
+
+        // 3) 起终点标记（落入视野内时绘制）
+        if let firstPt = projected.first, rect.insetBy(dx: -20, dy: -20).contains(firstPt) {
+            drawDot(cg: cg, at: firstPt, radius: 7.5, color: green)
+        }
+        if let dest = destination {
+            let dp = project(dest)
+            if rect.insetBy(dx: -20, dy: -20).contains(dp) {
+                drawDot(cg: cg, at: dp, radius: 13, color: UIColor.white)
+                drawDot(cg: cg, at: dp, radius: 9.5, color: amber)
+            }
+        }
+
+        // 4) 骑手方向箭头（固定朝上）
+        drawDot(cg: cg, at: anchor, radius: 28, color: blue.withAlphaComponent(0.22))
+        drawRiderChevron(cg: cg, at: anchor, radius: 16, rotationRad: 0)
+
+        // 5) 左下角比例尺
+        let scaleMeters: Double = aheadMeters >= 450 ? 200 : 100
+        let barW = CGFloat(scaleMeters) * pixelsPerMeter
+        let barX = rect.minX + 18
+        let barY = rect.maxY - 22
+        cg.setStrokeColor(UIColor(white: 0.78, alpha: 0.75).cgColor)
+        cg.setLineWidth(2)
+        cg.move(to: CGPoint(x: barX, y: barY - 6))
+        cg.addLine(to: CGPoint(x: barX, y: barY))
+        cg.addLine(to: CGPoint(x: barX + barW, y: barY))
+        cg.addLine(to: CGPoint(x: barX + barW, y: barY - 6))
+        cg.strokePath()
+        drawText("\(Int(scaleMeters)) m", in: CGRect(x: barX, y: barY - 24, width: max(60, barW), height: 18), font: .monospacedDigitSystemFont(ofSize: 13, weight: .semibold), color: UIColor(white: 0.80, alpha: 1), alignment: .center)
+    }
+
+    private static func drawOverviewVectorRoute(
+        cg: CGContext,
+        rect: CGRect,
+        route: [CLLocationCoordinate2D],
+        rider: CLLocationCoordinate2D?,
+        cyan: UIColor,
+        green: UIColor,
+        amber: UIColor,
+        blue: UIColor
+    ) {
+        let lats = route.map(\.latitude)
+        let lons = route.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return }
+
+        let midLatRad = ((minLat + maxLat) * 0.5) * .pi / 180.0
+        let cosLat = max(0.2, cos(midLatRad))
+        let spanX = max((maxLon - minLon) * cosLat, 1e-5)
+        let spanY = max(maxLat - minLat, 1e-5)
+
+        let pad: CGFloat = 48
+        let availW = rect.width - pad * 2
+        let availH = rect.height - pad * 2
+        let scale = min(availW / CGFloat(spanX), availH / CGFloat(spanY))
+        let drawW = CGFloat(spanX) * scale
+        let drawH = CGFloat(spanY) * scale
+        let ox = rect.minX + (rect.width - drawW) * 0.5
+        let oy = rect.minY + (rect.height - drawH) * 0.5
+
+        func mapPoint(_ c: CLLocationCoordinate2D) -> CGPoint {
+            let x = ox + CGFloat((c.longitude - minLon) * cosLat) * scale
+            let y = oy + (drawH - CGFloat(c.latitude - minLat) * scale)
+            return CGPoint(x: x, y: y)
+        }
+
+        let pts = route.map(mapPoint)
+        let path = UIBezierPath()
+        path.move(to: pts[0])
+        for p in pts.dropFirst() { path.addLine(to: p) }
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+
+        path.lineWidth = 18
+        cyan.withAlphaComponent(0.25).setStroke()
+        path.stroke()
+
+        path.lineWidth = 6.5
+        cyan.setStroke()
+        path.stroke()
+
+        drawDot(cg: cg, at: pts[0], radius: 8, color: green)
+        drawDot(cg: cg, at: pts[pts.count - 1], radius: 9.5, color: amber)
+
+        if let rider {
+            let rp = mapPoint(rider)
+            if rect.insetBy(dx: 8, dy: 8).contains(rp) {
+                drawDot(cg: cg, at: rp, radius: 16, color: blue.withAlphaComponent(0.32))
+                drawDot(cg: cg, at: rp, radius: 8.5, color: .white)
+                drawDot(cg: cg, at: rp, radius: 5.5, color: blue)
+            }
+        }
+    }
+
+    private static func drawCruiseVectorRadar(
+        cg: CGContext,
+        rect: CGRect,
+        headingDeg: Double,
+        vehicleName: String,
+        voltageText: String,
+        powerText: String,
+        cyan: UIColor,
+        blue: UIColor
+    ) {
+        let center = CGPoint(x: rect.midX, y: rect.midY - 8)
+        for r in [66.0, 124.0, 182.0] {
+            let circle = UIBezierPath(arcCenter: center, radius: CGFloat(r), startAngle: 0, endAngle: .pi * 2, clockwise: true)
+            circle.lineWidth = 1.5
+            cyan.withAlphaComponent(0.20).setStroke()
+            circle.stroke()
+        }
+        // 正北方向指针点（随车头旋转）
+        let theta = headingDeg * .pi / 180.0
+        let northX = center.x - CGFloat(sin(theta)) * 182
+        let northY = center.y - CGFloat(cos(theta)) * 182
+        drawDot(cg: cg, at: CGPoint(x: northX, y: northY), radius: 11, color: UIColor.systemRed.withAlphaComponent(0.88))
+        drawText("N", in: CGRect(x: northX - 9, y: northY - 9, width: 18, height: 18), font: .systemFont(ofSize: 12, weight: .bold), color: .white, alignment: .center)
+
+        drawDot(cg: cg, at: center, radius: 24, color: blue.withAlphaComponent(0.26))
+        drawRiderChevron(cg: cg, at: center, radius: 15, rotationRad: 0)
+
+        let infoParts = [vehicleName, voltageText.isEmpty ? nil : voltageText, powerText.isEmpty ? nil : powerText].compactMap { $0 }
+        let footer = infoParts.isEmpty ? "极核实时巡航 · 锁屏后台持续更新" : infoParts.joined(separator: " · ")
+        drawText(footer, in: CGRect(x: rect.minX + 16, y: rect.maxY - 44, width: rect.width - 32, height: 26), font: .monospacedDigitSystemFont(ofSize: 18, weight: .semibold), color: UIColor(white: 0.74, alpha: 1), alignment: .center)
+    }
+
+    private static func drawRiderChevron(cg: CGContext, at pt: CGPoint, radius: CGFloat, rotationRad: CGFloat) {
+        cg.saveGState()
+        cg.translateBy(x: pt.x, y: pt.y)
+        cg.rotate(by: rotationRad)
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: 0, y: -radius))
+        path.addLine(to: CGPoint(x: radius * 0.76, y: radius * 0.85))
+        path.addLine(to: CGPoint(x: 0, y: radius * 0.42))
+        path.addLine(to: CGPoint(x: -radius * 0.76, y: radius * 0.85))
+        path.close()
+        UIColor(red: 0.08, green: 0.62, blue: 1.0, alpha: 1.0).setFill()
+        path.fill()
+        UIColor.white.setStroke()
+        path.lineWidth = max(2.2, radius * 0.16)
+        path.lineJoinStyle = .round
+        path.stroke()
+        cg.restoreGState()
+    }
+
+    private static func fillRoundedRect(cg: CGContext, rect: CGRect, radius: CGFloat, fill: UIColor, stroke: UIColor? = nil, lineWidth: CGFloat = 1) {
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+        fill.setFill()
+        path.fill()
+        if let stroke {
+            stroke.setStroke()
+            path.lineWidth = lineWidth
+            path.stroke()
+        }
+    }
+
+    private static func drawDot(cg: CGContext, at pt: CGPoint, radius: CGFloat, color: UIColor) {
+        color.setFill()
+        cg.fillEllipse(in: CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2))
+    }
+
+    private static func drawMetricColumn(title: String, value: String, unit: String, x: CGFloat, y: CGFloat, width: CGFloat, valueColor: UIColor) {
+        let combined = unit.isEmpty ? value : "\(value) \(unit)"
+        drawText(combined, in: CGRect(x: x, y: y, width: width, height: 32), font: .monospacedDigitSystemFont(ofSize: 22, weight: .bold), color: valueColor, alignment: .center)
+        drawText(title, in: CGRect(x: x, y: y + 34, width: width, height: 20), font: .systemFont(ofSize: 14, weight: .regular), color: UIColor(white: 0.58, alpha: 1), alignment: .center)
+    }
+
+    private static func drawText(
+        _ text: String,
+        in rect: CGRect,
+        font: UIFont,
+        color: UIColor,
+        alignment: NSTextAlignment = .left,
+        lines: Int = 1
+    ) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        style.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style,
+        ]
+        if lines > 1 {
+            (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs, context: nil)
+        } else {
+            (text as NSString).draw(in: rect, withAttributes: attrs)
         }
     }
 
@@ -1008,7 +1664,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
-            if let buf = self.lastPixelBuffer, self.mediaStarted {
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm"
+            let nowClock = df.string(from: Date())
+            if self.frameDirty || nowClock != self.lastClockText || self.lastPixelBuffer == nil {
+                self.drawAndPushFrameLocked(forceKeyFrame: self.latestFrame == nil)
+            } else if let buf = self.lastPixelBuffer, self.mediaStarted {
                 self.encodePixelBufferLocked(buf, forceKeyFrame: self.latestFrame == nil)
             }
         }
@@ -1016,7 +1677,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         framePumpTimer = timer
     }
 
-    // MARK: - CVPixelBuffer & VideoToolbox H.264 编码
+    // MARK: - CVPixelBuffer & VideoToolbox H.264 编码（支持锁屏/解锁后会话失效自动重建）
 
     private func makePixelBufferLocked(from cgImage: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
         guard width >= 16, height >= 16 else { return nil }
@@ -1093,11 +1754,37 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         encoder = session
     }
 
-    private func encodePixelBufferLocked(_ buffer: CVPixelBuffer, forceKeyFrame: Bool) {
+    private func encodePixelBufferLocked(_ buffer: CVPixelBuffer, forceKeyFrame: Bool, allowRetry: Bool = true) {
+        if encoder == nil, let cfg = config {
+            createEncoderLocked(config: cfg)
+        }
         guard let encoder else { return }
         let pts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
         let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
-        VTCompressionSessionEncodeFrame(encoder, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        if status != noErr {
+            let now = CFAbsoluteTimeGetCurrent()
+            if allowRetry, let cfg = config, now - lastEncoderRebuildAt >= 0.8 {
+                lastEncoderRebuildAt = now
+                appendLog("锁屏/切换导致编码会话失效 (\(status))，正在自动重建 H.264 编码器")
+                createEncoderLocked(config: cfg)
+                encodePixelBufferLocked(buffer, forceKeyFrame: true, allowRetry: false)
+            }
+        }
+    }
+
+    fileprivate func handleEncoderCallbackError(_ status: OSStatus) {
+        queue.async { [weak self] in
+            guard let self, self.isRunning, let cfg = self.config else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - self.lastEncoderRebuildAt >= 1.5 else { return }
+            self.lastEncoderRebuildAt = now
+            self.appendLog("H.264 编码回调异常 (\(status))，已自动重建")
+            self.createEncoderLocked(config: cfg)
+            if let buf = self.lastPixelBuffer {
+                self.encodePixelBufferLocked(buf, forceKeyFrame: true, allowRetry: false)
+            }
+        }
     }
 
     fileprivate func encodedFrame(_ sample: CMSampleBuffer) {
@@ -1454,8 +2141,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 }
 
 private let offscreenNavCastOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-    guard status == noErr, let sampleBuffer, let refcon else { return }
-    Unmanaged<OffscreenNavigationCastEngine>.fromOpaque(refcon).takeUnretainedValue().encodedFrame(sampleBuffer)
+    guard let refcon else { return }
+    let engine = Unmanaged<OffscreenNavigationCastEngine>.fromOpaque(refcon).takeUnretainedValue()
+    guard status == noErr, let sampleBuffer else {
+        if status != noErr {
+            engine.handleEncoderCallbackError(status)
+        }
+        return
+    }
+    engine.encodedFrame(sampleBuffer)
 }
 
 private extension Data {

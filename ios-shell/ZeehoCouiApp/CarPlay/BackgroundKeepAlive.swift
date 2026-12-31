@@ -28,19 +28,24 @@ final class BackgroundKeepAlive {
     var onLog: ((String) -> Void)?
 
     private static let lock = NSLock()
-    private static var holding = false
-    /// True while the keep-alive needs the shared audio session active. Read from any queue.
+    private static var holdCount = 0
+    /// True while at least one subsystem (CarPlay, offscreen cast, or navigation) needs the shared audio session active. Read from any queue.
     static var holdsAudioSession: Bool {
         lock.lock(); defer { lock.unlock() }
-        return holding
+        return holdCount > 0
     }
-    private static func setHolding(_ value: Bool) { lock.lock(); holding = value; lock.unlock() }
+    private static func incrementHold() { lock.lock(); holdCount += 1; lock.unlock() }
+    private static func decrementHold() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        holdCount = max(0, holdCount - 1)
+        return holdCount == 0
+    }
 
     @discardableResult
     func start() -> Bool {
         guard !isRunning else { return true }
-        Self.setHolding(true)
-        guard play(reason: nil) else { Self.setHolding(false); return false }
+        Self.incrementHold()
+        guard play(reason: nil) else { _ = Self.decrementHold(); return false }
         isRunning = true; restarts = 0
         let center = NotificationCenter.default
         observers = [
@@ -74,13 +79,15 @@ final class BackgroundKeepAlive {
     func stop() {
         guard isRunning else { return }
         isRunning = false
-        Self.setHolding(false)
+        let releasedLast = Self.decrementHold()
         watchdog?.invalidate(); watchdog = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         player?.stop()
         player = nil
-        CarPlayAudio.endMediaSession()
+        if releasedLast {
+            CarPlayAudio.endMediaSession()
+        }
         onLog?(CWL("后台保持已关闭"))
     }
 

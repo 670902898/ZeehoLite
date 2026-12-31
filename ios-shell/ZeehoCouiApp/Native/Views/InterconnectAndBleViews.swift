@@ -4,217 +4,71 @@ import NetworkExtension
 import SwiftUI
 import UIKit
 
-// MARK: - 1. Z-Link 离屏地图投屏导航页（对接 NativeScreenCastDelegate / OffscreenNavigationCastEngine）
+// MARK: - 1. Z-Link 风格实时导航与离屏仪表投屏页（高德电动车 + Apple 地图双引擎 + 锁屏后台纯 CPU 持续更新）
 
 struct OffscreenNavCastView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @StateObject private var locHelper = NavOriginLocationHelper()
+    @ObservedObject private var navi = NativeNavigationManager.shared
 
     @State private var searchQuery = ""
-    @State private var searchResults: [MKMapItem] = []
-    @State private var selectedDestination: MKMapItem?
-    @State private var routeCoordinates: [CLLocationCoordinate2D] = []
-    @State private var routeSummaryText = ""
-    @State private var firstStepTitle = "沿道路直行"
-    @State private var firstStepDistText = ""
+    @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var showCastPreview = false
+    @State private var showSettingsSheet = false
+    @State private var dashboardMode = false
+    @State private var amapKeyDraft = ""
 
-    @State private var darkMap = true
-    @State private var headingMode = "Route"
-    @State private var overviewMode = false
-    @State private var meterResolutionId = "ZEEHO_AE3"
     @State private var isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
-
-    private let resolutionProfiles: [(id: String, title: String, width: Int, height: Int)] = [
-        ("ZEEHO_AE3", "AE3 / AE3 Pro (1600×770)", 1600, 770),
-        ("HD_16_9", "标准 720p (1280×720)", 1280, 720),
-        ("ZEEHO_AE5I", "AE5i (1024×600)", 1024, 600),
-        ("ZEEHO_AE4I", "AE4i / AE6 (2048×968)", 2048, 968),
-        ("ZEEHO_SEPLUS", "SE+ (800×480)", 800, 480),
-    ]
     @State private var isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
     @State private var logs: [String] = NativeScreenCastDelegate.shared.navigationLogs()
+    @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                // 实时离屏渲染帧预览窗口
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.secondary.opacity(0.4)))
-                                .frame(width: 9, height: 9)
-                            Text(isVehicleLinked ? "车机仪表已连接推流" : (isStreaming ? "离屏推流监听中（请连车机热点）" : "离屏导航未启动"))
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        Spacer()
-                        if let ip = NativeMeterApps.shared.wifiAddress() {
-                            Text(ip)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-
-                    NativeUIViewHost {
-                        NativeScreenCastDelegate.shared.navigationPreviewView
-                    }
-                    .frame(height: 196)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                    HStack(spacing: 10) {
-                        if let v = appState.selectedVehicle, let ssid = v.wifiSsid, !ssid.isEmpty {
-                            Button {
-                                joinVehicleHotspot(ssid: ssid, password: v.wifiPassword ?? "")
-                            } label: {
-                                Label("连接车机 Wi-Fi", systemImage: "wifi")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        Spacer()
-
-                        if isStreaming {
-                            Button(role: .destructive) {
-                                _ = NativeScreenCastDelegate.shared.stopNavigationCast()
-                                syncEngineState()
-                            } label: {
-                                Label("停止推流", systemImage: "stop.fill")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .buttonStyle(.borderedProminent)
-                        } else {
-                            Button {
-                                startCast(cruiseOnly: selectedDestination == nil)
-                            } label: {
-                                Label(selectedDestination == nil ? "启动自由巡航投屏" : "开始路线导航投屏", systemImage: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-                }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-                // 目的地搜索与路线规划
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("目的地搜索与路线规划")
-                        .font(.headline)
-
-                    HStack(spacing: 8) {
-                        TextField("输入目的地名称或地址…", text: $searchQuery)
-                            .submitLabel(.search)
-                            .onSubmit { performPoiSearch() }
-                            .padding(11)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
-
-                        Button("搜索") {
-                            performPoiSearch()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if let dest = selectedDestination {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("已选终点：\(dest.name ?? "目的地")")
-                                    .font(.subheadline.weight(.semibold))
-                                if !routeSummaryText.isEmpty {
-                                    Text(routeSummaryText)
-                                        .font(.caption)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            Spacer()
-                            Button("清除") {
-                                selectedDestination = nil
-                                routeCoordinates.removeAll()
-                                routeSummaryText = ""
-                            }
-                            .font(.caption)
-                        }
-                        .padding(10)
-                        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    ForEach(Array(searchResults.prefix(5).enumerated()), id: \.offset) { _, item in
-                        Button {
-                            selectAndCalculateRoute(to: item)
-                        } label: {
-                            HStack {
-                                Image(systemName: "mappin.circle.fill").foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name ?? "地点").font(.subheadline.weight(.medium)).foregroundStyle(Color.primary)
-                                    Text(item.placemark.title ?? "").font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Text("规划")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                // 投屏画面偏好、车型画幅与全览视角
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("仪表画面与车型画幅")
-                        .font(.headline)
-
-                    Picker("仪表分辨率档位", selection: $meterResolutionId) {
-                        ForEach(resolutionProfiles, id: \.id) { prof in
-                            Text(prof.title).tag(prof.id)
-                        }
-                    }
-
-                    Toggle("深色夜间高对比底图", isOn: $darkMap)
-                    Toggle("路线全览视角", isOn: $overviewMode)
-                        .onChange(of: overviewMode) { _, _ in pushHudUpdate() }
-
-                    Picker("车头朝向模式", selection: $headingMode) {
-                        Text("沿路线朝向").tag("Route")
-                        Text("正北朝上").tag("North")
-                        Text("跟随手机罗盘").tag("Phone")
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: headingMode) { _, _ in pushHudUpdate() }
-                }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                if !logs.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("推流会话日志")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.secondary)
-                        ForEach(Array(logs.suffix(6).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
+        VStack(spacing: 0) {
+            searchAndModeHeader
+            interactiveMapStage
+            if showCastPreview || isStreaming {
+                compactCastPreviewBar
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 40)
+            bottomActionDock
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("离屏投屏导航")
+        .navigationTitle("投屏导航")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showCastPreview.toggle()
+                } label: {
+                    Image(systemName: (showCastPreview || isStreaming) ? "tv.fill" : "tv")
+                        .foregroundStyle(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.accentColor))
+                }
+                .accessibilityLabel("投屏预览")
+
+                Button {
+                    amapKeyDraft = navi.amapWebKey
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("导航与投屏设置")
+            }
+        }
         .onAppear {
-            locHelper.requestLocation()
+            navi.startLocationUpdates()
+            installedMapApps = InstalledMapNavigator.installedApps()
             syncEngineState()
+            if isStreaming { showCastPreview = true }
+            if let plan = navi.activePlan {
+                focusCamera(on: plan)
+            }
+        }
+        .onDisappear {
+            navi.stopLocationUpdatesIfIdle()
+        }
+        .onChange(of: navi.activePlan) { _, newPlan in
+            if let plan = newPlan {
+                focusCamera(on: plan)
+            }
         }
         .task {
             while !Task.isCancelled {
@@ -222,52 +76,627 @@ struct OffscreenNavCastView: View {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
             }
         }
-    }
-
-    private func syncEngineState() {
-        isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
-        isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
-        logs = NativeScreenCastDelegate.shared.navigationLogs()
-    }
-
-    private func performPoiSearch() {
-        let req = MKLocalSearch.Request()
-        req.naturalLanguageQuery = searchQuery
-        if let orig = locHelper.coordinate ?? vehicleFallbackCoord {
-            req.region = MKCoordinateRegion(center: orig, span: MKCoordinateSpan(latitudeDelta: 0.25, longitudeDelta: 0.25))
+        .fullScreenCover(isPresented: $dashboardMode) {
+            ZLinkPhoneDashboardOverlay(
+                isPresented: $dashboardMode,
+                isStreaming: $isStreaming,
+                isVehicleLinked: $isVehicleLinked,
+                onToggleCast: { toggleDashboardCast() }
+            )
+            .environmentObject(appState)
+            .environment(\.colorScheme, .dark)
         }
-        MKLocalSearch(request: req).start { resp, _ in
-            searchResults = resp?.mapItems ?? []
+        .sheet(isPresented: $showSettingsSheet) {
+            navAndCastSettingsSheet
         }
     }
 
-    private func selectAndCalculateRoute(to item: MKMapItem) {
-        selectedDestination = item
-        searchResults.removeAll()
-        guard let orig = locHelper.coordinate ?? vehicleFallbackCoord else { return }
+    // MARK: - 顶部搜索与出行方式栏（参考 Z-Link AmapNavigationView）
 
-        let req = MKDirections.Request()
-        req.source = MKMapItem(placemark: MKPlacemark(coordinate: orig))
-        req.destination = item
-        req.transportType = .automobile
+    private var searchAndModeHeader: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color.secondary)
+                    TextField(navi.hasAmapKey ? "搜索目的地（高德电动车导航）" : "搜索目的地（Apple 地图 · 可配高德 Key）", text: $searchQuery)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            hideKeyboard()
+                            Task { await navi.searchPOI(keyword: searchQuery, fallbackOrigin: vehicleFallbackCoord) }
+                        }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-        MKDirections(request: req).calculate { resp, _ in
-            guard let route = resp?.routes.first else { return }
-            let count = route.polyline.pointCount
-            var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: count)
-            route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
-            routeCoordinates = coords.filter { CLLocationCoordinate2DIsValid($0) }
-            let km = route.distance / 1000.0
-            let mins = max(1, Int((route.expectedTravelTime / 60.0).rounded()))
-            routeSummaryText = String(format: "全程 %.1f km · 预计 %d 分钟", km, mins)
-            if let step = route.steps.dropFirst().first ?? route.steps.first {
-                firstStepTitle = step.instructions.isEmpty ? "沿规划路线行驶" : step.instructions
-                firstStepDistText = step.distance >= 1000 ? String(format: "%.1f km", step.distance / 1000.0) : String(format: "%.0f m", step.distance)
+                Button {
+                    hideKeyboard()
+                    Task { await navi.searchPOI(keyword: searchQuery, fallbackOrigin: vehicleFallbackCoord) }
+                } label: {
+                    if navi.isSearching {
+                        ProgressView().controlSize(.small).frame(width: 34)
+                    } else {
+                        Text("搜索").font(.subheadline.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(navi.isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if isStreaming {
-                startCast(cruiseOnly: false)
+
+            HStack(spacing: 8) {
+                Picker("出行方式", selection: $navi.travelMode) {
+                    ForEach(NativeNavigationManager.TravelMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: navi.travelMode) { _, _ in
+                    if let dest = navi.selectedPOI {
+                        Task { await navi.planRoute(to: dest, fallbackOrigin: vehicleFallbackCoord) }
+                    }
+                }
+
+                // 快捷按钮：有车辆坐标时可一键规划去爱车位置
+                if let vCoord = vehicleFallbackCoord, navi.activePlan == nil {
+                    Button {
+                        let carPoi = NativeNavPOI(
+                            id: "vehicle-target",
+                            name: appState.selectedVehicle?.name ?? "我的爱车",
+                            address: "车辆当前位置",
+                            district: "",
+                            latitude: vCoord.latitude,
+                            longitude: vCoord.longitude,
+                            distanceMeters: nil,
+                            source: "vehicle"
+                        )
+                        Task { await navi.planRoute(to: carPoi, fallbackOrigin: vehicleFallbackCoord) }
+                    } label: {
+                        Label("去爱车", systemImage: "scooter")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if !navi.hasAmapKey && navi.activePlan == nil && navi.searchResults.isEmpty {
+                Button {
+                    amapKeyDraft = navi.amapWebKey
+                    showSettingsSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                        Text("当前免配置使用 Apple 地图 · 填入高德 Web Key 可解锁专属电动车路线")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let err = navi.routeError, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(Color.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground))
+    }
+
+    // MARK: - 主交互地图 + 实时转向浮层 + 搜索下拉浮层
+
+    private var interactiveMapStage: some View {
+        ZStack(alignment: .top) {
+            Map(position: $cameraPosition) {
+                UserAnnotation {
+                    UserBluePersonMapBadgeView(label: "我")
+                }
+
+                if let vCoord = vehicleFallbackCoord {
+                    Annotation("", coordinate: vCoord) {
+                        VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "爱车")
+                    }
+                    .annotationTitles(.hidden)
+                }
+
+                if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
+                    MapPolyline(coordinates: plan.fullPolyline)
+                        .stroke(Color(red: 0.16, green: 0.78, blue: 1.0), lineWidth: 6)
+                    Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
+                        .tint(.red)
+                } else if let poi = navi.selectedPOI {
+                    Marker(poi.name, coordinate: poi.coordinate)
+                        .tint(.red)
+                }
+            }
+            .mapControls {
+                MapUserLocationButton()
+                MapCompass()
+            }
+
+            VStack(spacing: 8) {
+                // 导航进行中：顶部醒目逐路口转向引导横幅（Z-Link 同款）
+                if navi.isNavigating, let step = navi.currentStep {
+                    HStack(spacing: 12) {
+                        Image(systemName: step.turnSymbolName)
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .background(Color.blue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(NativeNavRoutePlan.formatDistance(navi.distanceToNextTurnMeters))
+                                    .font(.title3.weight(.heavy).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                if !step.roadName.isEmpty {
+                                    Text(step.roadName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.cyan)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Text(step.instruction)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                } else {
+                    // 非导航态：顶部精简状态胶囊（锁屏保活 & 投屏状态）
+                    HStack {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.blue))
+                                .frame(width: 8, height: 8)
+                            Text(statusPillTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+
+                        Spacer()
+
+                        Button {
+                            dashboardMode = true
+                            if navi.activePlan != nil && !navi.isNavigating {
+                                navi.startNavigation()
+                            }
+                        } label: {
+                            Label("手机仪表", systemImage: "gauge.with.dots.needle.67percent")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                }
+
+                // 搜索结果下拉浮层
+                if !navi.searchResults.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(navi.searchResults) { poi in
+                                Button {
+                                    hideKeyboard()
+                                    Task { await navi.planRoute(to: poi, fallbackOrigin: vehicleFallbackCoord) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "mappin.circle.fill")
+                                            .foregroundStyle(Color.accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(poi.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(Color.primary)
+                                                    .lineLimit(1)
+                                                Text(poi.source == "amap" ? "高德" : "Apple")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(Color.accentColor)
+                                            }
+                                            Text("\(poi.district) \(poi.address)".trimmingCharacters(in: .whitespaces))
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        if let dm = poi.distanceMeters {
+                                            Text(NativeNavRoutePlan.formatDistance(dm))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(Color.secondary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                }
+                                .buttonStyle(.plain)
+                                Divider().padding(.leading, 38)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 260)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+                    .padding(.horizontal, 12)
+                }
+
+                if navi.isRouting {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在规划\(navi.travelMode.rawValue)路线…")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    // MARK: - 紧凑型仪表投屏实时预览条（可折叠，直显推送给 AE3 Pro 的 1:1 画面）
+
+    private var compactCastPreviewBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.secondary.opacity(0.4)))
+                    .frame(width: 8, height: 8)
+                Text(isVehicleLinked ? "车机已连 · 锁屏矢量保活中" : (isStreaming ? "等待车机 Wi-Fi 接入 · 锁屏保活已就绪" : "仪表投屏预览（未推流）"))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                if let ip = NativeMeterApps.shared.wifiAddress() {
+                    Text(ip)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.secondary)
+                }
+                Button {
+                    showCastPreview = false
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 10) {
+                NativeUIViewHost {
+                    NativeScreenCastDelegate.shared.navigationPreviewView
+                }
+                .frame(width: 176, height: 92)
+                .background(Color.black)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("渲染", selection: $navi.castRenderStyle) {
+                        Text("智能双模").tag(NativeNavigationManager.CastRenderStyle.auto)
+                        Text("OLED矢量").tag(NativeNavigationManager.CastRenderStyle.vector)
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            navi.castOverviewMode.toggle()
+                        } label: {
+                            Text(navi.castOverviewMode ? "全览:开" : "全览:关")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        if let v = appState.selectedVehicle, let ssid = v.wifiSsid, !ssid.isEmpty {
+                            Button {
+                                joinVehicleHotspot(ssid: ssid, password: v.wifiPassword ?? "")
+                            } label: {
+                                Label("连热点", systemImage: "wifi")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    Text("锁屏后自动切纯 CPU 矢量图 + 静音保活，不中断推流")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground))
+        .overlay(Divider(), alignment: .top)
+    }
+
+    // MARK: - 底部路线方案与一键投屏控制栏
+
+    private var bottomActionDock: some View {
+        VStack(spacing: 10) {
+            if let plan = navi.activePlan {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(plan.destinationName)
+                                .font(.headline.weight(.bold))
+                                .lineLimit(1)
+                            Text(plan.engineName)
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(
+                            navi.isNavigating
+                                ? "剩余 \(NativeNavRoutePlan.formatDistance(navi.remainingDistanceMeters)) · 预计 \(navi.etaClockText) 到达"
+                                : "\(plan.modeTitle) · 全程 \(plan.distanceText) · 约 \(plan.durationText)"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+
+                    Button {
+                        navi.voiceEnabled.toggle()
+                        appState.showToast(navi.voiceEnabled ? "已开启语音播报" : "已静音语音播报")
+                    } label: {
+                        Image(systemName: navi.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            .font(.subheadline)
+                            .frame(width: 36, height: 36)
+                            .background(Color(.tertiarySystemFill), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        ForEach(installedMapApps) { opt in
+                            Button {
+                                InstalledMapNavigator.openNavigation(
+                                    appId: opt.id,
+                                    coordinate: plan.destinationCoordinate,
+                                    destinationName: plan.destinationName
+                                )
+                            } label: {
+                                Label("用 \(opt.title) 导航", systemImage: opt.icon)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.subheadline)
+                            .frame(width: 36, height: 36)
+                            .background(Color(.tertiarySystemFill), in: Circle())
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        if navi.isNavigating {
+                            navi.stopNavigation()
+                        } else {
+                            navi.startNavigation()
+                        }
+                    } label: {
+                        Label(navi.isNavigating ? "结束导航" : "开始语音导航", systemImage: navi.isNavigating ? "stop.fill" : "location.north.fill")
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(navi.isNavigating ? Color.red : Color.blue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        toggleDashboardCast()
+                    } label: {
+                        Label(isStreaming ? "停止投屏" : "投屏到仪表", systemImage: isStreaming ? "tv.slash" : "airplayvideo")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background((isStreaming ? Color.orange : Color.green).opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(isStreaming ? Color.orange : Color.green)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack {
+                    Button("清除路线") {
+                        navi.clearRoute()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+
+                    Spacer()
+
+                    Button {
+                        dashboardMode = true
+                        if !navi.isNavigating { navi.startNavigation() }
+                    } label: {
+                        Label("手机横屏仪表模式", systemImage: "rectangle.landscape")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            } else {
+                // 未选路线：简洁自由巡航投屏栏
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(navi.locationStatusText)
+                            .font(.caption.weight(.semibold))
+                        Text("锁屏后自动保持后台定位、语音与仪表画面更新")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+
+                    Button {
+                        toggleDashboardCast()
+                    } label: {
+                        Label(isStreaming ? "停止推流" : "巡航投屏", systemImage: isStreaming ? "stop.fill" : "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isStreaming ? .red : .blue)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .overlay(Divider(), alignment: .top)
+    }
+
+    // MARK: - 导航与投屏设置弹窗（高德 Web Key / 锁屏保活诊断 / 渲染模式 / 画幅 / 日志）
+
+    private var navAndCastSettingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.title2)
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("锁屏后台持续更新已内置启用")
+                                .font(.subheadline.weight(.bold))
+                            Text("锁屏后自动开启静音音频保活 + 导航级后台 GPS（状态栏蓝条）+ 纯 CPU CoreGraphics 矢量渲染 + VideoToolbox 编码器自愈，不会因锁屏冻结画面或断流。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("锁屏更新保障")
+                }
+
+                Section {
+                    TextField("粘贴高德 Web 服务 API Key（可留空）", text: $amapKeyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(.subheadline, design: .monospaced))
+
+                    HStack {
+                        Button("保存 Key") {
+                            navi.amapWebKey = amapKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            appState.showToast(navi.hasAmapKey ? "高德电动车导航 Key 已保存" : "已切换回免 Key Apple 地图引擎")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if !navi.amapWebKey.isEmpty {
+                            Button("清空", role: .destructive) {
+                                amapKeyDraft = ""
+                                navi.amapWebKey = ""
+                                appState.showToast("已清空高德 Key，将使用 Apple 地图")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                } header: {
+                    Text("高德电动车导航 Key（Z-Link 同款）")
+                } footer: {
+                    Text("前往高德开放平台 (lbs.amap.com) 创建应用并添加「Web 服务」类型 Key 填入即可，不受全能签修改 Bundle ID 限制，支持专属两轮电动车路线规避高速。留空时自动使用 Apple 地图。")
+                }
+
+                Section("仪表投屏画面设置") {
+                    Picker("仪表渲染风格", selection: $navi.castRenderStyle) {
+                        ForEach(NativeNavigationManager.CastRenderStyle.allCases) { style in
+                            Text(style.detailTitle).tag(style)
+                        }
+                    }
+
+                    Picker("车型仪表画幅", selection: $navi.castResolutionId) {
+                        ForEach(NativeNavigationManager.resolutionProfiles) { prof in
+                            Text(prof.title).tag(prof.id)
+                        }
+                    }
+
+                    Toggle("深色夜间高对比底图", isOn: $navi.castDarkMap)
+                    Toggle("路线全览视角", isOn: $navi.castOverviewMode)
+                    Toggle("语音转弯播报", isOn: $navi.voiceEnabled)
+
+                    Picker("车头朝向模式", selection: $navi.castHeadingMode) {
+                        Text("沿路线朝向").tag("Route")
+                        Text("正北朝上").tag("North")
+                        Text("手机罗盘").tag("Phone")
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if !logs.isEmpty {
+                    Section("推流与锁屏保活日志") {
+                        ForEach(Array(logs.suffix(12).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("导航与投屏设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        let trimmed = amapKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed != navi.amapWebKey {
+                            navi.amapWebKey = trimmed
+                        }
+                        showSettingsSheet = false
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 辅助方法
+
+    private var statusPillTitle: String {
+        if isVehicleLinked { return "仪表已投屏 · 锁屏保活中" }
+        if isStreaming { return "等待车机接入 · 锁屏保活" }
+        return navi.engineBadgeText
     }
 
     private var vehicleFallbackCoord: CLLocationCoordinate2D? {
@@ -279,49 +708,50 @@ struct OffscreenNavCastView: View {
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
 
-    private func startCast(cruiseOnly: Bool) {
-        guard let orig = locHelper.coordinate ?? vehicleFallbackCoord else {
-            appState.showToast("正在获取手机定位，请稍候重试")
-            locHelper.requestLocation()
-            return
-        }
-        let prof = resolutionProfiles.first(where: { $0.id == meterResolutionId }) ?? resolutionProfiles[0]
-        var payload: [String: Any] = [
-            "width": prof.width,
-            "height": prof.height,
-            "dark": darkMap,
-            "cruise": cruiseOnly,
-            "headingMode": headingMode,
-            "origin": ["lat": orig.latitude, "lon": orig.longitude],
-            "guidanceTitle": cruiseOnly ? "自由巡航模式" : firstStepTitle,
-            "guidanceDistance": cruiseOnly ? "" : firstStepDistText,
-            "tripTitle": cruiseOnly ? "实时巡航" : (selectedDestination?.name ?? "导航中"),
-            "tripDetail": routeSummaryText,
-            "action": "STRAIGHT",
-        ]
-        if let dest = selectedDestination?.placemark.coordinate {
-            payload["destination"] = ["lat": dest.latitude, "lon": dest.longitude]
-        }
-        if !routeCoordinates.isEmpty {
-            payload["route"] = routeCoordinates.map { ["lat": $0.latitude, "lon": $0.longitude] }
-        }
-        if let data = try? JSONSerialization.data(withJSONObject: payload),
-           let json = String(data: data, encoding: .utf8) {
-            let ok = NativeScreenCastDelegate.shared.startNavigationCast(argsJson: json)
+    private func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func syncEngineState() {
+        isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
+        isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
+        logs = NativeScreenCastDelegate.shared.navigationLogs()
+    }
+
+    private func toggleDashboardCast() {
+        if isStreaming {
+            navi.stopDashboardCast()
             syncEngineState()
-            appState.showToast(ok ? "离屏地图推流已启动，锁屏仍可后台持续投屏" : "离屏推流启动失败")
+            appState.showToast("已停止仪表投屏")
+        } else {
+            let ok = navi.startDashboardCast(fallbackOrigin: vehicleFallbackCoord)
+            syncEngineState()
+            if ok {
+                showCastPreview = true
+                if navi.activePlan != nil && !navi.isNavigating {
+                    navi.startNavigation()
+                }
+                appState.showToast("仪表投屏已启动，锁屏后自动切纯 CPU 矢量图持续更新")
+            } else {
+                appState.showToast("正在获取 GPS 定位，请稍候 1 秒后重试")
+            }
         }
     }
 
-    private func pushHudUpdate() {
-        guard isStreaming else { return }
-        let payload: [String: Any] = [
-            "headingMode": headingMode,
-            "overview": overviewMode,
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: payload),
-           let json = String(data: data, encoding: .utf8) {
-            NativeScreenCastDelegate.shared.updateNavigationHud(argsJson: json)
+    private func focusCamera(on plan: NativeNavRoutePlan) {
+        let coords = plan.fullPolyline
+        guard !coords.isEmpty else { return }
+        let lats = coords.map(\.latitude)
+        let lons = coords.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return }
+        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) * 0.5, longitude: (minLon + maxLon) * 0.5)
+        let span = MKCoordinateSpan(
+            latitudeDelta: max(0.006, (maxLat - minLat) * 1.45),
+            longitudeDelta: max(0.006, (maxLon - minLon) * 1.45)
+        )
+        withAnimation(.easeInOut(duration: 0.35)) {
+            cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
         }
     }
 
@@ -333,12 +763,143 @@ struct OffscreenNavCastView: View {
         NEHotspotConfigurationManager.shared.apply(config) { err in
             DispatchQueue.main.async {
                 if let err {
-                    appState.showToast("热点连接提示：\(err.localizedDescription)")
+                    let ns = err as NSError
+                    if ns.domain == NEHotspotConfigurationErrorDomain && ns.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        appState.showToast("手机已连接到车机 Wi-Fi：\(ssid)")
+                    } else {
+                        appState.showToast("热点连接提示：\(err.localizedDescription)")
+                    }
                 } else {
                     appState.showToast("已请求连接车机热点 \(ssid)")
                 }
             }
         }
+    }
+}
+
+/// Z-Link 风格全屏手机数字仪表导航模式（固定纯黑 OLED 高对比，适合手机支架横屏骑行）
+private struct ZLinkPhoneDashboardOverlay: View {
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var navi = NativeNavigationManager.shared
+    @Binding var isPresented: Bool
+    @Binding var isStreaming: Bool
+    @Binding var isVehicleLinked: Bool
+    let onToggleCast: () -> Void
+
+    @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
+
+    var body: some View {
+        ZStack {
+            Map(position: $cameraPosition) {
+                UserAnnotation {
+                    UserBluePersonMapBadgeView(label: "")
+                }
+                if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
+                    MapPolyline(coordinates: plan.fullPolyline)
+                        .stroke(Color(red: 43/255, green: 212/255, blue: 242/255), lineWidth: 7)
+                    Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
+                        .tint(.orange)
+                }
+            }
+            .ignoresSafeArea()
+
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 14) {
+                    // 顶部转向引导
+                    if let step = navi.currentStep {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: step.turnSymbolName)
+                                .font(.system(size: 38, weight: .bold))
+                                .foregroundStyle(Color(red: 43/255, green: 212/255, blue: 242/255))
+                            Text(NativeNavRoutePlan.formatDistance(navi.distanceToNextTurnMeters))
+                                .font(.title2.weight(.heavy).monospacedDigit())
+                                .foregroundStyle(.white)
+                            if !step.roadName.isEmpty {
+                                Text(step.roadName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.cyan)
+                                    .lineLimit(1)
+                            }
+                            Text(step.instruction)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.88))
+                                .lineLimit(3)
+                        }
+                    } else {
+                        Text(appState.selectedVehicle?.name ?? "AE3 Pro")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
+
+                    Spacer()
+
+                    // 实时融合车速与剩余里程
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(format: "%.0f", navi.effectiveDisplaySpeedKph))
+                            .font(.system(size: 52, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                            .monospacedDigit()
+                        Text(
+                            navi.activePlan != nil
+                                ? "km/h · 剩 \(NativeNavRoutePlan.formatDistance(navi.remainingDistanceMeters))"
+                                : "km/h · 自由巡航"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.76))
+                    }
+
+                    // 电量与软件估算续航
+                    let soc = appState.displaySocPercent
+                    let rng = appState.displayRangeKm
+                    HStack(spacing: 10) {
+                        Text("\(soc)%")
+                            .font(.headline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(soc <= 20 ? .red : (soc <= 45 ? .orange : .green))
+                        Text(rng > 0 ? String(format: "%.0f km", rng) : "-- km")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.cyan)
+                    }
+
+                    // 快捷操作按钮
+                    HStack(spacing: 8) {
+                        Button {
+                            navi.voiceEnabled.toggle()
+                        } label: {
+                            Image(systemName: navi.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 34, height: 34)
+                                .background(Color.white.opacity(0.16), in: Circle())
+                                .foregroundStyle(.white)
+                        }
+
+                        Button {
+                            onToggleCast()
+                        } label: {
+                            Image(systemName: isStreaming ? "tv.fill" : "airplayvideo")
+                                .font(.caption.weight(.bold))
+                                .frame(width: 34, height: 34)
+                                .background((isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.white)).opacity(0.24), in: Circle())
+                                .foregroundStyle(isVehicleLinked ? .green : (isStreaming ? .orange : .white))
+                        }
+                    }
+
+                    Button("退出仪表模式") {
+                        isPresented = false
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.white)
+                }
+                .padding(16)
+                .frame(width: 218)
+                .background(Color.black.opacity(0.84))
+
+                Spacer()
+            }
+        }
+        .statusBarHidden(true)
     }
 }
 
@@ -1128,34 +1689,6 @@ private final class AutoSizingHostView: UIView {
         super.layoutSubviews()
         child.frame = bounds
     }
-}
-
-@MainActor
-private final class NavOriginLocationHelper: NSObject, ObservableObject, CLLocationManagerDelegate {
-    @Published var coordinate: CLLocationCoordinate2D?
-    private var manager: CLLocationManager?
-
-    func requestLocation() {
-        if manager == nil {
-            let mgr = CLLocationManager()
-            mgr.delegate = self
-            mgr.desiredAccuracy = kCLLocationAccuracyBest
-            manager = mgr
-        }
-        if manager?.authorizationStatus == .notDetermined {
-            manager?.requestWhenInUseAuthorization()
-        }
-        manager?.requestLocation()
-    }
-
-    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let loc = locations.last else { return }
-        Task { @MainActor in
-            self.coordinate = loc.coordinate
-        }
-    }
-
-    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
 }
 
 /// 蓝牙孪生仪表专属深色界面锁：将当前宿主 VC 与导航栏临时固定为 .dark，不受全局浅色/跟随系统设置影响，退出时自动恢复全局外观。
