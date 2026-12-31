@@ -13,6 +13,18 @@ final class IosSystemSurfaces: NSObject, IosSystemSurfacesDelegate {
     private var generation: UInt64 = 0
     private var enabled = false
     private let configurationKey = "zeehocoui.system-surfaces.configuration.v1"
+    private var pendingDeepLinkCommand: ZeehoWidgetCommandMailbox.Command?
+
+    private override init() {
+        super.init()
+        if let data = UserDefaults.standard.data(forKey: configurationKey),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let persisted = object["enabled"] as? Bool {
+            self.enabled = persisted
+        } else if (try? SystemSnapshotStore.currentOwner()) != nil {
+            self.enabled = true
+        }
+    }
 
     private var configurationObject: [String: Any] {
         var base: [String: Any]
@@ -220,8 +232,28 @@ final class IosSystemSurfaces: NSObject, IosSystemSurfacesDelegate {
                 return String(data: data, encoding: .utf8)
             }
         }
-        guard enabled, let owner = try? SystemSnapshotStore.currentOwner(),
-              let action = ZeehoWidgetCommandMailbox.consume(ownerID: owner.ownerIdentifierString) else { return nil }
+        let effectiveEnabled = enabled
+            || (configurationObject["enabled"] as? Bool ?? false)
+            || ((try? SystemSnapshotStore.currentOwner()) != nil)
+        guard effectiveEnabled, let owner = try? SystemSnapshotStore.currentOwner() else { return nil }
+        let ownerID = owner.ownerIdentifierString
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        var resolvedAction = ZeehoWidgetCommandMailbox.consume(ownerID: ownerID, now: nowMs)
+        if resolvedAction == nil, let queued = pendingDeepLinkCommand {
+            pendingDeepLinkCommand = nil
+            let validOwner = queued.ownerID.isEmpty || queued.ownerID == ownerID
+            let fresh = nowMs >= queued.createdAt && (nowMs - queued.createdAt) <= ZeehoWidgetCommandMailbox.maxAgeMs
+            if validOwner && fresh {
+                resolvedAction = ZeehoWidgetCommandMailbox.Command(
+                    id: queued.id,
+                    action: queued.action,
+                    ownerID: ownerID,
+                    createdAt: queued.createdAt
+                )
+            }
+        }
+        guard let action = resolvedAction else { return nil }
         let value: [String: Any] = ["id": action.id, "action": action.action,
             "ownerID": action.ownerID, "createdAt": action.createdAt,
             "expiresAt": action.createdAt + ZeehoWidgetCommandMailbox.maxAgeMs, "requiresConfirmation": true]
@@ -230,8 +262,37 @@ final class IosSystemSurfaces: NSObject, IosSystemSurfacesDelegate {
     }
 
     func handleOpenURL(_ url: URL) {
-        // URLs carry no executable command. Only the signed shared mailbox can request confirmation.
-        guard url.scheme == "zeehocoui", url.host == "widget-confirm" else { return }
+        // URLs never trigger direct execution; valid actions are validated and queued for explicit confirmation UI.
+        guard url.scheme == "zeehocoui" else { return }
+        if url.host == "open" {
+            NotificationCenter.default.post(name: Notification.Name("ZeehoCouiWidgetConfirmationAvailable"), object: nil)
+            return
+        }
+        guard url.host == "widget-confirm" else { return }
+
+        let allowedActions: Set<String> = ["unlock", "lock", "horn", "seat", "loud"]
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let items = comps.queryItems,
+           let action = items.first(where: { $0.name == "action" })?.value,
+           allowedActions.contains(action) {
+            let requestedOwner = items.first(where: { $0.name == "owner" })?.value ?? ""
+            let activeOwnerID = (try? SystemSnapshotStore.currentOwner())?.ownerIdentifierString ?? ""
+            let ownerMatches = requestedOwner.isEmpty || activeOwnerID.isEmpty || requestedOwner == activeOwnerID
+            if ownerMatches {
+                let targetOwner = !requestedOwner.isEmpty ? requestedOwner : activeOwnerID
+                let posted = !targetOwner.isEmpty && ZeehoWidgetCommandMailbox.post(action, ownerID: targetOwner)
+                if !posted {
+                    lock.lock()
+                    pendingDeepLinkCommand = ZeehoWidgetCommandMailbox.Command(
+                        id: UUID().uuidString,
+                        action: action,
+                        ownerID: targetOwner,
+                        createdAt: Int64(Date().timeIntervalSince1970 * 1000)
+                    )
+                    lock.unlock()
+                }
+            }
+        }
         NotificationCenter.default.post(name: Notification.Name("ZeehoCouiWidgetConfirmationAvailable"), object: nil)
     }
 
@@ -252,6 +313,7 @@ final class IosSystemSurfaces: NSObject, IosSystemSurfacesDelegate {
         SystemSnapshotStore.resetAll()
         WidgetFetchCache.clear()
         ZeehoWidgetCommandMailbox.clear()
+        pendingDeepLinkCommand = nil
         WidgetCenter.shared.reloadTimelines(ofKind: "ZeehoVehicleWidget")
     }
 

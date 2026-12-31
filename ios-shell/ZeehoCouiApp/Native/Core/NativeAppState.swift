@@ -304,6 +304,7 @@ final class NativeAppState: ObservableObject {
         if isLoggedIn {
             startForegroundLoops()
             await refreshAll(silent: false)
+            consumeSystemSurfaceMailbox()
         }
     }
 
@@ -1096,6 +1097,8 @@ final class NativeAppState: ObservableObject {
     }
 
     private func consumeSystemSurfaceMailbox() {
+        // 若冷启动尚未拉回车辆列表，先暂不消费小组件控车指令，待 refreshAll 完成后立即弹出确认弹窗
+        guard isLoggedIn, selectedVehicle != nil else { return }
         while let raw = IosSystemSurfaces.shared.pollAction(),
               let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

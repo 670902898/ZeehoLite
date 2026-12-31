@@ -16,6 +16,13 @@ public enum ZeehoWidgetCommandMailbox {
         public let action: String
         public let ownerID: String
         public let createdAt: Int64
+
+        public init(id: String, action: String, ownerID: String, createdAt: Int64) {
+            self.id = id
+            self.action = action
+            self.ownerID = ownerID
+            self.createdAt = createdAt
+        }
     }
 
     private static func lockURL(_ root: URL) -> URL { root.appendingPathComponent(".command.lock") }

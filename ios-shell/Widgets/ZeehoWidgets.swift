@@ -565,6 +565,8 @@ struct ZeehoVehicleWidgetView: View {
                 }
             }
         }
+        .contentShape(Rectangle())
+        .widgetURL(URL(string: "zeehocoui://open"))
         .modifier(WidgetSurface(colors: colors))
     }
 
@@ -982,21 +984,17 @@ struct ZeehoVehicleWidgetView: View {
     /// 车控按钮行：左「开锁/关锁」（随锁态动态切换）、中「鸣笛」、右「座垫」。
     @ViewBuilder
     private func controlRow(height: CGFloat, fontSize: CGFloat) -> some View {
-        // 交互按钮是 iOS 17+（Button(intent:)）；低系统整行不出现，
-        // 不给不可点的假按钮——Android 上这行是真能车的，画个假的更糟。
-        if #available(iOS 17.0, *) {
-            let lockState = presentation.vehicle?.visibleLockState(at: entry.date, maxAgeSeconds: WidgetRefreshPolicy.displayMaxAgeSeconds)
-            let commands = ZeehoWidgetCommand.barCommands(lockState: lockState)
-            HStack(spacing: 0) {
-                ForEach(Array(commands.enumerated()), id: \.element) { index, command in
-                    ZeehoWidgetCommandButton(command: command, fontSize: fontSize, colors: colors,
-                                             ownerID: presentation.ownerID)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.leading, index == 0 ? 0 : WidgetMetrics.buttonGap)
-                }
+        let lockState = presentation.vehicle?.visibleLockState(at: entry.date, maxAgeSeconds: WidgetRefreshPolicy.displayMaxAgeSeconds)
+        let commands = ZeehoWidgetCommand.barCommands(lockState: lockState)
+        HStack(spacing: 0) {
+            ForEach(Array(commands.enumerated()), id: \.element) { index, command in
+                ZeehoWidgetCommandButton(command: command, fontSize: fontSize, colors: colors,
+                                         ownerID: presentation.ownerID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.leading, index == 0 ? 0 : WidgetMetrics.buttonGap)
             }
-            .frame(height: height)
         }
+        .frame(height: height)
     }
 }
 

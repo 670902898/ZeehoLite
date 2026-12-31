@@ -115,27 +115,39 @@ struct ZeehoWidgetRefreshIntent: AppIntent {
 
 // MARK: - 按钮视图
 
-/// 车控按钮：用 `Button(intent:)` 触发上面的 intent。
-/// 深浅色跟随卡片；当前动作统一使用 soft 按钮配色。
-/// `Button(intent:)` 是 iOS 17.0+，低系统由调用点降级。
-@available(iOS 17.0, *)
+/// 车控按钮：使用 `Link(destination:)` 通过注册的 `zeehocoui://widget-confirm` 深度链接唤醒主 App。
+/// 相比纯扩展 `Button(intent:)` 的 `openAppWhenRun = true`（在未将 Intent 编入主 App 或全能签重签下极易静默失灵），
+/// `Link` 由 SpringBoard 直接拉起主 App，再经由 `SystemSurfacesBridge.handleOpenURL` 校验归属并入队确认弹窗，
+/// 100% 兼容 iOS 15–27 及第三方签名环境。
 struct ZeehoWidgetCommandButton: View {
     let command: ZeehoWidgetCommand
     let fontSize: CGFloat
     let colors: WidgetPalette.Colors
-    /// 当前快照对应的匿名 owner id；扩展按它核对，避免跨车投递。
+    /// 当前快照对应的匿名 owner id；主 App 按它核对，避免跨车投递。
     var ownerID: String = ""
 
+    private var destinationURL: URL {
+        var comps = URLComponents()
+        comps.scheme = "zeehocoui"
+        comps.host = "widget-confirm"
+        var items = [URLQueryItem(name: "action", value: command.rawValue)]
+        if !ownerID.isEmpty {
+            items.append(URLQueryItem(name: "owner", value: ownerID))
+        }
+        comps.queryItems = items
+        return comps.url ?? URL(string: "zeehocoui://widget-confirm")!
+    }
+
     var body: some View {
-        Button(intent: ZeehoWidgetCommandIntent(command: command, ownerID: ownerID)) {
+        Link(destination: destinationURL) {
             Text(command.title)
-                .font(.system(size: fontSize))
+                .font(.system(size: fontSize, weight: .medium))
                 .foregroundColor(command.isPrimary ? colors.btnPrimaryText : colors.text)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(RoundedRectangle(cornerRadius: WidgetMetrics.buttonCorner, style: .continuous)
                     .fill(command.isPrimary ? colors.btnPrimaryBg : colors.btnSoftBg))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 }

@@ -431,6 +431,7 @@ struct ZeehoLiveActivityWidget: Widget {
         ActivityConfiguration(for: ZeehoActivityAttributes.self) { context in
             // 锁屏/横幅都是系统 Live Activity，不用另一种 ExtensionKit target。
             LiveActivityBanner(context: context)
+                .widgetURL(URL(string: "zeehocoui://open"))
         } dynamicIsland: { context in
             // 仅支持 Dynamic Island 的设备由系统展示这些标准区域；其他设备仍有锁屏布局。
             DynamicIsland {
@@ -450,6 +451,7 @@ struct ZeehoLiveActivityWidget: Widget {
             } minimal: {
                 LiveActivityMinimal(context: context)
             }
+            .widgetURL(URL(string: "zeehocoui://open"))
         }
     }
 }

@@ -358,7 +358,7 @@ private struct NativeWidgetConfirmAlertHost: View {
 
     var body: some View {
         Color.clear
-            .frame(width: 0, height: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
             .alert("确认执行桌面小组件控车指令？", isPresented: Binding(
                 get: { appState.pendingWidgetCommand != nil },
