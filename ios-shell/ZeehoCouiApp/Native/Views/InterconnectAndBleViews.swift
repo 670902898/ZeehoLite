@@ -16,6 +16,10 @@ struct OffscreenNavCastView: View {
     @State private var showSettingsSheet = false
     @State private var dashboardMode = false
     @State private var amapKeyDraft = ""
+    @State private var amapIosKeyDraft = ""
+    @State private var amapFocusToken = 0
+    @State private var amapFocusCoord: CLLocationCoordinate2D? = nil
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
     @State private var isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
@@ -47,6 +51,7 @@ struct OffscreenNavCastView: View {
 
                 Button {
                     amapKeyDraft = navi.amapWebKey
+                    amapIosKeyDraft = navi.amapIosSdkKey
                     showSettingsSheet = true
                 } label: {
                     Image(systemName: "slider.horizontal.3")
@@ -106,7 +111,7 @@ struct OffscreenNavCastView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(Color.secondary)
-                    TextField(navi.hasAmapKey ? "搜索目的地（高德电动车导航）" : "搜索目的地（Apple 地图 · 可配高德 Key）", text: $searchQuery)
+                    TextField(navi.useAmapNativeMapView ? "搜索目的地（高德原生 SDK）" : (navi.hasAmapKey ? "搜索目的地（高德电动车导航）" : "搜索目的地（Apple 地图 · 可切高德原生）"), text: $searchQuery)
                         .submitLabel(.search)
                         .onSubmit {
                             hideKeyboard()
@@ -138,6 +143,37 @@ struct OffscreenNavCastView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(navi.isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            // 双地图引擎实时切换条（方案 A：高德原生 iOS SDK + 方案 B：Apple 地图）
+            HStack(spacing: 8) {
+                Picker("地图引擎", selection: $navi.mapEngine) {
+                    ForEach(NativeNavigationManager.MapEnginePreference.allCases) { eng in
+                        Text(eng.shortTitle).tag(eng)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: navi.mapEngine) { _, newEngine in
+                    AppleHaptics.selection()
+                    if newEngine == .amapNative && !navi.isAmapNativeReady {
+                        amapKeyDraft = navi.amapWebKey
+                        amapIosKeyDraft = navi.amapIosSdkKey
+                        showSettingsSheet = true
+                    }
+                }
+
+                if navi.useAmapNativeMapView {
+                    Button {
+                        AppleHaptics.light()
+                        navi.showTraffic.toggle()
+                    } label: {
+                        Label("路况", systemImage: navi.showTraffic ? "car.2.fill" : "car.2")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(navi.showTraffic ? .green : .secondary)
+                    .controlSize(.small)
+                }
             }
 
             HStack(spacing: 8) {
@@ -176,16 +212,43 @@ struct OffscreenNavCastView: View {
                 }
             }
 
-            if !navi.hasAmapKey && navi.activePlan == nil && navi.searchResults.isEmpty {
+            if navi.mapEngine == .amapNative && !navi.isAmapNativeReady {
                 Button {
                     amapKeyDraft = navi.amapWebKey
+                    amapIosKeyDraft = navi.amapIosSdkKey
+                    showSettingsSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.orange)
+                        Text(AmapNativeSdkRuntime.isCompiledWithSdk
+                             ? "已切至高德原生 · 填入高德 iOS SDK Key 即可启用 3D 路况与原生导航（当前暂显 Apple 地图）"
+                             : "当前测试包未嵌入高德 SDK · 自动使用 Apple 地图")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else if !navi.hasAmapIosKey && !navi.hasAmapKey && navi.activePlan == nil && navi.searchResults.isEmpty {
+                Button {
+                    amapKeyDraft = navi.amapWebKey
+                    amapIosKeyDraft = navi.amapIosSdkKey
                     showSettingsSheet = true
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "key.fill")
                             .font(.caption2)
                             .foregroundStyle(Color.accentColor)
-                        Text("当前免配置使用 Apple 地图 · 填入高德 Web Key 可解锁专属电动车路线")
+                        Text("当前免配置使用 Apple 地图 · 点击可配置高德原生 iOS SDK 或 Web Key")
                             .font(.caption2)
                             .foregroundStyle(Color.secondary)
                             .lineLimit(1)
@@ -199,6 +262,13 @@ struct OffscreenNavCastView: View {
                     .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
                 .buttonStyle(.plain)
+            }
+
+            if let warn = navi.amapAuthWarning, !warn.isEmpty {
+                Text(warn)
+                    .font(.caption2)
+                    .foregroundStyle(Color.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let err = navi.routeError, !err.isEmpty {
@@ -217,7 +287,27 @@ struct OffscreenNavCastView: View {
 
     private var interactiveMapStage: some View {
         ZStack(alignment: .top) {
-            if isMapMounted {
+            if isMapMounted && navi.useAmapNativeMapView {
+                AmapNativeMapRepresentable(
+                    apiKey: navi.amapIosSdkKey,
+                    darkStyle: colorScheme == .dark,
+                    showTraffic: navi.showTraffic,
+                    isNavigating: navi.isNavigating,
+                    vehicleCoord: vehicleFallbackCoord,
+                    vehicleTitle: appState.selectedVehicle?.name ?? "爱车",
+                    destinationCoord: navi.activePlan?.destinationCoordinate ?? navi.selectedPOI?.coordinate,
+                    destinationTitle: navi.activePlan?.destinationName ?? navi.selectedPOI?.name ?? "目的地",
+                    routePolyline: navi.activePlan?.fullPolyline ?? [],
+                    focusCoord: amapFocusCoord ?? navi.currentGcjCoord ?? vehicleFallbackCoord,
+                    focusToken: amapFocusToken,
+                    heading: navi.currentHeading,
+                    overviewMode: navi.castOverviewMode || (!navi.isNavigating && navi.activePlan != nil),
+                    onAuthError: { msg in
+                        navi.amapAuthWarning = "高德 SDK 鉴权/底图异常：\(msg)（请核对 iOS Key 是否绑定当前包名 \(AmapNativeSdkRuntime.currentBundleIdentifier)）"
+                    }
+                )
+                .transition(.opacity)
+            } else if isMapMounted {
                 Map(position: $cameraPosition) {
                     UserAnnotation {
                         UserBluePersonMapBadgeView(label: "我")
@@ -336,7 +426,7 @@ struct OffscreenNavCastView: View {
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(Color.primary)
                                                     .lineLimit(1)
-                                                Text(poi.source == "amap" ? "高德" : "Apple")
+                                                Text(poi.source == "amap-sdk" ? "高德原生" : (poi.source == "amap" ? "高德" : "Apple"))
                                                     .font(.system(size: 9, weight: .bold))
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 1)
@@ -610,6 +700,68 @@ struct OffscreenNavCastView: View {
         NavigationStack {
             Form {
                 Section {
+                    Picker("默认导航地图引擎", selection: $navi.mapEngine) {
+                        ForEach(NativeNavigationManager.MapEnginePreference.allCases) { eng in
+                            Text(eng.fullTitle).tag(eng)
+                        }
+                    }
+
+                    Toggle("高德实时交通路况图层", isOn: $navi.showTraffic)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: AmapNativeSdkRuntime.isCompiledWithSdk ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(AmapNativeSdkRuntime.isCompiledWithSdk ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(AmapNativeSdkRuntime.isCompiledWithSdk ? "已内嵌官方高德原生 iOS SDK (v9.8.1)" : "当前构建未包含高德原生 SDK")
+                                .font(.caption.weight(.semibold))
+                            Text("当前运行包名：\(AmapNativeSdkRuntime.currentBundleIdentifier)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Button("复制包名") {
+                            UIPasteboard.general.string = AmapNativeSdkRuntime.currentBundleIdentifier
+                            appState.showToast("已复制当前 Bundle ID，去高德控制台粘贴绑定即可")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+
+                    TextField("粘贴高德 iOS 平台 SDK Key（3D 矢量+原生导航）", text: $amapIosKeyDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(.subheadline, design: .monospaced))
+
+                    HStack {
+                        Button("保存并启用高德原生") {
+                            let clean = amapIosKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            navi.amapIosSdkKey = clean
+                            if !clean.isEmpty {
+                                navi.mapEngine = .amapNative
+                                appState.showToast("高德原生 iOS SDK Key 已绑定并启用")
+                            } else {
+                                appState.showToast("已清空高德 iOS SDK Key")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if !navi.amapIosSdkKey.isEmpty {
+                            Button("清空", role: .destructive) {
+                                amapIosKeyDraft = ""
+                                navi.amapIosSdkKey = ""
+                                appState.showToast("已清空高德 iOS SDK Key")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                } header: {
+                    Text("双地图引擎配置（方案 A：高德原生 SDK + 方案 B：Apple 地图）")
+                } footer: {
+                    Text("前往高德开放平台 (lbs.amap.com) → 应用管理 → 添加「iOS 平台」Key，把上方复制的当前运行包名（Bundle ID）填进高德控制台即可。即使使用全能签重签，只要包名与高德控制台绑定一致，高德原生 3D 地图、实时路况与导航便永久有效。")
+                }
+
+                Section {
                     HStack(spacing: 10) {
                         Image(systemName: "lock.shield.fill")
                             .font(.title2)
@@ -628,31 +780,31 @@ struct OffscreenNavCastView: View {
                 }
 
                 Section {
-                    TextField("粘贴高德 Web 服务 API Key（可留空）", text: $amapKeyDraft)
+                    TextField("粘贴高德 Web 服务 API Key（可选备用）", text: $amapKeyDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .font(.system(.subheadline, design: .monospaced))
 
                     HStack {
-                        Button("保存 Key") {
+                        Button("保存 Web Key") {
                             navi.amapWebKey = amapKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            appState.showToast(navi.hasAmapKey ? "高德电动车导航 Key 已保存" : "已切换回免 Key Apple 地图引擎")
+                            appState.showToast(navi.hasAmapKey ? "高德 Web 服务备用 Key 已保存" : "已清空高德 Web Key")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
 
                         if !navi.amapWebKey.isEmpty {
                             Button("清空", role: .destructive) {
                                 amapKeyDraft = ""
                                 navi.amapWebKey = ""
-                                appState.showToast("已清空高德 Key，将使用 Apple 地图")
+                                appState.showToast("已清空高德 Web Key")
                             }
                             .buttonStyle(.bordered)
                         }
                     }
                 } header: {
-                    Text("高德电动车导航 Key（Z-Link 同款）")
+                    Text("高德 Web 服务 Key（免绑定包名备用）")
                 } footer: {
-                    Text("前往高德开放平台 (lbs.amap.com) 创建应用并添加「Web 服务」类型 Key 填入即可，不受全能签修改 Bundle ID 限制，支持专属两轮电动车路线规避高速。留空时自动使用 Apple 地图。")
+                    Text("即使不配置高德 iOS SDK Key，填入高德「Web 服务」Key 也能使用高德专属电动车路线规划；两者均留空时自动使用 Apple 地图。")
                 }
 
                 Section("仪表投屏画面设置") {
@@ -695,9 +847,13 @@ struct OffscreenNavCastView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
-                        let trimmed = amapKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed != navi.amapWebKey {
-                            navi.amapWebKey = trimmed
+                        let trimmedWeb = amapKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedWeb != navi.amapWebKey {
+                            navi.amapWebKey = trimmedWeb
+                        }
+                        let trimmedIos = amapIosKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedIos != navi.amapIosSdkKey {
+                            navi.amapIosSdkKey = trimmedIos
                         }
                         showSettingsSheet = false
                     }
@@ -765,6 +921,8 @@ struct OffscreenNavCastView: View {
             latitudeDelta: min(120.0, max(0.006, (maxLat - minLat) * 1.45)),
             longitudeDelta: min(160.0, max(0.006, (maxLon - minLon) * 1.45))
         )
+        amapFocusCoord = center
+        amapFocusToken += 1
         withAnimation(.easeInOut(duration: 0.35)) {
             cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
         }
@@ -1228,6 +1386,24 @@ struct CarPlayHostView: View {
                             Label("停止", systemImage: "stop.circle.fill")
                         }
                         .buttonStyle(.bordered)
+                    }
+
+                    // 实时握手诊断直显条（无需滑到底部即可直接看到 CarPlay 握手卡在哪一步）
+                    if !logs.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("实时握手诊断（最近 5 条）")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                            ForEach(Array(logs.suffix(5).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
                 .padding(18)

@@ -1102,13 +1102,25 @@ struct AudioMarketItem: Identifiable, Codable, Equatable {
     let durationText: String
 }
 
+/// OTA 待升级或官方下发的固件包 / 模块升级项（例如「铅酸计量器升级」、仪表 MMI、ECU 等）
+struct OtaPackageItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let version: String
+    let notes: String
+    let sizeBytes: Int64?
+    let sourceLabel: String
+}
+
 /// OTA 固件版本摘要与升级历史
 struct OtaVersionInfo: Equatable, Sendable {
     var currentVersion: String = "—"
     var targetVersion: String?
     var releaseNotes: String = ""
     var hasUpdate: Bool = false
+    var redPointActive: Bool = false
     var updatedAtText: String = ""
+    var availablePackages: [OtaPackageItem] = []
     var records: [OtaRecordItem] = []
 }
 

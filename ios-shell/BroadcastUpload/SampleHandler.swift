@@ -227,8 +227,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
 private final class ReplayCastServer {
     private let queue = DispatchQueue(label: "io.github.lswlc33.zeehocoui.broadcast", qos: .userInitiated)
     private let logger = Logger(subsystem: "io.github.lswlc33.zeehocoui.broadcast", category: "ReplayCast")
-    // ReplayKit Broadcast Upload Extension 只有 50 MB 硬内存上限，关闭中间缓存与色彩管理以防高分屏 OOM 强杀
+    // ReplayKit Broadcast Upload Extension 只有 50 MB 硬内存上限，关闭中间缓存防止高分屏 OOM；
+    // 视频缩放使用明确 sRGB 色彩管理上下文，杜绝 P3/YCbCr 转换产生亮绿边栏与偏色马赛克
+    private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private let previewContext = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
+    private lazy var scaleContext = CIContext(options: [
+        .cacheIntermediates: false,
+        .workingColorSpace: srgbColorSpace,
+        .outputColorSpace: srgbColorSpace,
+    ])
     private let phoneUUID = UUID().uuidString
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
@@ -248,8 +255,12 @@ private final class ReplayCastServer {
     private var lastOrientation: CGImagePropertyOrientation = .up
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
-    private var latestFrame: Data?
+    /// 严格 IDR 门控的 FIFO 编码帧队列（彻底根治 P 帧被覆盖/重复发送导致的 H.264 参考帧损坏与彩虹马赛克）
+    private var frameQueue: [(data: Data, isKey: Bool)] = []
+    private var waitingForIDR = true
+    private var forceNextKeyFrame = true
     private var lastKeyframe: Data?
+    private var loggedFirstFrame = false
     private var sentFirstFrame = false
     private var previewSent = false
     private var lastPreviewAt: CFAbsoluteTime = 0
@@ -320,7 +331,9 @@ private final class ReplayCastServer {
             // Always export a throttled preview frame to the shared App Group so the host app
             // preview card renders live screen content even before a vehicle connects.
             self.publishPreviewIfNeeded(image, orientation: orientation)
-            self.encodeBuffer(image, orientation: orientation, pts: CMSampleBufferGetPresentationTimeStamp(sample), forceKeyFrame: self.latestFrame == nil)
+            let needKey = self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil
+            if needKey { self.forceNextKeyFrame = false }
+            self.encodeBuffer(image, orientation: orientation, pts: CMSampleBufferGetPresentationTimeStamp(sample), forceKeyFrame: needKey)
         }
     }
 
@@ -385,8 +398,15 @@ private final class ReplayCastServer {
         }
     }
 
+    private static func attachBT709Colorimetry(to pixelBuffer: CVPixelBuffer) {
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    }
+
     private func scaledPixelBuffer(from source: CVPixelBuffer, orientation: CGImagePropertyOrientation, width: Int, height: Int) -> CVPixelBuffer? {
-        if orientation == .up && CVPixelBufferGetWidth(source) == width && CVPixelBufferGetHeight(source) == height {
+        if orientation == .up && CVPixelBufferGetWidth(source) == width && CVPixelBufferGetHeight(source) == height && CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA {
+            Self.attachBT709Colorimetry(to: source)
             return source
         }
         prepareScaler(width: width, height: height)
@@ -402,9 +422,12 @@ private final class ReplayCastServer {
             let dx = (targetRect.width - srcExtent.width * scale) * 0.5 - srcExtent.origin.x * scale
             let dy = (targetRect.height - srcExtent.height * scale) * 0.5 - srcExtent.origin.y * scale
             let fitted = oriented.transformed(by: CGAffineTransform(scaleX: scale, y: scale).translatedBy(x: dx / scale, y: dy / scale))
-            let composed = fitted.composited(over: CIImage(color: .black).cropped(to: targetRect))
-            previewContext.render(composed, to: dest, bounds: targetRect, colorSpace: CGColorSpaceCreateDeviceRGB())
+            // 使用明确 sRGB 不透明黑底与 BT.709 色彩标签，根治仪表两侧 YUV(0,0,0) 亮绿边栏与偏色
+            let blackBg = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: targetRect)
+            let composed = fitted.composited(over: blackBg)
+            scaleContext.render(composed, to: dest, bounds: targetRect, colorSpace: srgbColorSpace)
         }
+        Self.attachBT709Colorimetry(to: dest)
         return dest
     }
 
@@ -416,12 +439,20 @@ private final class ReplayCastServer {
             logger.error("VideoToolbox H.264 session creation failed: \(status)")
             return
         }
+        let fps = max(15, min(60, Int(config.fps)))
+        let bitrateBps = max(3_000_000, min(6_000_000, Int(config.bitrate)))
+        let bytesPerSecLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: config.fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: config.bitrate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         let prepared = VTCompressionSessionPrepareToEncodeFrames(session)
         guard prepared == noErr else {
             VTCompressionSessionInvalidate(session)
@@ -638,12 +669,22 @@ private final class ReplayCastServer {
             let parsed = try CastWire.CaptureConfig.parse(request.body)
             let effW = (parsed.width / 2) * 2
             let effH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : ((parsed.height / 2) * 2)
-            let effFps = parsed.fps > 0 ? parsed.fps : 30
-            let effBitrate = parsed.bitrate > 0 ? parsed.bitrate : Int32(CastWire.defaultBitrate)
+            let effFps = parsed.fps > 0 ? min(60, max(15, parsed.fps)) : 30
+            // 兼容车机以 kbps 上报的码率（<= 20000 视为 kbps 自动 ×1000），并钳位在 3~6 Mbps，杜绝低码率马赛克
+            let effBitrate: Int32 = {
+                let raw = Int(parsed.bitrate)
+                if raw <= 0 { return 4_000_000 }
+                let bps = raw <= 20_000 ? raw * 1000 : raw
+                return Int32(min(6_000_000, max(3_000_000, bps)))
+            }()
             let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
             let next = CastWire.CaptureConfig(width: max(64, effW), height: max(64, effH), fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             if let encoder { VTCompressionSessionInvalidate(encoder); self.encoder = nil }
-            latestFrame = nil
+            frameQueue.removeAll(keepingCapacity: true)
+            waitingForIDR = true
+            forceNextKeyFrame = true
+            lastKeyframe = nil
+            loggedFirstFrame = false
             sentFirstFrame = false
             started = false
             frameIndex = 0
@@ -668,12 +709,16 @@ private final class ReplayCastServer {
                 throw NSError(domain: "ReplayCastConfiguration", code: 3)
             }
             started = true
+            waitingForIDR = true
+            forceNextKeyFrame = true
+            frameQueue.removeAll(keepingCapacity: true)
             ScreenCastShared.log("media-start")
             logger.info("media start accepted; frame pull is active")
             try send(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
             startStaticFramePumpLocked()
             if let last = lastVideoBuffer {
                 let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
+                forceNextKeyFrame = false
                 encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
             }
             flushPendingDataPull()
@@ -681,7 +726,7 @@ private final class ReplayCastServer {
         }
     }
 
-    /// 静止画面保活泵：ReplayKit 画面静止时不回调 processSampleBuffer，每 0.8s 重编码/重推最新帧，防止车机等帧超时断开
+    /// 静止画面保活泵：严格只补发完整 IDR 关键帧（SPS+PPS+IDR），严禁重复发送 P 帧破坏车机 H.264 参考帧队列
     private func startStaticFramePumpLocked() {
         staticFrameTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -689,17 +734,19 @@ private final class ReplayCastServer {
         timer.setEventHandler { [weak self] in
             guard let self, self.started, !self.paused else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            if self.pendingDataPulls > 0 {
-                if let frame = self.latestFrame ?? self.lastKeyframe {
-                    self.latestFrame = frame
+            if self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
+                if let key = self.lastKeyframe {
+                    self.frameQueue.append((data: key, isKey: true))
                     self.flushPendingDataPull()
                 } else if let last = self.lastVideoBuffer {
                     let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
+                    self.forceNextKeyFrame = false
                     self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
                 }
             } else if now - self.lastEncodedAt >= 1.2, let last = self.lastVideoBuffer {
                 let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
-                self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: false)
+                self.forceNextKeyFrame = false
+                self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
             }
         }
         timer.resume()
@@ -744,30 +791,59 @@ private final class ReplayCastServer {
                 }
             }
             self.lastEncodedAt = CFAbsoluteTimeGetCurrent()
-            if isKey { self.lastKeyframe = output }
-            if self.latestFrame == nil { ScreenCastShared.log("first-frame", count: output.count) }
-            self.latestFrame = output
+            if isKey {
+                self.waitingForIDR = false
+                self.lastKeyframe = output
+            } else if self.waitingForIDR {
+                self.forceNextKeyFrame = true
+                return
+            }
+            // FIFO 队列积压保护：一旦超 4 帧，整队清空并等待下一枚干净 IDR，绝不跳 P 帧导致花屏马赛克
+            if self.frameQueue.count >= 4 {
+                self.frameQueue.removeAll(keepingCapacity: true)
+                if isKey {
+                    self.frameQueue.append((data: output, isKey: true))
+                } else {
+                    self.waitingForIDR = true
+                    self.forceNextKeyFrame = true
+                    return
+                }
+            } else {
+                self.frameQueue.append((data: output, isKey: isKey))
+            }
+            if !self.loggedFirstFrame {
+                self.loggedFirstFrame = true
+                ScreenCastShared.log("first-frame", count: output.count)
+            }
             self.flushPendingDataPull()
         }
     }
 
     private func flushPendingDataPull() {
-        guard started, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
-        pendingDataPulls -= 1
-        let useExtended = !isIosMediaMode && (config?.extended == true)
-        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtended)
-        if useExtended { frameIndex &+= 1 }
-        if !sentFirstFrame {
-            if !useExtended {
-                payload = Data(repeating: 0, count: 8) + payload
+        guard started, let connection = pendingDataConnection else { return }
+        while pendingDataPulls > 0 && !frameQueue.isEmpty {
+            let item = frameQueue.removeFirst()
+            if !sentFirstFrame && !item.isKey {
+                waitingForIDR = true
+                forceNextKeyFrame = true
+                continue
             }
-            sentFirstFrame = true
-            let byteCount = payload.count
-            connection.send(content: payload, completion: .contentProcessed { error in
-                ScreenCastShared.log(error == nil ? "first-frame-sent" : "connection-failed", count: byteCount)
-            })
-        } else {
-            connection.send(content: payload, completion: .contentProcessed { _ in })
+            pendingDataPulls -= 1
+            let useExtended = !isIosMediaMode && (config?.extended == true)
+            var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtended)
+            if useExtended { frameIndex &+= 1 }
+            if !sentFirstFrame {
+                if !useExtended {
+                    payload = Data(repeating: 0, count: 8) + payload
+                }
+                sentFirstFrame = true
+                let byteCount = payload.count
+                connection.send(content: payload, completion: .contentProcessed { error in
+                    ScreenCastShared.log(error == nil ? "first-frame-sent" : "connection-failed", count: byteCount)
+                })
+            } else {
+                connection.send(content: payload, completion: .contentProcessed { _ in })
+            }
         }
     }
 
@@ -874,8 +950,11 @@ private final class ReplayCastServer {
         lastVideoBuffer = nil
         pendingDataConnection = nil
         pendingDataPulls = 0
-        latestFrame = nil
+        frameQueue.removeAll(keepingCapacity: false)
+        waitingForIDR = true
+        forceNextKeyFrame = true
         lastKeyframe = nil
+        loggedFirstFrame = false
         sentFirstFrame = false
         previewSent = false
         started = false

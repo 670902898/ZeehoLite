@@ -493,8 +493,80 @@ private final class ZLinkThreeBundleStore {
           return best;
         }
 
+        function extractSubGeometry(srcGeom, triIndices) {
+          const out = new THREE.BufferGeometry();
+          const oldToNew = new Map();
+          const newIndices = [];
+          const keptOld = [];
+          for (let i = 0; i < triIndices.length; i++) {
+            const oldIdx = triIndices[i];
+            let mapped = oldToNew.get(oldIdx);
+            if (mapped === undefined) {
+              mapped = keptOld.length;
+              oldToNew.set(oldIdx, mapped);
+              keptOld.push(oldIdx);
+            }
+            newIndices.push(mapped);
+          }
+          const attrNames = Object.keys(srcGeom.attributes || {});
+          for (const key of attrNames) {
+            const attr = srcGeom.attributes[key];
+            if (!attr || !attr.array) continue;
+            const itemSize = attr.itemSize || 3;
+            const TypedArr = attr.array.constructor;
+            const buf = new TypedArr(keptOld.length * itemSize);
+            for (let i = 0; i < keptOld.length; i++) {
+              const srcBase = keptOld[i] * itemSize;
+              const dstBase = i * itemSize;
+              for (let k = 0; k < itemSize; k++) {
+                buf[dstBase + k] = attr.array[srcBase + k];
+              }
+            }
+            out.setAttribute(key, new THREE.BufferAttribute(buf, itemSize, attr.normalized));
+          }
+          out.setIndex(newIndices);
+          out.computeBoundingBox();
+          out.computeBoundingSphere();
+          return out;
+        }
+
+        function splitAe3ProSeatFromPlate(root) {
+          const plate = root.getObjectByName('FR-Plate-T');
+          if (!plate || !plate.isMesh || !plate.geometry || !plate.parent) return null;
+          const geom = plate.geometry;
+          const pos = geom.attributes && geom.attributes.position;
+          const idx = geom.getIndex();
+          if (!pos || !idx) return null;
+          const seatIdx = [];
+          const restIdx = [];
+          for (let i = 0; i < idx.count; i += 3) {
+            const a = idx.getX(i), b = idx.getX(i + 1), c = idx.getX(i + 2);
+            const cx = (pos.getX(a) + pos.getX(b) + pos.getX(c)) / 3;
+            const cy = (pos.getY(a) + pos.getY(b) + pos.getY(c)) / 3;
+            if (cy > 0.45 && cx < 0.85) {
+              seatIdx.push(a, b, c);
+            } else {
+              restIdx.push(a, b, c);
+            }
+          }
+          if (seatIdx.length < 30 || restIdx.length === 0) return null;
+          const seatGeom = extractSubGeometry(geom, seatIdx);
+          const restGeom = extractSubGeometry(geom, restIdx);
+          plate.geometry = restGeom;
+          const seatMesh = new THREE.Mesh(seatGeom, plate.material);
+          seatMesh.name = 'AE3Pro-Seat-Split';
+          seatMesh.position.copy(plate.position);
+          seatMesh.quaternion.copy(plate.quaternion);
+          seatMesh.scale.copy(plate.scale);
+          plate.parent.add(seatMesh);
+          return seatMesh;
+        }
+
         function setupSeat(root) {
-          const node = findSeatNode(root);
+          let node = findSeatNode(root);
+          if (!node) {
+            node = splitAe3ProSeatFromPlate(root);
+          }
           if (!node) return;
           const seat = (node.name === 'SEAT-Seat-T' && node.parent) ? node.parent : node;
           seat.updateWorldMatrix(true, false);
@@ -531,6 +603,11 @@ private final class ZLinkThreeBundleStore {
           seatTarget = !!open;
           if (!pivot) return;
           driveSeat(seatTarget);
+          if (pausedBox.value) {
+            applySeat(seatTarget ? 1 : 0);
+            seatAnim = null;
+            renderer.render(scene, camera);
+          }
         };
 
         // ---------- 全车灯 + 柔和近远光锥（仅匹配真实灯节点，绝不误染刹车盘） ----------
@@ -629,15 +706,23 @@ private final class ZLinkThreeBundleStore {
         window.jhSetLights = (on) => {
           lightsState = !!on;
           applyLights(lightsState);
+          if (pausedBox.value) {
+            renderer.render(scene, camera);
+          }
         };
 
-        // ---------- 车身烤漆改色（严格保留原厂材质快照，一键完美恢复原厂车漆） ----------
+        // ---------- 车身烤漆改色（严格锁定 K-Paint / A-Paint 车身烤漆材质，绝不误染坐垫/装饰条，并在暂停态立刻补渲一帧） ----------
         let pendingPaint = { color: '\(escapedHex)', finish: '\(escapedFin)' };
         let bodyMaterials = [];
 
-        function isBodyMaterial(mat, nodeName) {
+        function isExplicitPaintMaterial(mat, nodeName) {
           const n = (((mat && mat.name) || '') + ' ' + (nodeName || '')).toLowerCase();
-          if (/tire|tyre|wheel|rim|glass|window|lamp|light|led|chrome|seat|saddle|rubber|brake|flange|disc|screen|dash|meter|logo|badge|bolt|screw|spring|shock|mirror|chain|belt|cable|hose|wire|stand|pedal|grip|handle|black|dark|carbon|caliper|fork/.test(n)) {
+          return /(^|[-_\s])(k-?paint|a-?paint|carpaint|bodypaint|paint)([-_\s]|$)/.test(n);
+        }
+
+        function isFallbackBodyMaterial(mat, nodeName) {
+          const n = (((mat && mat.name) || '') + ' ' + (nodeName || '')).toLowerCase();
+          if (/tire|tyre|wheel|rim|glass|window|lamp|light|led|chrome|seat|saddle|plate|trim|reflector|shadow|hole|tex|metal|abs|rubber|brake|flange|disc|screen|dash|meter|logo|badge|bolt|screw|spring|shock|mirror|chain|belt|cable|hose|wire|stand|pedal|grip|handle|black|dark|carbon|caliper|fork/.test(n)) {
             return false;
           }
           if (/body|paint|shell|fairing|carpaint|panel|cover|fender|hood|tank|side|front|rear|main|color|coat|white/.test(n)) {
@@ -659,22 +744,30 @@ private final class ZLinkThreeBundleStore {
           const finMode = pendingPaint.finish;
           for (const rec of bodyMaterials) {
             const m = rec.mat;
-            if (!validHex || finMode === 'original') {
+            if (!validHex) {
               m.color.copy(rec.origColor);
               if (typeof m.metalness === 'number') m.metalness = rec.origMetalness;
               if (typeof m.roughness === 'number') m.roughness = rec.origRoughness;
             } else {
               m.color.set('#' + clean);
-              if (typeof m.metalness === 'number') {
-                m.metalness = finMode === 'metallic' ? 0.72 : (finMode === 'matte' ? 0.14 : 0.30);
-              }
-              if (typeof m.roughness === 'number') {
-                m.roughness = finMode === 'matte' ? 0.66 : (finMode === 'metallic' ? 0.22 : 0.16);
+              if (finMode === 'original') {
+                if (typeof m.metalness === 'number') m.metalness = rec.origMetalness;
+                if (typeof m.roughness === 'number') m.roughness = rec.origRoughness;
+              } else {
+                if (typeof m.metalness === 'number') {
+                  m.metalness = finMode === 'metallic' ? 0.72 : (finMode === 'matte' ? 0.14 : 0.30);
+                }
+                if (typeof m.roughness === 'number') {
+                  m.roughness = finMode === 'matte' ? 0.66 : (finMode === 'metallic' ? 0.22 : 0.16);
+                }
               }
             }
             m.needsUpdate = true;
           }
           needsRender = true;
+          if (pausedBox.value) {
+            renderer.render(scene, camera);
+          }
         };
 
         // ---------- 加载清洗后的 AE3 Pro GLB ----------
@@ -685,7 +778,10 @@ private final class ZLinkThreeBundleStore {
             driveSeat(seatTarget);
           }
 
-          const seenBody = new Set();
+          const explicitBody = [];
+          const fallbackBody = [];
+          const seenExplicit = new Set();
+          const seenFallback = new Set();
           gltf.scene.traverse((o) => {
             if (!o.isMesh) return;
             const isArray = Array.isArray(o.material);
@@ -719,14 +815,24 @@ private final class ZLinkThreeBundleStore {
                 }
                 processed.push(m);
               } else {
-                if (mat.color && !seenBody.has(mat) && isBodyMaterial(mat, o.name)) {
-                  seenBody.add(mat);
-                  bodyMaterials.push({
-                    mat: mat,
-                    origColor: mat.color.clone(),
-                    origMetalness: typeof mat.metalness === 'number' ? mat.metalness : 0.25,
-                    origRoughness: typeof mat.roughness === 'number' ? mat.roughness : 0.35
-                  });
+                if (mat.color) {
+                  if (isExplicitPaintMaterial(mat, o.name) && !seenExplicit.has(mat)) {
+                    seenExplicit.add(mat);
+                    explicitBody.push({
+                      mat: mat,
+                      origColor: mat.color.clone(),
+                      origMetalness: typeof mat.metalness === 'number' ? mat.metalness : 0.25,
+                      origRoughness: typeof mat.roughness === 'number' ? mat.roughness : 0.35
+                    });
+                  } else if (isFallbackBodyMaterial(mat, o.name) && !seenFallback.has(mat)) {
+                    seenFallback.add(mat);
+                    fallbackBody.push({
+                      mat: mat,
+                      origColor: mat.color.clone(),
+                      origMetalness: typeof mat.metalness === 'number' ? mat.metalness : 0.25,
+                      origRoughness: typeof mat.roughness === 'number' ? mat.roughness : 0.35
+                    });
+                  }
                 }
                 processed.push(mat);
               }
@@ -734,6 +840,7 @@ private final class ZLinkThreeBundleStore {
             if (replaced) o.material = isArray ? processed : processed[0];
           });
 
+          bodyMaterials = explicitBody.length > 0 ? explicitBody : fallbackBody;
           if (lampMats.length > 0) applyLights(lightsState);
           if (pendingPaint.color) window.jhApplyPaint(pendingPaint.color, pendingPaint.finish);
 
@@ -938,6 +1045,11 @@ private struct ZLinkThreeModelWebView: UIViewRepresentable {
             bindHandlers(on: pooled.webView, coordinator: coord)
             if !pooled.stale, pooled.webView.url != nil, pooled.file == glbFile {
                 coord.loadedFile = glbFile
+                // 复用池化 WebView 时必须主动同步暂停态与当前涂装/坐垫/灯光，避免沿用切离前的 paused=true 导致改色不刷新
+                pooled.webView.evaluateJavaScript(
+                    "window.jhSetPaused && window.jhSetPaused(\(active ? "false" : "true"))",
+                    completionHandler: nil
+                )
                 coord.applyDesiredState(on: pooled.webView, force: true)
                 DispatchQueue.main.async {
                     self.isLoaded = true
@@ -1125,7 +1237,12 @@ private struct ZLinkThreeModelWebView: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             processDied = true
             ZLinkThreeViewerPool.markStale(reuseKey)
-            webView.reload()
+            if let file = loadedFile {
+                // 使用最新的 desiredPaintHex / desiredPaintFinish 重建页面，杜绝 webView.reload() 回退到初始白车 HTML
+                loadGLB(file, into: webView, force: true)
+            } else {
+                webView.reload()
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1233,7 +1350,7 @@ struct VehicleHeroStageView: View {
                 .allowsHitTesting(false)
             }
         }
-        .task(id: "\(vehicle.vinNo)|\(preference.mode.rawValue)|\(preference.localGlbFilename)") {
+        .task(id: "\(vehicle.vinNo)|\(preference.mode.rawValue)|\(preference.localGlbFilename)|\(vehicle.vehiclePic3dUrl ?? "")") {
             guard preference.mode == .model3D else { return }
             loadError = nil
             do {
@@ -1290,6 +1407,7 @@ struct VehicleArtworkSettingsView: View {
     @EnvironmentObject private var appState: NativeAppState
     @Environment(\.colorScheme) private var colorScheme
     @State private var draft = VehicleArtworkPreference()
+    @State private var hasLoadedDraft = false
     @State private var showGlbImporter = false
     @State private var pickedPhotoItem: PhotosPickerItem?
     @State private var stageMounted = false
@@ -1460,12 +1578,16 @@ struct VehicleArtworkSettingsView: View {
         .onAppear {
             previewLightsOn = (colorScheme == .dark)
             if let v = appState.selectedVehicle {
+                hasLoadedDraft = false
                 draft = appState.artworkPreference(for: v.vinNo)
                 previewSeatOpen = (v.isSeatClosed == false)
                 // 自动清理历史遗留的非 AE3 Pro 预设 ID
                 if !draft.custom3dUrlOrPreset.isEmpty && draft.custom3dUrlOrPreset != Vehicle3DAssetManager.ae3ProOfficialEntry.id {
                     draft.custom3dUrlOrPreset = Vehicle3DAssetManager.ae3ProOfficialEntry.id
                     commit(for: v.vinNo)
+                }
+                DispatchQueue.main.async {
+                    hasLoadedDraft = true
                 }
             }
         }
@@ -1474,10 +1596,12 @@ struct VehicleArtworkSettingsView: View {
             stageMounted = true
         }
         .onChange(of: draft.mode) { _, _ in
-            if let v = appState.selectedVehicle { commit(for: v.vinNo) }
+            guard hasLoadedDraft, let v = appState.selectedVehicle else { return }
+            commit(for: v.vinNo)
         }
         .onChange(of: draft.paintFinish) { _, _ in
-            if let v = appState.selectedVehicle { commit(for: v.vinNo) }
+            guard hasLoadedDraft, let v = appState.selectedVehicle else { return }
+            commit(for: v.vinNo)
         }
         .onChange(of: pickedPhotoItem) { _, item in
             guard let item, let v = appState.selectedVehicle else { return }

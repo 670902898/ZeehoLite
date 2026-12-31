@@ -265,7 +265,7 @@ struct ParametersTabView: View {
 
     private var rearTireSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("后轮胎径里程修正")
+            Text("后轮胎径蓝牙车速校准")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.secondary)
                 .padding(.horizontal, 4)
@@ -276,7 +276,7 @@ struct ParametersTabView: View {
                         Text(opt.label).tag(opt)
                     }
                 }
-                Text("更换非原厂规格后轮后，选择对应规格可自动对总里程、单次行程速度及软件估算续航做周长比例校准。")
+                Text("仅用于蓝牙孪生仪表实时轮速的轮胎周长修正，不会改变官方云端总里程与年/月骑行记录。")
                     .font(.caption2)
                     .foregroundStyle(Color.secondary)
             }

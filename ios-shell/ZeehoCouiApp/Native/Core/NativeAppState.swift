@@ -408,7 +408,7 @@ final class NativeAppState: ObservableObject {
             isCharging: isCharging,
             apiReportedRangeKm: v.rangeKm,
             batteryTotalWh: prefs.ratedWh,
-            tireFactor: rearTireSpec.factor
+            tireFactor: 1.0
         )
         if cachedRangeEstimate != est {
             cachedRangeEstimate = est
@@ -917,7 +917,9 @@ final class NativeAppState: ObservableObject {
         artworkByVin[key] = pref
         if let data = try? JSONEncoder().encode(pref) {
             UserDefaults.standard.set(data, forKey: artworkKeyPrefix + key)
+            UserDefaults.standard.synchronize()
         }
+        NotificationCenter.default.post(name: Notification.Name("ZeehoArtworkPreferenceDidChange"), object: key)
     }
 
     // MARK: - 桌面小组件与单实例灵动岛同步（对接 SystemSurfacesBridge.swift）
@@ -950,8 +952,19 @@ final class NativeAppState: ObservableObject {
         let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
         let isCharging = liveBms?.isCharging ?? vehicle.isCharging
         let voltage = liveBms?.voltageV ?? batteryStatus?.voltage ?? vehicle.voltage
-        let current = liveBms?.currentA ?? batteryStatus?.current ?? vehicle.current
-        let power = liveBms.map { Double($0.powerW) } ?? batteryStatus?.powerW ?? vehicle.powerW
+        let rawCurrent = liveBms?.currentA ?? batteryStatus?.current ?? vehicle.current
+        let rawPower = liveBms.map { Double($0.powerW) } ?? batteryStatus?.powerW ?? vehicle.powerW
+        // 充电态下部分蓝牙保护板（如蚂蚁 BMS）与车机上报负向电流/功率，实时活动与桌面小组件统一展示为正值
+        let current = isCharging ? rawCurrent.map(abs) : rawCurrent
+        let power: Double? = {
+            if let p = rawPower, abs(p) > 0.5 {
+                return isCharging ? abs(p) : p
+            }
+            if isCharging, let v = voltage, let c = current, abs(v * c) > 0.5 {
+                return abs(v * c)
+            }
+            return rawPower
+        }()
         let unreadCount = messages.filter { !$0.isRead }.count
 
         let safeName = String(

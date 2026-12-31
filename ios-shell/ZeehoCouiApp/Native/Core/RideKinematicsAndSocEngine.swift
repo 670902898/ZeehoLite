@@ -731,6 +731,27 @@ struct NativeNavRoutePlan: Equatable {
 final class NativeNavigationManager: NSObject, ObservableObject {
     static let shared = NativeNavigationManager()
 
+    enum MapEnginePreference: String, CaseIterable, Identifiable {
+        case amapNative = "amapNative"
+        case apple = "apple"
+
+        var id: String { rawValue }
+
+        var shortTitle: String {
+            switch self {
+            case .amapNative: return "高德原生"
+            case .apple: return "Apple 地图"
+            }
+        }
+
+        var fullTitle: String {
+            switch self {
+            case .amapNative: return "高德原生 iOS SDK（3D 路况 + 电动车导航）"
+            case .apple: return "Apple 地图（免 Key 开箱即用）"
+            }
+        }
+    }
+
     enum TravelMode: String, CaseIterable, Identifiable {
         case electrobike = "电动车"
         case bicycling = "骑行"
@@ -791,7 +812,31 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         ResolutionProfile(id: "ZEEHO_SEPLUS", title: "SE+ (800×480)", width: 800, height: 480),
     ]
 
-    // 持久化配置
+    // 持久化配置（方案 A + B 双引擎：高德原生 iOS SDK + Apple 地图，以及高德 Web 服务备用 Key）
+    @Published var mapEngine: MapEnginePreference {
+        didSet {
+            UserDefaults.standard.set(mapEngine.rawValue, forKey: Self.mapEngineStorage)
+            amapAuthWarning = nil
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var amapIosSdkKey: String {
+        didSet {
+            let trimmed = amapIosSdkKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed, forKey: Self.amapIosKeyStorage)
+            amapAuthWarning = nil
+            if !trimmed.isEmpty {
+                _ = AmapNativeSdkRuntime.ensureConfigured(apiKey: trimmed)
+            }
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var showTraffic: Bool {
+        didSet { UserDefaults.standard.set(showTraffic, forKey: Self.showTrafficStorage) }
+    }
+    @Published var amapAuthWarning: String?
+    @Published private(set) var liveAmapGuidance: AmapNativeLiveGuidance?
+
     @Published var amapWebKey: String {
         didSet { UserDefaults.standard.set(amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.amapKeyStorage) }
     }
@@ -846,6 +891,9 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     @Published private(set) var remainingDurationSeconds: Int = 0
     @Published private(set) var lastUpdateClockText: String = ""
 
+    private static let mapEngineStorage = "zeehocoui.native.nav_map_engine.v1"
+    private static let amapIosKeyStorage = "zeehocoui.native.amap_ios_sdk_key.v1"
+    private static let showTrafficStorage = "zeehocoui.native.nav_show_traffic.v1"
     private static let amapKeyStorage = "zeehocoui.native.amap_web_key.v1"
     private static let travelModeStorage = "zeehocoui.native.nav_travel_mode.v1"
     private static let voiceStorage = "zeehocoui.native.nav_voice.v1"
@@ -875,6 +923,15 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     }()
 
     private override init() {
+        let savedIosKey = UserDefaults.standard.string(forKey: Self.amapIosKeyStorage) ?? ""
+        self.amapIosSdkKey = savedIosKey
+        let savedEngineRaw = UserDefaults.standard.string(forKey: Self.mapEngineStorage)
+        if let savedEngineRaw, let parsed = MapEnginePreference(rawValue: savedEngineRaw) {
+            self.mapEngine = parsed
+        } else {
+            self.mapEngine = (AmapNativeSdkRuntime.isCompiledWithSdk && !savedIosKey.isEmpty) ? .amapNative : .apple
+        }
+        self.showTraffic = UserDefaults.standard.object(forKey: Self.showTrafficStorage) as? Bool ?? true
         self.amapWebKey = UserDefaults.standard.string(forKey: Self.amapKeyStorage) ?? ""
         let savedMode = UserDefaults.standard.string(forKey: Self.travelModeStorage) ?? TravelMode.electrobike.rawValue
         self.travelMode = TravelMode(rawValue: savedMode) ?? .electrobike
@@ -885,6 +942,10 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         self.castHeadingMode = UserDefaults.standard.string(forKey: Self.headingModeStorage) ?? "Route"
         self.castResolutionId = UserDefaults.standard.string(forKey: Self.resIdStorage) ?? "ZEEHO_AE3"
         super.init()
+
+        if !savedIosKey.isEmpty {
+            _ = AmapNativeSdkRuntime.ensureConfigured(apiKey: savedIosKey)
+        }
 
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -900,8 +961,23 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         !amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    var hasAmapIosKey: Bool {
+        !amapIosSdkKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isAmapNativeReady: Bool {
+        AmapNativeSdkRuntime.isCompiledWithSdk && hasAmapIosKey
+    }
+
+    var useAmapNativeMapView: Bool {
+        mapEngine == .amapNative && isAmapNativeReady
+    }
+
     var engineBadgeText: String {
-        hasAmapKey ? travelMode.amapEngineLabel : "Apple 地图（免 Key）"
+        if useAmapNativeMapView {
+            return "高德原生 · \(travelMode.rawValue)"
+        }
+        return hasAmapKey ? travelMode.amapEngineLabel : "Apple 地图（免 Key）"
     }
 
     var currentStep: NativeNavStep? {
@@ -960,6 +1036,24 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         isSearching = true
         routeError = nil
         defer { isSearching = false }
+
+        if useAmapNativeMapView {
+            let nativeRes = await AmapNativeSearchService.shared.searchPOI(
+                keyword: kw,
+                apiKey: amapIosSdkKey,
+                near: currentGcjCoord ?? fallbackOrigin
+            )
+            switch nativeRes {
+            case .success(let list) where !list.isEmpty:
+                amapAuthWarning = nil
+                searchResults = list
+                return
+            case .failure(let err):
+                amapAuthWarning = "高德原生搜索异常（\(err.localizedDescription)），已自动回退备用引擎"
+            default:
+                break
+            }
+        }
 
         if hasAmapKey {
             let amapSuccess = await searchAmapPOI(keyword: kw, fallbackOrigin: fallbackOrigin)
@@ -1062,6 +1156,40 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         selectedPOI = destination
         searchResults = []
         defer { isRouting = false }
+
+        if useAmapNativeMapView {
+            let naviRes = await AmapNativeNaviService.shared.planRoute(
+                mode: travelMode,
+                origin: origin,
+                destination: destination,
+                apiKey: amapIosSdkKey
+            )
+            switch naviRes {
+            case .success(let plan):
+                amapAuthWarning = nil
+                applyNewPlan(plan)
+                if NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+                    pushLiveHudToCastEngine(includeRoute: true)
+                }
+                return
+            case .failure(let naviErr):
+                let searchRes = await AmapNativeSearchService.shared.searchRouteFallback(
+                    mode: travelMode,
+                    origin: origin,
+                    destination: destination,
+                    apiKey: amapIosSdkKey
+                )
+                if case .success(let fallbackPlan) = searchRes {
+                    amapAuthWarning = nil
+                    applyNewPlan(fallbackPlan)
+                    if NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+                        pushLiveHudToCastEngine(includeRoute: true)
+                    }
+                    return
+                }
+                amapAuthWarning = "高德原生算路失败（\(naviErr.localizedDescription)），已自动回退备用引擎"
+            }
+        }
 
         if hasAmapKey {
             let ok = await planAmapRoute(origin: origin, destination: destination)
@@ -1237,8 +1365,33 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         activeStepIndex = 0
         lastSpokenStepIndex = -1
         preAnnouncedStepIndex = -1
+        liveAmapGuidance = nil
         _ = navKeepAlive.start()
         startLocationUpdates()
+        if useAmapNativeMapView && plan.engineName.contains("高德原生") {
+            let naviSvc = AmapNativeNaviService.shared
+            naviSvc.onLiveGuidance = { [weak self] guidance in
+                guard let self, self.isNavigating else { return }
+                self.liveAmapGuidance = guidance
+                self.distanceToNextTurnMeters = guidance.segmentRemainMeters
+                if guidance.routeRemainMeters > 0 {
+                    self.remainingDistanceMeters = guidance.routeRemainMeters
+                }
+                if guidance.routeRemainSeconds > 0 {
+                    self.remainingDurationSeconds = guidance.routeRemainSeconds
+                }
+                self.pushLiveHudToCastEngine(includeRoute: false)
+            }
+            naviSvc.onSpeak = { [weak self] text in
+                self?.speak(text)
+            }
+            naviSvc.onArrived = { [weak self] in
+                guard let self, self.isNavigating else { return }
+                self.speak("已到达目的地\(plan.destinationName)，本次导航结束")
+                self.stopNavigation()
+            }
+            naviSvc.startGPSNavi()
+        }
         speak("开始前往\(plan.destinationName)，全程\(plan.distanceText)，预计\(plan.durationText)。\(plan.steps[0].instruction)")
         lastSpokenStepIndex = 0
         pushLiveHudToCastEngine(includeRoute: true)
@@ -1246,6 +1399,8 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
     func stopNavigation() {
         isNavigating = false
+        liveAmapGuidance = nil
+        AmapNativeNaviService.shared.stopNavi()
         speechSynthesizer.stopSpeaking(at: .immediate)
         navKeepAlive.stop()
         stopLocationUpdatesIfIdle()
@@ -1296,6 +1451,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         payload["cruise"] = cruiseOnly
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
+        payload["mapEngine"] = useAmapNativeMapView ? "amap" : "apple"
         payload["headingMode"] = castHeadingMode
         payload["heading"] = currentHeading
 
@@ -1328,6 +1484,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         payload["dark"] = castDarkMap
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
+        payload["mapEngine"] = useAmapNativeMapView ? "amap" : "apple"
         payload["headingMode"] = castHeadingMode
         payload["heading"] = currentHeading
         payload["cruise"] = (activePlan == nil)
@@ -1367,11 +1524,22 @@ final class NativeNavigationManager: NSObject, ObservableObject {
             let step = currentStep ?? plan.steps.first
             let nextDistText = NativeNavRoutePlan.formatDistance(distanceToNextTurnMeters)
             let remainStr = "剩 \(NativeNavRoutePlan.formatDistance(remainingDistanceMeters)) · \(etaClockText) 到达"
-            payload["action"] = step?.castActionCode ?? "STRAIGHT"
-            payload["turnSymbol"] = step?.turnSymbolName ?? "arrow.up"
-            payload["guidanceDistance"] = nextDistText
-            payload["guidanceTitle"] = step?.instruction ?? "沿规划路线行驶"
-            payload["roadName"] = step?.roadName ?? ""
+            if let liveG = liveAmapGuidance {
+                let liveInstr = liveG.nextRoadName.isEmpty
+                    ? "\(liveG.actionLabel)，距离 \(nextDistText)"
+                    : "\(liveG.actionLabel)进入\(liveG.nextRoadName)"
+                payload["action"] = Self.inferAction(from: liveG.actionLabel)
+                payload["turnSymbol"] = liveG.iconSymbol
+                payload["guidanceDistance"] = nextDistText
+                payload["guidanceTitle"] = liveInstr
+                payload["roadName"] = liveG.nextRoadName
+            } else {
+                payload["action"] = step?.castActionCode ?? "STRAIGHT"
+                payload["turnSymbol"] = step?.turnSymbolName ?? "arrow.up"
+                payload["guidanceDistance"] = nextDistText
+                payload["guidanceTitle"] = step?.instruction ?? "沿规划路线行驶"
+                payload["roadName"] = step?.roadName ?? ""
+            }
             payload["remainingText"] = remainStr
             payload["tripTitle"] = plan.destinationName
             payload["tripDetail"] = "\(plan.engineName) · \(plan.distanceText)"

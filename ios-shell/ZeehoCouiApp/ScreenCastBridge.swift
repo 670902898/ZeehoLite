@@ -480,6 +480,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var cruise = false
     private var overview = false
     private var renderStyle = "auto" // "auto" = 亮屏实景地图+锁屏自动切纯CPU矢量图; "vector" = 全天候 Z-Link 纯黑 OLED 矢量模式
+    private var mapEngine = "apple"  // "amap" = 亮屏抓取高德原生 3D 实时路况帧; "apple" = Apple MKMapSnapshotter
     private var headingMode = "Route"
     private var routeBearing: Double = 0
     private var phoneHeading: Double? = nil
@@ -507,6 +508,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var mainSnapshotter: MKMapSnapshotter?
     private var snapshotRequestId: Int64 = 0
     private var lastSnapshot: MKMapSnapshotter.Snapshot?
+    private var lastAmapImage: UIImage?
+    private var lastAmapCapturedAt: CFAbsoluteTime = 0
     private var lastSnapshotOrigin: CLLocationCoordinate2D?
     private var lastSnapshotHeading: Double = 0
     private var lastSnapshotAt: CFAbsoluteTime = 0
@@ -545,7 +548,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var rsaPublicKeySPKI: Data?
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
-    private var latestFrame: Data?
+    /// 严格 IDR 门控的 FIFO 帧队列（杜绝丢 P 帧或重发 P 帧导致极核仪表出现马赛克）
+    private var frameQueue: [(data: Data, isKey: Bool)] = []
+    private var waitingForIDR = true
+    private var forceNextKeyFrame = true
+    private var lastKeyframe: Data?
+    private var loggedFirstFrame = false
     private var sentFirstFrame = false
     private var frameIndex: Int32 = 0
     private var mediaStarted = false
@@ -659,6 +667,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
             if let mode = Self.nonEmptyString(obj["headingMode"]) { self.headingMode = mode }
             if let style = Self.nonEmptyString(obj["renderStyle"]) { self.renderStyle = style }
+            if let eng = Self.nonEmptyString(obj["mapEngine"]) { self.mapEngine = eng }
             if let d = obj["dark"] as? Bool { self.dark = d }
             if let c = obj["cruise"] as? Bool { self.cruise = c }
             if let hd = (obj["phoneHeading"] as? NSNumber)?.doubleValue, hd.isFinite { self.phoneHeading = hd }
@@ -822,6 +831,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         cruise = (obj["cruise"] as? Bool) ?? ((obj["cruise"] as? String) == "true")
         overview = (obj["overview"] as? Bool) ?? false
         renderStyle = Self.nonEmptyString(obj["renderStyle"]) ?? "auto"
+        mapEngine = Self.nonEmptyString(obj["mapEngine"]) ?? "apple"
         headingMode = Self.nonEmptyString(obj["headingMode"]) ?? "Route"
         routeBearing = (obj["heading"] as? NSNumber)?.doubleValue ?? 0.0
         guidanceAction = Self.nonEmptyString(obj["action"]) ?? "STRAIGHT"
@@ -1038,11 +1048,41 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let isOverview = overview
         let routeSnap = routeGcj
         let destSnap = destinationGcj
+        let currentEngine = mapEngine
         currentHeading = heading
         lastSnapshotOrigin = origin
         lastSnapshotHeading = heading
 
-        // Apple MapKit 要求 MKMapSnapshotter 与 UITraitCollection 必须在主线程创建/启动/取消，否则易在 iOS 18/26/27 触发断言闪退
+        // 方案 A（高德原生 SDK 模式）：亮屏前台优先抓取活跃 MAMapView 实时 3D 路况画面推给车机；锁屏后自动无缝切换纯 CPU 高德道路瓦片
+        if currentEngine == "amap" {
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, !self.isAppInBackground else { return }
+                if AmapNativeLiveMapSnapshotHub.shared.hasActiveMapView {
+                    AmapNativeLiveMapSnapshotHub.shared.captureSnapshot { [weak self] image in
+                        guard let self else { return }
+                        self.queue.async { [weak self] in
+                            guard let self, self.isRunning, self.snapshotRequestId == reqId else { return }
+                            if let image {
+                                self.lastAmapImage = image
+                                self.lastAmapCapturedAt = CFAbsoluteTimeGetCurrent()
+                            }
+                            self.frameDirty = true
+                            self.drawAndPushFrameLocked(forceKeyFrame: false)
+                        }
+                    }
+                } else {
+                    self.queue.async { [weak self] in
+                        guard let self, self.isRunning else { return }
+                        self.lastAmapImage = nil
+                        self.frameDirty = true
+                        self.drawAndPushFrameLocked(forceKeyFrame: false)
+                    }
+                }
+            }
+            return
+        }
+
+        // 方案 B（Apple MapKit）：必须在主线程创建/启动/取消 MKMapSnapshotter 与 UITraitCollection
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isRunning, !self.isAppInBackground else { return }
             self.mainSnapshotter?.cancel()
@@ -1128,6 +1168,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         let inBackground = isAppInBackground
         let snapshot = lastSnapshot
+        let amapImage = lastAmapImage
+        let amapFresh = (mapEngine == "amap") && (amapImage != nil) && (CFAbsoluteTimeGetCurrent() - lastAmapCapturedAt < 4.5)
         let origin = originGcj
         let destination = destinationGcj
         let route = routeGcj
@@ -1135,6 +1177,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         currentHeading = heading
 
         let snapshotStale: Bool = {
+            if mapEngine == "amap" { return !amapFresh }
             if snapshot == nil { return true }
             if overview { return false }
             guard let prev = lastSnapshotOrigin, let cur = origin else { return true }
@@ -1143,7 +1186,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             return moved > 55.0
         }()
 
-        // 锁屏/后台、用户选择纯黑 OLED 矢量模式、或实景快照不可用/滞后时，使用 100% 纯 CPU CoreGraphics + CoreText 渲染
+        // 锁屏/后台、用户选择纯黑 OLED 矢量模式、或实景快照不可用/滞后时，使用 100% 纯 CPU 高德真实路网瓦片渲染
         let useVectorMode = (renderStyle == "vector") || inBackground || snapshotStale
 
         let speedVal = currentSpeedKph
@@ -1190,6 +1233,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                         heading: heading,
                         inBackground: inBackground
                     )
+                } else if amapFresh, let amapImage {
+                    drawAmapForegroundFrame(
+                        cg: cg,
+                        size: size,
+                        image: amapImage,
+                        clockStr: clockStr,
+                        speedText: speedText
+                    )
                 } else if let snapshot {
                     drawMapKitSnapshotFrame(
                         cg: cg,
@@ -1222,7 +1273,91 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         }
 
         lastPixelBuffer = buffer
-        encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || latestFrame == nil)
+        encodePixelBufferLocked(buffer, forceKeyFrame: forceKeyFrame || lastKeyframe == nil)
+    }
+
+    // MARK: - 渲染模式 A2：前台高德原生 3D 实时路况底图 + HUD 卡片叠加（亮屏抓图，锁屏自动切换纯 CPU 瓦片）
+
+    private func drawAmapForegroundFrame(
+        cg: CGContext,
+        size: CGSize,
+        image: UIImage,
+        clockStr: String,
+        speedText: String
+    ) {
+        let rect = CGRect(origin: .zero, size: size)
+        cg.setFillColor(Self.rgba(0.04, 0.07, 0.11, 1))
+        cg.fill(rect)
+        if let cgImg = image.cgImage {
+            let iw = CGFloat(cgImg.width)
+            let ih = CGFloat(cgImg.height)
+            let scale = max(size.width / max(1, iw), size.height / max(1, ih))
+            let drawW = iw * scale
+            let drawH = ih * scale
+            let drawRect = CGRect(x: (size.width - drawW) * 0.5, y: (size.height - drawH) * 0.5, width: drawW, height: drawH)
+            cg.saveGState()
+            cg.translateBy(x: 0, y: size.height)
+            cg.scaleBy(x: 1.0, y: -1.0)
+            cg.draw(cgImg, in: drawRect)
+            cg.restoreGState()
+        }
+        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText)
+    }
+
+    private func drawForegroundHudOverlay(cg: CGContext, size: CGSize, clockStr: String, speedText: String) {
+        let isDark = dark
+        let landscape = size.width >= size.height
+        let scale = min(size.width / (landscape ? 760.0 : 560.0), size.height / 480.0)
+        let inset = 16.0 * scale
+        let corner = 24.0 * scale
+        let cardW = size.width * (landscape ? 0.42 : 0.66)
+        let guidanceH = 178.0 * scale
+        let tripH = 122.0 * scale
+        let speedD = 124.0 * scale
+
+        let panelBg = isDark ? Self.rgba(0.04, 0.09, 0.15, 0.90) : Self.rgba(1.0, 1.0, 1.0, 0.94)
+        let panelBorder = isDark ? Self.rgba(1.0, 1.0, 1.0, 0.14) : Self.rgba(0.0, 0.0, 0.0, 0.08)
+        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(0.04, 0.08, 0.13, 1.0)
+        let mutedColor = isDark ? Self.rgba(0.71, 0.78, 0.87, 1.0) : Self.rgba(0.28, 0.34, 0.42, 1.0)
+        let accentColor = isDark ? Self.rgba(0.35, 0.89, 0.99, 1.0) : Self.rgba(0.0, 0.42, 0.71, 1.0)
+
+        let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
+        Self.fillRoundedRect(cg: cg, rect: guidanceRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+
+        let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 36 * scale, width: 72 * scale, height: 72 * scale)
+        Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
+
+        let textX = iconBox.maxX + 14 * scale
+        let textW = guidanceRect.maxX - textX - 16 * scale
+        let distStr = guidanceDistance.isEmpty ? (cruise ? "高德巡航" : "前方") : guidanceDistance
+        Self.drawText(cg: cg, distStr, in: CGRect(x: textX, y: guidanceRect.minY + 18 * scale, width: textW, height: 46 * scale), fontSize: max(18, 36 * scale), bold: true, color: fgColor)
+        if !roadName.isEmpty {
+            Self.drawText(cg: cg, roadName, in: CGRect(x: textX, y: guidanceRect.minY + 64 * scale, width: textW, height: 24 * scale), fontSize: max(12, 18 * scale), bold: true, color: accentColor)
+        }
+        Self.drawText(cg: cg, guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 76 : 92) * scale, width: textW, height: 70 * scale), fontSize: max(14, 22 * scale), bold: true, color: mutedColor, lines: 2)
+
+        let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
+        Self.fillRoundedRect(cg: cg, rect: tripRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+
+        let topLine = !remainingText.isEmpty ? remainingText : tripTitle
+        Self.drawText(cg: cg, topLine, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 16 * scale, width: tripRect.width - 104 * scale, height: 38 * scale), fontSize: max(16, 28 * scale), bold: true, color: fgColor)
+        Self.drawText(cg: cg, clockStr, in: CGRect(x: tripRect.maxX - 88 * scale, y: tripRect.minY + 18 * scale, width: 68 * scale, height: 32 * scale), fontSize: max(13, 21 * scale), bold: true, color: mutedColor, alignment: .right)
+
+        let vehicleLine = "\(vehicleName) · 电量 \(socText) · 续航 \(rangeText)"
+        let subText = tripDetail.isEmpty ? vehicleLine : "\(tripDetail) · \(socText) · \(rangeText)"
+        Self.drawText(cg: cg, subText, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 62 * scale, width: tripRect.width - 40 * scale, height: 36 * scale), fontSize: max(12, 19 * scale), bold: false, color: mutedColor)
+
+        let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
+        cg.saveGState()
+        cg.setFillColor(panelBg)
+        cg.fillEllipse(in: speedRect)
+        cg.setStrokeColor(panelBorder)
+        cg.setLineWidth(max(1, 1.4 * scale))
+        cg.strokeEllipse(in: speedRect)
+        cg.restoreGState()
+
+        Self.drawText(cg: cg, speedText, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), fontSize: max(18, 38 * scale), bold: true, color: fgColor, alignment: .center)
+        Self.drawText(cg: cg, speedUnit, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), fontSize: max(10, 16 * scale), bold: false, color: mutedColor, alignment: .center)
     }
 
     // MARK: - 渲染模式 A：Z-Link 纯黑 OLED 双栏矢量仪表（100% 纯 CPU CoreGraphics + CoreText，锁屏永不断更、零 UIKit 跨线程风险）
@@ -2057,9 +2192,16 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             df.dateFormat = "HH:mm"
             let nowClock = df.string(from: Date())
             if self.frameDirty || nowClock != self.lastClockText || self.lastPixelBuffer == nil {
-                self.drawAndPushFrameLocked(forceKeyFrame: self.latestFrame == nil)
+                self.drawAndPushFrameLocked(forceKeyFrame: self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil)
+            } else if self.mediaStarted && self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
+                if let key = self.lastKeyframe {
+                    self.frameQueue.append((data: key, isKey: true))
+                    self.flushPendingDataPullLocked()
+                } else if let buf = self.lastPixelBuffer {
+                    self.encodePixelBufferLocked(buf, forceKeyFrame: true)
+                }
             } else if let buf = self.lastPixelBuffer, self.mediaStarted {
-                self.encodePixelBufferLocked(buf, forceKeyFrame: self.latestFrame == nil)
+                self.encodePixelBufferLocked(buf, forceKeyFrame: self.forceNextKeyFrame || self.waitingForIDR)
             }
         }
         timer.resume()
@@ -2090,6 +2232,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         guard let pool = pixelPool else { return nil }
         var dest: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dest) == kCVReturnSuccess, let dest else { return nil }
+        CVBufferSetAttachment(dest, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dest, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dest, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         return dest
     }
 
@@ -2116,12 +2261,20 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             appendLog("H.264 编码器初始化失败 (\(status))")
             return
         }
+        let fps = max(15, min(60, Int(config.fps)))
+        let bitrateBps = max(3_000_000, min(6_000_000, Int(config.bitrate)))
+        let bytesPerSecLimit = max(300_000, (bitrateBps / 8) * 3 / 2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: config.fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: config.bitrate))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
             VTCompressionSessionInvalidate(session)
             return
@@ -2134,8 +2287,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             createEncoderLocked(config: cfg)
         }
         guard let encoder else { return }
+        let needKey = forceKeyFrame || forceNextKeyFrame || waitingForIDR
+        if needKey { forceNextKeyFrame = false }
         let pts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
-        let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+        let props: CFDictionary? = needKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
         let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
         if status != noErr {
             let now = CFAbsoluteTimeGetCurrent()
@@ -2187,14 +2342,37 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 offset += length
             }
             guard !output.isEmpty else { return }
+            var isKey = false
             if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+                    isKey = true
                     output = self.parameterSetsData(desc) + output
                 }
             }
-            if self.latestFrame == nil { self.appendLog("导航首帧 H.264 编码完成 (\(output.count) B)") }
-            self.latestFrame = output
+            if isKey {
+                self.waitingForIDR = false
+                self.lastKeyframe = output
+            } else if self.waitingForIDR {
+                self.forceNextKeyFrame = true
+                return
+            }
+            if self.frameQueue.count >= 4 {
+                self.frameQueue.removeAll(keepingCapacity: true)
+                if isKey {
+                    self.frameQueue.append((data: output, isKey: true))
+                } else {
+                    self.waitingForIDR = true
+                    self.forceNextKeyFrame = true
+                    return
+                }
+            } else {
+                self.frameQueue.append((data: output, isKey: isKey))
+            }
+            if !self.loggedFirstFrame {
+                self.loggedFirstFrame = true
+                self.appendLog("导航首帧 H.264 编码完成 (\(output.count) B)")
+            }
             self.flushPendingDataPullLocked()
         }
     }
@@ -2420,20 +2598,29 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             let effW = max(64, min(3840, (parsed.width / 2) * 2))
             let rawH = (iosMode && parsed.width == 1024 && (parsed.height == 480 || parsed.height == 488)) ? 600 : parsed.height
             let effH = max(64, min(2160, (rawH / 2) * 2))
-            let effFps = parsed.fps > 0 ? parsed.fps : 30
-            let effBitrate = parsed.bitrate > 0 ? parsed.bitrate : Int32(CastWire.defaultBitrate)
+            let effFps = parsed.fps > 0 ? min(60, max(15, parsed.fps)) : 30
+            let effBitrate: Int32 = {
+                let raw = Int(parsed.bitrate)
+                if raw <= 0 { return 4_000_000 }
+                let bps = raw <= 20_000 ? raw * 1000 : raw
+                return Int32(min(6_000_000, max(3_000_000, bps)))
+            }()
             let effExtended = iosMode ? false : (request.body.count == CastWire.captureConfigMinBytes && parsed.extended)
             let next = CastWire.CaptureConfig(width: effW, height: effH, fps: effFps, encoder: Int32(CastWire.codecAVC), bitrate: effBitrate, extended: effExtended)
             config = next
             isIosMediaMode = iosMode
-            latestFrame = nil
+            frameQueue.removeAll(keepingCapacity: true)
+            waitingForIDR = true
+            forceNextKeyFrame = true
+            lastKeyframe = nil
+            loggedFirstFrame = false
             sentFirstFrame = false
             mediaStarted = false
             frameIndex = 0
             canvasWidth = effW
             canvasHeight = effH
             createEncoderLocked(config: next)
-            appendLog("车机协商画幅 \(effW)x\(effH) @ \(effFps)fps (\(iosMode ? "iOS" : "CastWire"))")
+            appendLog("车机协商画幅 \(effW)x\(effH) @ \(effFps)fps · \(effBitrate / 1000)kbps (\(iosMode ? "iOS" : "CastWire"))")
             let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: next.width, height: next.height, extendedAck: next.extended)
             let response = next.extended ? fullReply : fullReply.prefix(8)
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdConfigureAck, serial: request.serial, body: Data(response)).encoded(), on: connection)
@@ -2448,6 +2635,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         case CastWire.cmdStart:
             guard config != nil, encoder != nil else { return }
             mediaStarted = true
+            waitingForIDR = true
+            forceNextKeyFrame = true
+            frameQueue.removeAll(keepingCapacity: true)
             appendLog("车机开始拉取导航视频流")
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
             if let buf = lastPixelBuffer {
@@ -2463,22 +2653,30 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func flushPendingDataPullLocked() {
-        guard mediaStarted, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
-        pendingDataPulls -= 1
-        let useExtended = !isIosMediaMode && (config?.extended == true)
-        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtended)
-        if useExtended { frameIndex &+= 1 }
-        if !sentFirstFrame {
-            if !useExtended {
-                payload = Data(repeating: 0, count: 8) + payload
+        guard mediaStarted, let connection = pendingDataConnection else { return }
+        while pendingDataPulls > 0 && !frameQueue.isEmpty {
+            let item = frameQueue.removeFirst()
+            if !sentFirstFrame && !item.isKey {
+                waitingForIDR = true
+                forceNextKeyFrame = true
+                continue
             }
-            sentFirstFrame = true
-            let byteCount = payload.count
-            connection.send(content: payload, completion: .contentProcessed { [weak self] error in
-                self?.appendLog(error == nil ? "导航首帧已投送至仪表 (\(byteCount) B)" : "导航帧发送失败")
-            })
-        } else {
-            connection.send(content: payload, completion: .contentProcessed { _ in })
+            pendingDataPulls -= 1
+            let useExtended = !isIosMediaMode && (config?.extended == true)
+            var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtended)
+            if useExtended { frameIndex &+= 1 }
+            if !sentFirstFrame {
+                if !useExtended {
+                    payload = Data(repeating: 0, count: 8) + payload
+                }
+                sentFirstFrame = true
+                let byteCount = payload.count
+                connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                    self?.appendLog(error == nil ? "导航首帧已投送至仪表 (\(byteCount) B)" : "导航帧发送失败")
+                })
+            } else {
+                connection.send(content: payload, completion: .contentProcessed { _ in })
+            }
         }
     }
 
@@ -2605,11 +2803,17 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         poolHeight = 0
         config = nil
         lastSnapshot = nil
+        lastAmapImage = nil
+        lastAmapCapturedAt = 0
         lastSnapshotOrigin = nil
         lastPixelBuffer = nil
         pendingDataConnection = nil
         pendingDataPulls = 0
-        latestFrame = nil
+        frameQueue.removeAll(keepingCapacity: false)
+        waitingForIDR = true
+        forceNextKeyFrame = true
+        lastKeyframe = nil
+        loggedFirstFrame = false
         sentFirstFrame = false
         mediaStarted = false
         frameIndex = 0
@@ -2860,8 +3064,9 @@ final class ZeehoCarPlayInstrumentBridge {
     private var pendingDataPulls = 0
     private var cachedSps: Data?
     private var cachedPps: Data?
-    private var latestFrame: Data?
-    private var latestFrameIsKey = false
+    private var frameQueue: [(data: Data, isKey: Bool)] = []
+    private var waitingForIDR = true
+    private var forceNextKeyFrame = true
     private var lastEncodedKeyframe: Data?
     private var sentFirstFrame = false
     private var hasReceivedCarPlayVideo = false
@@ -2876,7 +3081,13 @@ final class ZeehoCarPlayInstrumentBridge {
     private var waitingFramePixelBuffer: CVPixelBuffer?
     private var framePumpTimer: DispatchSourceTimer?
     private var lastEncoderRebuildAt: CFAbsoluteTime = 0
-    private lazy var softCompositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+    private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private lazy var softCompositor = CIContext(options: [
+        .useSoftwareRenderer: true,
+        .cacheIntermediates: false,
+        .workingColorSpace: srgbColorSpace,
+        .outputColorSpace: srgbColorSpace,
+    ])
 
     var isRunning: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -3109,8 +3320,13 @@ final class ZeehoCarPlayInstrumentBridge {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 30))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 3_500_000))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 4_000_000))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: 750_000), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 30))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
             VTCompressionSessionInvalidate(session)
             return
@@ -3122,6 +3338,9 @@ final class ZeehoCarPlayInstrumentBridge {
         let srcW = CVPixelBufferGetWidth(source)
         let srcH = CVPixelBufferGetHeight(source)
         if srcW == outputWidth && srcH == outputHeight && CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA {
+            CVBufferSetAttachment(source, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(source, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(source, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
             return source
         }
         if scalerPool == nil || scalerPoolW != outputWidth || scalerPoolH != outputHeight {
@@ -3150,8 +3369,12 @@ final class ZeehoCarPlayInstrumentBridge {
             let tx = (bounds.width - scaled.extent.width) * 0.5 - scaled.extent.origin.x
             let ty = (bounds.height - scaled.extent.height) * 0.5 - scaled.extent.origin.y
             let placed = scaled.transformed(by: CGAffineTransform(translationX: tx, y: ty)).cropped(to: bounds)
-            softCompositor.render(placed, to: dest, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            let blackBg = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: bounds)
+            softCompositor.render(placed.composited(over: blackBg), to: dest, bounds: bounds, colorSpace: srgbColorSpace)
         }
+        CVBufferSetAttachment(dest, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dest, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dest, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         return dest
     }
 
@@ -3219,6 +3442,9 @@ final class ZeehoCarPlayInstrumentBridge {
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         waitingFramePixelBuffer = buffer
         return buffer
     }
@@ -3229,8 +3455,10 @@ final class ZeehoCarPlayInstrumentBridge {
         }
         guard let encoder = encoderSession else { return }
         guard let scaled = scaledBufferLocked(from: pixelBuffer) else { return }
+        let needKey = forceKeyFrame || forceNextKeyFrame || waitingForIDR
+        if needKey { forceNextKeyFrame = false }
         let pts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
-        let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+        let props: CFDictionary? = needKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
         let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: scaled, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
         if status != noErr {
             let now = CFAbsoluteTimeGetCurrent()
@@ -3239,8 +3467,7 @@ final class ZeehoCarPlayInstrumentBridge {
                 createEncoderLocked(width: outputWidth, height: outputHeight)
                 encodePixelBufferLocked(pixelBuffer, forceKeyFrame: true, allowRetry: false)
             } else if let frozen = lastEncodedKeyframe {
-                latestFrame = frozen
-                latestFrameIsKey = true
+                frameQueue.append((data: frozen, isKey: true))
                 flushPendingDataPullLocked()
             }
         }
@@ -3259,7 +3486,7 @@ final class ZeehoCarPlayInstrumentBridge {
                 self.onLog?("已收到 CarPlay 画面，正在转码推送至极核仪表 \(self.outputWidth)×\(self.outputHeight)")
                 self.onConnectionState?(true, "极核仪表正在实时显示 CarPlay · 车把按键已生效")
             }
-            self.encodePixelBufferLocked(imageBuffer, forceKeyFrame: isFirst || self.latestFrame == nil)
+            self.encodePixelBufferLocked(imageBuffer, forceKeyFrame: isFirst || self.waitingForIDR)
         }
     }
 
@@ -3306,9 +3533,25 @@ final class ZeehoCarPlayInstrumentBridge {
                     output = ps + output
                 }
             }
-            if isKey { self.lastEncodedKeyframe = output }
-            self.latestFrame = output
-            self.latestFrameIsKey = isKey
+            if isKey {
+                self.waitingForIDR = false
+                self.lastEncodedKeyframe = output
+            } else if self.waitingForIDR {
+                self.forceNextKeyFrame = true
+                return
+            }
+            if self.frameQueue.count >= 4 {
+                self.frameQueue.removeAll(keepingCapacity: true)
+                if isKey {
+                    self.frameQueue.append((data: output, isKey: true))
+                } else {
+                    self.waitingForIDR = true
+                    self.forceNextKeyFrame = true
+                    return
+                }
+            } else {
+                self.frameQueue.append((data: output, isKey: isKey))
+            }
             self.flushPendingDataPullLocked()
         }
     }
@@ -3320,10 +3563,9 @@ final class ZeehoCarPlayInstrumentBridge {
         timer.setEventHandler { [weak self] in
             guard let self, self.mediaStarted else { return }
             if !self.hasReceivedCarPlayVideo, let placeholder = self.waitingPlaceholderBufferLocked() {
-                self.encodePixelBufferLocked(placeholder, forceKeyFrame: self.latestFrame == nil)
-            } else if self.pendingDataPulls > 0, let frozen = self.lastEncodedKeyframe {
-                self.latestFrame = frozen
-                self.latestFrameIsKey = true
+                self.encodePixelBufferLocked(placeholder, forceKeyFrame: true)
+            } else if self.pendingDataPulls > 0 && self.frameQueue.isEmpty, let frozen = self.lastEncodedKeyframe {
+                self.frameQueue.append((data: frozen, isKey: true))
                 self.flushPendingDataPullLocked()
             }
         }
@@ -3565,12 +3807,15 @@ final class ZeehoCarPlayInstrumentBridge {
         case CastWire.cmdStart:
             guard configured else { return }
             mediaStarted = true
+            waitingForIDR = true
+            forceNextKeyFrame = true
+            frameQueue.removeAll(keepingCapacity: true)
             sentFirstFrame = false
             try sendLocked(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
             onLog?("极核仪表开始拉取 CarPlay 画面，先送首帧保活并请求 CarPlay 关键帧")
             onConnectionState?(true, hasReceivedCarPlayVideo ? "极核仪表正在显示 CarPlay · 车把按键已生效" : "极核仪表已点亮 · 等待 CarPlay 首帧")
             startFramePumpLocked()
-            if latestFrame == nil, let placeholder = waitingPlaceholderBufferLocked() {
+            if !hasReceivedCarPlayVideo, let placeholder = waitingPlaceholderBufferLocked() {
                 encodePixelBufferLocked(placeholder, forceKeyFrame: true)
             }
             onKeyframeRequested?()
@@ -3589,26 +3834,30 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     private func flushPendingDataPullLocked() {
-        guard mediaStarted, pendingDataPulls > 0, let frame = latestFrame, let connection = pendingDataConnection else { return }
-        if !sentFirstFrame && !latestFrameIsKey {
-            // 首帧等待关键帧，避免极核解码器花屏
-            onKeyframeRequested?()
-            return
-        }
-        pendingDataPulls -= 1
-        var payload = CastWire.encodeFramePacket(frame, index: frameIndex, extended: useExtendedFrame)
-        if useExtendedFrame { frameIndex &+= 1 }
-        if !sentFirstFrame {
-            if !useExtendedFrame {
-                payload = Data(repeating: 0, count: 8) + payload
+        guard mediaStarted, let connection = pendingDataConnection else { return }
+        while pendingDataPulls > 0 && !frameQueue.isEmpty {
+            let item = frameQueue.removeFirst()
+            if !sentFirstFrame && !item.isKey {
+                waitingForIDR = true
+                forceNextKeyFrame = true
+                onKeyframeRequested?()
+                continue
             }
-            sentFirstFrame = true
-            let byteCount = payload.count
-            connection.send(content: payload, completion: .contentProcessed { [weak self] error in
-                self?.onLog?(error == nil ? "CarPlay 首帧已投送至极核仪表 (\(byteCount) B)" : "CarPlay 首帧发送失败")
-            })
-        } else {
-            connection.send(content: payload, completion: .contentProcessed { _ in })
+            pendingDataPulls -= 1
+            var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtendedFrame)
+            if useExtendedFrame { frameIndex &+= 1 }
+            if !sentFirstFrame {
+                if !useExtendedFrame {
+                    payload = Data(repeating: 0, count: 8) + payload
+                }
+                sentFirstFrame = true
+                let byteCount = payload.count
+                connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                    self?.onLog?(error == nil ? "CarPlay 首帧已投送至极核仪表 (\(byteCount) B)" : "CarPlay 首帧发送失败")
+                })
+            } else {
+                connection.send(content: payload, completion: .contentProcessed { _ in })
+            }
         }
     }
 
@@ -3750,8 +3999,9 @@ final class ZeehoCarPlayInstrumentBridge {
         keyTranslator?.reset()
         pendingDataConnection = nil
         pendingDataPulls = 0
-        latestFrame = nil
-        latestFrameIsKey = false
+        frameQueue.removeAll(keepingCapacity: false)
+        waitingForIDR = true
+        forceNextKeyFrame = true
         lastEncodedKeyframe = nil
         cachedSps = nil
         cachedPps = nil

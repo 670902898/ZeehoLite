@@ -216,15 +216,23 @@ final class SameDeviceProbe {
         }
         CarPlayRecoveryLedger.markAttached(deviceID: activeDeviceID, name: activeName, rotation: identityRotation)
 
-        let useLoopback = (attemptIndex % 2 == 0)
+        let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
+        // 四通道智能握手矩阵：
+        // 第 1 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP + Wi-Fi TLV（对齐原版 CarWithin 实测成功路径）
+        // 第 2 轮：Wi-Fi WirelessCarPlay(type=2) + 127.0.0.1 本机回环（免 Wi-Fi TLV，对齐 Z-Link 路径）
+        // 第 3 轮：虚拟直连通道(type=8) + 127.0.0.1 回环
+        // 第 4 轮：虚拟直连通道(type=8) + 真实局域网 IP
+        let transportType: UInt = (attemptIndex < 2) ? 2 : 8
+        let targetAddr = sessionAddress(configuration)
+        let modeDesc = "T\(transportType)·\(targetAddr == "127.0.0.1" ? "127.0.0.1 回环" : targetAddr)"
         transport.onData = { [weak self] data in
             self?.queue.async { [weak self] in
                 self?.receive(data)
             }
         }
         do {
-            try transport.start(withIdentifier: activeDeviceID, transportType: 2)
-            stage("已创建本机配件端点（第 \(attemptIndex + 1)/\(maxAttempts) 轮 · \(useLoopback ? "127.0.0.1 回环" : configuration.address)），正在建立 iAP2")
+            try transport.start(withIdentifier: activeDeviceID, transportType: transportType)
+            stage("已创建本机配件端点（第 \(attemptIndex + 1)/\(maxAttempts) 轮 · \(modeDesc)），等待 iOS 响应 iAP2")
             try transport.send(IAP2Packet.presence)
             queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
@@ -236,11 +244,18 @@ final class SameDeviceProbe {
                     self.finish("本机传输写入失败：\(error.localizedDescription)")
                 }
             }
-            let controlTimeout: TimeInterval = (attemptIndex < 2) ? 12.0 : 15.0
+            // 快速无响应检测：若 5 秒内系统连 iAP2 链路(SYN) 都未回应，立刻切换下一通道，避免卡死 50 秒假握手
+            queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.linked, !self.controlVerified else { return }
+                self.emitLog("第 \(self.attemptIndex + 1) 轮（\(modeDesc)）5 秒未收到 iOS iAP2 链路应答，快速切换通道")
+                self.handleControlTimeout(run)
+            }
+            let controlTimeout: TimeInterval = (attemptIndex < 2) ? 11.0 : 12.0
             queue.asyncAfter(deadline: .now() + controlTimeout) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlVerified else { return }
                 self.handleControlTimeout(run)
             }
+            _ = hasRealWifi
         } catch {
             finish("本机配件传输失败：\(error.localizedDescription)")
         }
@@ -248,14 +263,18 @@ final class SameDeviceProbe {
 
     private func handleControlTimeout(_ run: UUID) {
         guard active, generation == run, expectsLocalControl, !controlVerified else { return }
-        emitLog("第 \(attemptIndex + 1)/\(maxAttempts) 轮超时（链路=\(linked)，认证=\(authenticated)，识别=\(identified)，已发0x4301=\(requested)）")
+        emitLog("第 \(attemptIndex + 1)/\(maxAttempts) 轮超时（链路=\(linked ? "通" : "无")，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）")
         guard attemptIndex + 1 < maxAttempts else {
-            finish("CarPlay 控制连接未建立（链路=\(linked)，认证=\(authenticated)，识别=\(identified)）。请确认已通过巨魔或具备 CoreAccessories 权限的签名安装，或重启手机后重试。")
+            if !linked {
+                finish("iOS 未响应本机 iAP2 虚拟配件（4 轮均无链路应答）。这通常是因为全能签/个人签名证书缺少 CoreAccessories 私有权限（仅巨魔或特权签名可拉起本机 CarPlay）；极核仪表投屏导航与屏幕镜像不受影响。")
+            } else {
+                finish("CarPlay 控制连接未建立（链路=通，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）。请检查车机 Wi-Fi 名称与密码后重试。")
+            }
             return
         }
         attemptIndex += 1
         stage("正在清场并切换通道重试 CarPlay（第 \(attemptIndex + 1)/\(maxAttempts) 轮）…")
-        requestSessionStop(timeout: 2.0) { [weak self] _ in
+        requestSessionStop(timeout: 1.5) { [weak self] _ in
             guard let self, self.active else { return }
             self.beginAttempt()
         }
@@ -313,11 +332,13 @@ final class SameDeviceProbe {
 
     private func sessionAddress(_ configuration: ReceiverConfiguration) -> String {
         guard expectsLocalControl else { return configuration.address }
-        let useLoopback = (attemptIndex % 2 == 0)
-        if useLoopback || configuration.address.isEmpty {
-            return "127.0.0.1"
+        let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
+        // 第 1 轮 (0) 与第 4 轮 (3) 优先走真实 Wi-Fi IPv4 + Wi-Fi TLV；第 2 轮 (1) 与第 3 轮 (2) 走 127.0.0.1 回环
+        let preferRealWifi = (attemptIndex == 0 || attemptIndex == 3)
+        if preferRealWifi && hasRealWifi {
+            return configuration.address
         }
-        return configuration.address
+        return "127.0.0.1"
     }
 
     private func requestSession(_ configuration: ReceiverConfiguration) throws {

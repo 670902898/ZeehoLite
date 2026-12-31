@@ -1424,33 +1424,42 @@ final class ZeehoCloudClient: @unchecked Sendable {
             stats.todayMaxSpeedKph = JSONValue.double(home["maxSpeed"] ?? home["maxSpeedDay"]) ?? 0
         }
 
-        // 解析 myRideInfo.data.rideRecordList（全月每日骑行明细）
+        // 解析 myRideInfo.data.rideRecordList（全月每日骑行明细；同一天若多行取最大完整统计，对齐原版口径）
         if let monthData = Self.unwrapDict(monthRes?["data"]) {
             let recordList = (monthData["rideRecordList"] as? [[String: Any]]) ?? Self.unwrapRowArray(monthData)
-            var parsedDays: [RideDayRecord] = []
-            var seenDates = Set<String>()
+            var byDate: [String: RideDayRecord] = [:]
             for row in recordList {
                 guard let rawDate = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) else { continue }
                 let normDash = String(rawDate.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "/", with: "-").prefix(10))
-                guard normDash.count == 10, seenDates.insert(normDash).inserted else { continue }
+                guard normDash.count == 10 else { continue }
                 let km = max(0, JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0)
                 let mins = max(0, JSONValue.int(row["ridingTimeDayUnitMinute"] ?? row["ridingTimeUnitMinute"]) ?? 0)
                 let spd = max(0, JSONValue.double(row["maxSpeed"] ?? row["maxSpeedDay"]) ?? 0)
                 let acc = max(0, JSONValue.int(row["accelerationTimes"] ?? row["accelerationTimesDay"]) ?? 0)
                 let brk = max(0, JSONValue.int(row["brakesTimes"] ?? row["brakeTimes"] ?? row["brakesTimesDay"]) ?? 0)
                 let bnd = max(0, JSONValue.int(row["bendingTimes"] ?? row["bendTimes"] ?? row["corneringTimes"]) ?? 0)
-                parsedDays.append(RideDayRecord(
-                    dateDash: normDash,
-                    dateDot: normDash.replacingOccurrences(of: "-", with: "."),
-                    mileageKm: km,
-                    durationMinutes: mins,
-                    maxSpeedKph: spd,
-                    accelTimes: acc,
-                    brakeTimes: brk,
-                    bendTimes: bnd
-                ))
+                if var existing = byDate[normDash] {
+                    existing.mileageKm = max(existing.mileageKm, km)
+                    existing.durationMinutes = max(existing.durationMinutes, mins)
+                    existing.maxSpeedKph = max(existing.maxSpeedKph, spd)
+                    existing.accelTimes = max(existing.accelTimes, acc)
+                    existing.brakeTimes = max(existing.brakeTimes, brk)
+                    existing.bendTimes = max(existing.bendTimes, bnd)
+                    byDate[normDash] = existing
+                } else {
+                    byDate[normDash] = RideDayRecord(
+                        dateDash: normDash,
+                        dateDot: normDash.replacingOccurrences(of: "-", with: "."),
+                        mileageKm: km,
+                        durationMinutes: mins,
+                        maxSpeedKph: spd,
+                        accelTimes: acc,
+                        brakeTimes: brk,
+                        bendTimes: bnd
+                    )
+                }
             }
-            parsedDays.sort { $0.dateDash > $1.dateDash }
+            let parsedDays = byDate.values.sorted { $0.dateDash > $1.dateDash }
             stats.monthDays = parsedDays
 
             let activeDays = parsedDays.filter { $0.mileageKm > 0 || $0.durationMinutes > 0 }
@@ -1492,30 +1501,39 @@ final class ZeehoCloudClient: @unchecked Sendable {
             return []
         }
         let recordList = (monthData["rideRecordList"] as? [[String: Any]]) ?? Self.unwrapRowArray(monthData)
-        var parsedDays: [RideDayRecord] = []
-        var seenDates = Set<String>()
+        var byDate: [String: RideDayRecord] = [:]
         for row in recordList {
             guard let rawDate = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) else { continue }
             let normDash = String(rawDate.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "/", with: "-").prefix(10))
-            guard normDash.count == 10, seenDates.insert(normDash).inserted else { continue }
+            guard normDash.count == 10 else { continue }
             let km = max(0, JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0)
             let mins = max(0, JSONValue.int(row["ridingTimeDayUnitMinute"] ?? row["ridingTimeUnitMinute"]) ?? 0)
             let spd = max(0, JSONValue.double(row["maxSpeed"] ?? row["maxSpeedDay"]) ?? 0)
             let acc = max(0, JSONValue.int(row["accelerationTimes"] ?? row["accelerationTimesDay"]) ?? 0)
             let brk = max(0, JSONValue.int(row["brakesTimes"] ?? row["brakeTimes"] ?? row["brakesTimesDay"]) ?? 0)
             let bnd = max(0, JSONValue.int(row["bendingTimes"] ?? row["bendTimes"] ?? row["corneringTimes"]) ?? 0)
-            parsedDays.append(RideDayRecord(
-                dateDash: normDash,
-                dateDot: normDash.replacingOccurrences(of: "-", with: "."),
-                mileageKm: km,
-                durationMinutes: mins,
-                maxSpeedKph: spd,
-                accelTimes: acc,
-                brakeTimes: brk,
-                bendTimes: bnd
-            ))
+            if var existing = byDate[normDash] {
+                existing.mileageKm = max(existing.mileageKm, km)
+                existing.durationMinutes = max(existing.durationMinutes, mins)
+                existing.maxSpeedKph = max(existing.maxSpeedKph, spd)
+                existing.accelTimes = max(existing.accelTimes, acc)
+                existing.brakeTimes = max(existing.brakeTimes, brk)
+                existing.bendTimes = max(existing.bendTimes, bnd)
+                byDate[normDash] = existing
+            } else {
+                byDate[normDash] = RideDayRecord(
+                    dateDash: normDash,
+                    dateDot: normDash.replacingOccurrences(of: "-", with: "."),
+                    mileageKm: km,
+                    durationMinutes: mins,
+                    maxSpeedKph: spd,
+                    accelTimes: acc,
+                    brakeTimes: brk,
+                    bendTimes: bnd
+                )
+            }
         }
-        return parsedDays.sorted { $0.dateDash > $1.dateDash }
+        return byDate.values.sorted { $0.dateDash > $1.dateDash }
     }
 
     /// 100% 对齐原版 AppFeatureEndpoints.kt & AndroidRideRequests.kt：按具体日期拉取单日全部分段轨迹（ridetrack_v2）
@@ -1752,47 +1770,225 @@ final class ZeehoCloudClient: @unchecked Sendable {
     }
 
     func fetchOtaInfo(vin: String, token: String, userId: String?) async -> OtaVersionInfo {
-        var info = OtaVersionInfo()
+        func firstStr(_ dict: [String: Any], _ keys: [String]) -> String? {
+            for k in keys {
+                if let s = JSONValue.string(dict[k])?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    return s
+                }
+            }
+            return nil
+        }
+
+        func firstBool(_ dict: [String: Any], _ keys: [String]) -> Bool? {
+            for k in keys {
+                if let b = JSONValue.bool(dict[k]) { return b }
+            }
+            return nil
+        }
+
+        func objectRows(_ raw: Any?) -> [[String: Any]] {
+            if let arr = raw as? [[String: Any]] { return arr }
+            if let d = raw as? [String: Any] { return [d] }
+            return []
+        }
+
+        func extractPackages(from payload: Any?, fields: [String], sourceLabel: String, defaultVersion: String) -> [OtaPackageItem] {
+            var rows: [[String: Any]] = []
+            if let arr = payload as? [[String: Any]] {
+                rows = arr
+            } else if let root = Self.unwrapDict(payload) {
+                for f in fields {
+                    rows.append(contentsOf: objectRows(root[f]))
+                }
+                if rows.isEmpty {
+                    let hasTitleOrFile = firstStr(root, ["otaName", "upgradeName", "title", "ecuName", "moduleName", "fileName", "filename", "firmwareName", "name", "otaVersion", "targetVersion"]) != nil
+                    if hasTitleOrFile {
+                        rows = [root]
+                    }
+                }
+            }
+            var out: [OtaPackageItem] = []
+            for (idx, row) in rows.enumerated() {
+                let fileDict = (row["fileInfo"] as? [String: Any]) ?? row
+                let title = firstStr(row, ["title", "otaName", "upgradeName", "ecuName", "moduleName", "name"])
+                    ?? firstStr(fileDict, ["firmwareName", "fileName", "filename", "name"])
+                    ?? ""
+                let ver = firstStr(fileDict, ["version", "fileVersion", "otaVersion", "targetVersion", "softwareVersion"])
+                    ?? firstStr(row, ["otaVersion", "targetVersion", "newVersion", "version", "softwareVersion"])
+                    ?? defaultVersion
+                let notes = firstStr(row, ["upgradeContent", "releaseNotes", "upgradeDesc", "description", "content", "notes", "remark"])
+                    ?? firstStr(fileDict, ["upgradeContent", "releaseNotes", "description", "notes"])
+                    ?? ""
+                let sizeVal = JSONValue.double(fileDict["fileSize"] ?? fileDict["size"] ?? fileDict["fileLength"]).flatMap { $0 > 0 ? Int64($0) : nil }
+                let cleanTitle = title.isEmpty ? (ver.isEmpty ? "" : "车机固件 \(ver)") : title
+                guard !cleanTitle.isEmpty else { continue }
+                out.append(OtaPackageItem(
+                    id: "\(sourceLabel)-\(cleanTitle)-\(ver)-\(idx)",
+                    title: cleanTitle,
+                    version: ver,
+                    notes: notes,
+                    sizeBytes: sizeVal,
+                    sourceLabel: sourceLabel
+                ))
+            }
+            return out
+        }
+
+        // 100% 对齐原版 AndroidDeviceOtaPages.kt + 官方 6 条 OTA 接口：
+        // ota/mmi/info/v2 + app/ota/v2/red-point/content + ota/list + redPoint + otaRecord + checkVersion(带真实当前版本号)
         let mmiTask = Task<SendableJSONBox, Never> {
             SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/ota/mmi/info/v2", query: ["vinNo": vin], body: nil, token: token, userId: userId))
         }
-        let checkTask = Task<SendableJSONBox, Never> {
-            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/checkVersion", query: ["targetVersion": "0", "vinNo": vin], body: nil, token: token, userId: userId))
+        let contentTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/app/ota/v2/red-point/content", query: ["vinNo": vin], body: nil, token: token, userId: userId))
+        }
+        let listTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/ota/list", query: ["vinNo": vin], body: nil, token: token, userId: userId))
+        }
+        let redPointTask = Task<SendableJSONBox, Never> {
+            SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/redPoint", query: ["vinNo": vin], body: nil, token: token, userId: userId))
         }
         let recTask = Task<SendableJSONBox, Never> {
             SendableJSONBox(value: try? await self.sendApp(method: "GET", path: "/v1.0/app/cfmotoserverapp/otaRecord", query: ["vinNo": vin], body: nil, token: token, userId: userId))
         }
+
         let mmiRes = (await mmiTask.value).value
-        let checkRes = (await checkTask.value).value
+        let contentRes = (await contentTask.value).value
+        let listRes = (await listTask.value).value
+        let redPointRes = (await redPointTask.value).value
         let recRes = (await recTask.value).value
 
+        var info = OtaVersionInfo()
+        var packages: [OtaPackageItem] = []
+
+        // 1. 解析仪表主固件信息 (/ota/mmi/info/v2)：官方当前版本字段为 softwareVersion，目标版本为 otaVersion
         if let data = Self.unwrapDict(mmiRes?["data"]) {
-            info.currentVersion = JSONValue.string(data["currentVersion"] ?? data["mmiVersion"] ?? data["version"]) ?? info.currentVersion
-            info.targetVersion = JSONValue.string(data["targetVersion"] ?? data["newVersion"]) ?? info.targetVersion
-            info.releaseNotes = JSONValue.string(data["upgradeDesc"] ?? data["content"] ?? data["remark"]) ?? info.releaseNotes
-            info.hasUpdate = JSONValue.bool(data["needUpgrade"] ?? data["hasNewVersion"]) ?? (info.targetVersion != nil && info.targetVersion != info.currentVersion)
-            info.updatedAtText = JSONValue.string(data["updateTime"] ?? data["publishTime"]) ?? ""
-        }
-        if let cData = Self.unwrapDict(checkRes?["data"]) {
-            if info.currentVersion == "—", let cur = JSONValue.string(cData["currentVersion"] ?? cData["version"]) {
+            if let cur = firstStr(data, ["softwareVersion", "currentVersion", "mmiVersion", "meterVersion", "version"]) {
                 info.currentVersion = cur
             }
-            if info.targetVersion == nil, let tgt = JSONValue.string(cData["targetVersion"] ?? cData["newVersion"] ?? cData["versionName"]) {
+            if let tgt = firstStr(data, ["otaVersion", "targetVersion", "newVersion", "latestVersion"]) {
                 info.targetVersion = tgt
             }
-            if info.releaseNotes.isEmpty, let desc = JSONValue.string(cData["upgradeDesc"] ?? cData["content"] ?? cData["description"]) {
+            if let desc = firstStr(data, ["upgradeContent", "releaseNotes", "upgradeDesc", "content", "description", "remark"]) {
                 info.releaseNotes = desc
             }
-            if JSONValue.bool(cData["needUpgrade"] ?? cData["hasNewVersion"] ?? cData["upgradeFlag"]) == true {
+            if let need = firstBool(data, ["needUpgrade", "hasNewVersion", "upgradeFlag", "canUpgrade"]) {
+                info.hasUpdate = need
+            } else if let tgt = info.targetVersion, !tgt.isEmpty, tgt != info.currentVersion {
+                info.hasUpdate = true
+            }
+            info.updatedAtText = firstStr(data, ["updateTime", "publishTime", "releaseTime", "createTime"]) ?? ""
+
+            packages.append(contentsOf: extractPackages(
+                from: mmiRes?["data"],
+                fields: ["fileInfo", "otaFileInfo", "fileInfoList"],
+                sourceLabel: "仪表固件",
+                defaultVersion: info.targetVersion ?? ""
+            ))
+        }
+
+        // 2. 解析红点待升级模块内容 (/app/ota/v2/red-point/content，例如「铅酸计量器升级」)
+        if let cRaw = contentRes?["data"] {
+            if let cDict = Self.unwrapDict(cRaw) {
+                if info.currentVersion == "—", let cur = firstStr(cDict, ["softwareVersion", "currentVersion", "version"]) {
+                    info.currentVersion = cur
+                }
+                if info.targetVersion == nil, let tgt = firstStr(cDict, ["otaVersion", "targetVersion", "newVersion"]) {
+                    info.targetVersion = tgt
+                }
+                if info.releaseNotes.isEmpty, let desc = firstStr(cDict, ["upgradeContent", "content", "upgradeDesc", "description", "title"]) {
+                    info.releaseNotes = desc
+                }
+            }
+            let contentPkgs = extractPackages(
+                from: cRaw,
+                fields: ["fileInfoList", "otaList", "list", "modules", "fileInfo"],
+                sourceLabel: "发现新固件",
+                defaultVersion: info.targetVersion ?? ""
+            )
+            if !contentPkgs.isEmpty {
+                packages.append(contentsOf: contentPkgs)
                 info.hasUpdate = true
             }
         }
+
+        // 3. 解析全车模块 OTA 清单 (/ota/list)
+        if let lRaw = listRes?["data"] {
+            let listRows = Self.unwrapRowArray(lRaw)
+            if info.currentVersion == "—", let firstRow = listRows.first,
+               let cur = firstStr(firstRow, ["softwareVersion", "currentVersion", "mmiVersion", "version"]) {
+                info.currentVersion = cur
+            }
+            let listPkgs = extractPackages(
+                from: lRaw,
+                fields: ["list", "records", "rows", "otaList", "fileInfoList"],
+                sourceLabel: "车辆模块",
+                defaultVersion: info.targetVersion ?? ""
+            )
+            if !listPkgs.isEmpty {
+                packages.append(contentsOf: listPkgs)
+            }
+        }
+
+        // 4. 解析 OTA 红点状态 (/redPoint)
+        if let rpRaw = redPointRes?["data"] {
+            if let b = JSONValue.bool(rpRaw) {
+                info.redPointActive = b
+            } else if let d = Self.unwrapDict(rpRaw) {
+                if let b = firstBool(d, ["redPoint", "otaRedPoint", "hasUpdate", "needUpgrade", "otaFlag", "flag", "status"]) {
+                    info.redPointActive = b
+                }
+            }
+            if info.redPointActive {
+                info.hasUpdate = true
+            }
+        }
+
+        // 5. 携带真实 softwareVersion 调用 /checkVersion（官方返回布尔值 true/false 或字典）
+        let checkTarget = (info.currentVersion != "—" && !info.currentVersion.isEmpty) ? info.currentVersion : "0"
+        if let checkRes = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/checkVersion",
+            query: ["targetVersion": checkTarget, "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ) {
+            if let rawBool = JSONValue.bool(checkRes["data"]) {
+                if rawBool { info.hasUpdate = true }
+            } else if let cData = Self.unwrapDict(checkRes["data"]) {
+                if info.currentVersion == "—", let cur = firstStr(cData, ["softwareVersion", "currentVersion", "version"]) {
+                    info.currentVersion = cur
+                }
+                if info.targetVersion == nil, let tgt = firstStr(cData, ["otaVersion", "targetVersion", "newVersion", "versionName"]) {
+                    info.targetVersion = tgt
+                }
+                if info.releaseNotes.isEmpty, let desc = firstStr(cData, ["upgradeContent", "upgradeDesc", "content", "description"]) {
+                    info.releaseNotes = desc
+                }
+                if firstBool(cData, ["needUpgrade", "hasNewVersion", "upgradeFlag", "canUpgrade"]) == true {
+                    info.hasUpdate = true
+                }
+            }
+        }
+
+        // 去重固件包列表
+        var seenPkgKeys = Set<String>()
+        info.availablePackages = packages.filter { pkg in
+            let k = "\(pkg.title.lowercased())|\(pkg.version.lowercased())"
+            return seenPkgKeys.insert(k).inserted
+        }
+        if !info.availablePackages.isEmpty {
+            info.hasUpdate = true
+        }
+
+        // 6. 解析历史升级记录 (/otaRecord)
         info.records = Self.unwrapRowArray(recRes?["data"]).enumerated().map { idx, row in
-            let id = JSONValue.string(row["id"] ?? row["recordId"]) ?? "ota-\(idx)"
-            let ver = JSONValue.string(row["targetVersion"] ?? row["version"] ?? row["firmwareVersion"]) ?? "固件升级"
-            let time = JSONValue.string(row["createTime"] ?? row["upgradeTime"] ?? row["updateTime"]) ?? ""
-            let st = JSONValue.string(row["statusName"] ?? row["upgradeStatusDesc"] ?? row["status"]) ?? "已完成"
-            let note = JSONValue.string(row["upgradeDesc"] ?? row["remark"] ?? row["content"]) ?? ""
+            let id = firstStr(row, ["id", "recordId", "taskId"]) ?? "ota-\(idx)"
+            let ver = firstStr(row, ["otaName", "upgradeName", "ecuName", "targetVersion", "otaVersion", "softwareVersion", "version", "firmwareVersion"]) ?? "固件升级"
+            let time = firstStr(row, ["upgradeTime", "createTime", "createDate", "updateTime", "finishTime"]) ?? ""
+            let st = firstStr(row, ["statusName", "upgradeStatusDesc", "statusDesc", "status"]) ?? "已完成"
+            let note = firstStr(row, ["upgradeContent", "upgradeDesc", "remark", "content", "description"]) ?? ""
             return OtaRecordItem(id: id, version: ver, timeText: time, statusText: st, notes: note)
         }
         return info

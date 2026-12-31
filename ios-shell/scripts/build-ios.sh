@@ -78,5 +78,17 @@ app="$derived_data/Build/Products/$configuration-$sdk/ZeehoCouiApp.app"
 [[ -f "$app/PrivacyInfo.xcprivacy" ]] || fail "The app privacy manifest was not packaged."
 [[ -f "$app/vehicle-viewer/model-viewer-umd.min.js" ]] || fail "The offline 3D model-viewer directory was not packaged."
 [[ -f "$app/coui_audio_market.json" ]] || fail "The bundled audio market JSON was not packaged."
+
+# Package official AMap static SDK resource bundles when AMap SDK was fetched into ios-shell/Vendor/AMap.
+if [[ -d "$ios_root/Vendor/AMap/AMapNaviKit.framework/AMap.bundle" ]]; then
+    ditto "$ios_root/Vendor/AMap/AMapNaviKit.framework/AMap.bundle" "$app/AMap.bundle"
+fi
+if [[ -d "$ios_root/Vendor/AMap/AMapNaviKit.framework/AMapNavi.bundle" ]]; then
+    ditto "$ios_root/Vendor/AMap/AMapNaviKit.framework/AMapNavi.bundle" "$app/AMapNavi.bundle"
+fi
+if [[ -d "$ios_root/Vendor/AMap/AMapSearchKit.framework/AMapSearch.bundle" ]]; then
+    ditto "$ios_root/Vendor/AMap/AMapSearchKit.framework/AMapSearch.bundle" "$app/AMapSearch.bundle"
+fi
+
 python3 "$script_directory/verify-products.py" "$app" "$(dirname "$app")" "$settings_file" "$signing" "$sdk"
 printf 'App built (%s): %s\n' "$signing" "$app"

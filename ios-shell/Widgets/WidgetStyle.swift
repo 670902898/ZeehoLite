@@ -167,11 +167,16 @@ struct WidgetStatValue {
         case .voltage: return WidgetStatValue(label: field.title, value: num(vehicle.visibleVoltage(at: date), 1), unit: "V")
         case .current:
             let rate = vehicle.dualDisplay == true ? 2.0 : 1.0
+            let isChg = vehicle.visibleCharging(at: date) == true || vehicle.charging == true
+            let rawCurr = vehicle.visibleCurrent(at: date).map { $0 * rate }
+            let dispCurr = isChg ? rawCurr.map(abs) : rawCurr
             return WidgetStatValue(label: field.title,
-                value: num(vehicle.visibleCurrent(at: date).map { $0 * rate }, 1), unit: "A")
+                value: num(dispCurr, 1), unit: "A")
         case .power:
             let rate = vehicle.dualDisplay == true ? 2.0 : 1.0
-            let watts = vehicle.visiblePower(at: date).map { $0 * rate }
+            let isChg = vehicle.visibleCharging(at: date) == true || vehicle.charging == true
+            let rawWatts = vehicle.visiblePower(at: date).map { $0 * rate }
+            let watts = isChg ? rawWatts.map(abs) : rawWatts
             if let watts = watts, abs(watts) >= 1000 {
                 return WidgetStatValue(label: field.title, value: String(format: "%.1f", watts / 1000), unit: "kW")
             }

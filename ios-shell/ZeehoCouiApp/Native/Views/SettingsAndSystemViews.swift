@@ -653,12 +653,74 @@ struct OtaFirmwareInfoView: View {
             if isLoading {
                 ProgressView("正在检查车机固件版本与历史记录…")
             } else {
+                if info.hasUpdate || !info.availablePackages.isEmpty {
+                    Section {
+                        HStack(spacing: 12) {
+                            Image(systemName: "icloud.and.arrow.down.fill")
+                                .font(.title2)
+                                .foregroundStyle(.blue)
+                                .frame(width: 40, height: 40)
+                                .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("发现 \(max(1, info.availablePackages.count)) 个新固件")
+                                    .font(.headline)
+                                    .foregroundStyle(Color.primary)
+                                Text(info.availablePackages.first?.title ?? info.targetVersion ?? "检测到可升级固件，请在车辆通电后前往仪表或官方 App 确认刷写")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !info.availablePackages.isEmpty {
+                    Section("待升级 / 官方固件列表（\(info.availablePackages.count) 项）") {
+                        ForEach(info.availablePackages) { pkg in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(pkg.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                    Spacer()
+                                    Text(pkg.sourceLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.blue)
+                                }
+                                HStack(spacing: 10) {
+                                    if !pkg.version.isEmpty {
+                                        Text("版本：\(pkg.version)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                    if let bytes = pkg.sizeBytes, bytes > 0 {
+                                        Text(String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0)))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(Color.secondary)
+                                    }
+                                }
+                                if !pkg.notes.isEmpty {
+                                    Text(pkg.notes)
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(4)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+
                 Section("当前车机固件") {
                     LabeledContent("当前版本", value: info.currentVersion)
                     if let target = info.targetVersion, !target.isEmpty {
                         LabeledContent("最新可用版本", value: target)
                     }
-                    LabeledContent("检测结果", value: info.hasUpdate ? "发现新固件（请在仪表端确认更新）" : "已是最新稳定版本")
+                    LabeledContent("检测结果", value: info.hasUpdate ? "发现新固件（请在车辆仪表确认更新）" : "已是最新稳定版本")
                     if !info.updatedAtText.isEmpty {
                         LabeledContent("发布时间", value: info.updatedAtText)
                     }

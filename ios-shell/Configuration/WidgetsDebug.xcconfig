@@ -7,8 +7,10 @@ INFOPLIST_FILE = Widgets/Info.plist
 CODE_SIGN_ENTITLEMENTS = Entitlements/Widgets.entitlements
 APPLICATION_EXTENSION_API_ONLY = YES
 SKIP_INSTALL = YES
-FRAMEWORK_SEARCH_PATHS = $(inherited) "$(BUILT_PRODUCTS_DIR)"
+FRAMEWORK_SEARCH_PATHS = "$(BUILT_PRODUCTS_DIR)"
 OTHER_LDFLAGS = -framework WidgetKit -framework SwiftUI -weak_framework ActivityKit -weak_framework AppIntents
+SWIFT_OBJC_BRIDGING_HEADER =
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../../Frameworks
 SWIFT_EMIT_LOC_STRINGS = YES
 // AppIntents extraction is the native Xcode processor, with its failures propagated.

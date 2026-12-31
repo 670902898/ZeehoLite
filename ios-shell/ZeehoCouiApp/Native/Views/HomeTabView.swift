@@ -166,7 +166,7 @@ struct HomeTabView: View {
     // MARK: - 核心车况与 3D 展台大卡（将 BMS 高频指标拆到独立子视图，确保 3D 展台与地图零重绘）
 
     private func heroVehicleCard(_ vehicle: Vehicle) -> some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 8) {
             HomeHeroStatusPillsView(vehicle: vehicle)
 
             // Z-Link 同款 AE3 Pro Three.js 影棚 3D 展台（深色自动点亮 LED 车灯，坐垫实时联动 55° 开合，切离自动暂停省电）
@@ -177,12 +177,12 @@ struct HomeTabView: View {
                 seatOpen: vehicle.isSeatClosed == false,
                 reuseScope: "hero"
             )
-            .frame(height: 232)
+            .frame(height: 164)
 
             HomeHeroMetricsFooterView(vehicle: vehicle, path: $path)
         }
-        .padding(18)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private func tirePressureStrip(_ tire: TireStatus) -> some View {
@@ -198,8 +198,8 @@ struct HomeTabView: View {
     }
 
     private func homeDuoSummaryRow(_ vehicle: Vehicle) -> some View {
-        let factor = appState.rearTireSpec.factor
-        let todayKm = appState.rideSummary.todayMileageKm * factor
+        // 云端历史骑行与今日里程直接使用车机/云端原始真实里程，不叠乘后胎规格系数
+        let todayKm = appState.rideSummary.todayMileageKm
         let todayMin = appState.rideSummary.todayMinutes
         let recCount = appState.cachedLedgerCount
 
@@ -224,7 +224,7 @@ struct HomeTabView: View {
                             .foregroundStyle(Color.primary)
                         Text("km").font(.caption).foregroundStyle(Color.secondary)
                     }
-                    Text(todayMin > 0 ? "骑行 \(todayMin) 分钟 · 极速 \(String(format: "%.0f", appState.rideSummary.todayMaxSpeedKph * factor)) km/h" : "点击查看本月完整骑行轨迹")
+                    Text(todayMin > 0 ? "骑行 \(todayMin) 分钟 · 极速 \(String(format: "%.0f", appState.rideSummary.todayMaxSpeedKph)) km/h" : "点击查看本月完整骑行轨迹")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                         .lineLimit(1)
@@ -680,12 +680,12 @@ private struct HomeHeroMetricsFooterView: View {
         let prefs = appState.currentBatteryPrefs
         let est = appState.currentRangeEstimate
 
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             HStack(alignment: .lastTextBaseline) {
                 Button {
                     path.append(bmsManager.isConnected ? .bmsDetail : .batteryParameters)
                 } label: {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
                             Text("电量")
                                 .font(.caption)
@@ -701,10 +701,10 @@ private struct HomeHeroMetricsFooterView: View {
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(soc)")
-                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
                                 .foregroundStyle(soc <= appState.surfacePrefs.lowSocThreshold ? Color.red : Color.accentColor)
                             Text("%")
-                                .font(.headline)
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.secondary)
                         }
                     }
@@ -737,7 +737,7 @@ private struct HomeHeroMetricsFooterView: View {
                         Label("电池参数与续航校准进度 (\(est.learningProgressPct)%)", systemImage: "gauge.with.dots.needle.67percent")
                     }
                 } label: {
-                    VStack(alignment: .trailing, spacing: 4) {
+                    VStack(alignment: .trailing, spacing: 3) {
                         HStack(spacing: 4) {
                             Text(prefs.rangeMode.label)
                                 .font(.caption)
@@ -748,17 +748,17 @@ private struct HomeHeroMetricsFooterView: View {
                         }
                         HStack(alignment: .firstTextBaseline, spacing: 3) {
                             Text(String(format: "%.1f", rangeKm))
-                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
                                 .foregroundStyle(Color.primary)
                             Text("km")
-                                .font(.headline)
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.secondary)
                         }
                     }
                 }
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.secondary.opacity(0.16))
@@ -773,10 +773,10 @@ private struct HomeHeroMetricsFooterView: View {
                             .frame(width: max(8, geo.size.width * CGFloat(min(100, max(0, soc))) / 100.0))
                     }
                 }
-                .frame(height: 7)
+                .frame(height: 6)
 
                 HStack {
-                    Text(String(format: "总里程 %.1f km", vehicle.totalMileageKm * appState.rearTireSpec.factor))
+                    Text(String(format: "总里程 %.1f km", vehicle.totalMileageKm))
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                     Spacer()

@@ -154,15 +154,15 @@ struct RidesHistoryTabView: View {
     // MARK: - 月视图：左侧月度总览 + 右侧圆点热力日历 + 底部驾驶行为三联统计
 
     private var monthHeroAndHeatmapCard: some View {
-        let factor = appState.rearTireSpec.factor
+        // 云端骑行统计严格采用官方车机/云端原始真实里程，不叠乘后胎规格系数（避免总行程/年行程虚高）
         let s = appState.rideSummary
         let daysKm = activeMonthDays.reduce(0.0) { $0 + $1.mileageKm }
         let daysMins = activeMonthDays.reduce(0) { $0 + $1.durationMinutes }
         let daysMaxSpd = activeMonthDays.map(\.maxSpeedKph).max() ?? 0
 
-        let totalKm = max(s.monthMileageKm, daysKm) * factor
+        let totalKm = max(s.monthMileageKm, daysKm)
         let totalMins = max(s.monthMinutes, daysMins)
-        let maxSpd = max(s.monthMaxSpeedKph, daysMaxSpd) * factor
+        let maxSpd = max(s.monthMaxSpeedKph, daysMaxSpd)
         let rideDayCount = max(activeMonthDays.count, s.monthRideDays)
 
         let monthPrefixDot = selectedMonthDash.replacingOccurrences(of: "-", with: ".")
@@ -204,7 +204,7 @@ struct RidesHistoryTabView: View {
                     monthDash: selectedMonthDash,
                     todayDash: todayDash,
                     days: monthDays,
-                    tireFactor: factor,
+                    tireFactor: 1.0,
                     onTapDate: { dateDash in
                         path.append(.rideDay(dateDash))
                     }
@@ -241,7 +241,6 @@ struct RidesHistoryTabView: View {
     // MARK: - 月视图：每日记录列表（原版 CardListGroup 极轻原生行，120Hz 零掉帧）
 
     private var dailyRecordsSection: some View {
-        let factor = appState.rearTireSpec.factor
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("每日记录")
@@ -298,7 +297,7 @@ struct RidesHistoryTabView: View {
                                         .font(.body.weight(.semibold))
                                         .foregroundStyle(Color.primary)
                                     let spdStr = day.maxSpeedKph > 0
-                                        ? String(format: "%.1f km/h", day.maxSpeedKph * factor)
+                                        ? String(format: "%.1f km/h", day.maxSpeedKph)
                                         : "—"
                                     Text("\(Self.formatMinutes(day.durationMinutes)) · 极速 \(spdStr)")
                                         .font(.caption)
@@ -306,7 +305,7 @@ struct RidesHistoryTabView: View {
                                 }
                                 Spacer()
                                 HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                    Text(String(format: "%.1f", day.mileageKm * factor))
+                                    Text(String(format: "%.1f", day.mileageKm))
                                         .font(.headline.bold().monospacedDigit())
                                         .foregroundStyle(Color.primary)
                                     Text("km")
@@ -336,11 +335,10 @@ struct RidesHistoryTabView: View {
     // MARK: - 年视图：年度总览 + 365 天热力图 + 近 12 月趋势柱状图（原版 AndroidRideHistory 年视图）
 
     private var yearOverviewSection: some View {
-        let factor = appState.rearTireSpec.factor
         let startDash = Self.shiftDateDash(todayDash, byDays: -364)
         let days = appState.yearRideDays.filter { $0.dateDash >= startDash && $0.dateDash <= todayDash }
         let activeDays = days.filter { $0.mileageKm > 0 }
-        let totalKm = activeDays.reduce(0.0) { $0 + $1.mileageKm } * factor
+        let totalKm = activeDays.reduce(0.0) { $0 + $1.mileageKm }
         let avgKm = activeDays.isEmpty ? 0.0 : (totalKm / Double(activeDays.count))
         let last12Months = Self.recentYearMonthKeys(endingAt: Date())
 
@@ -398,7 +396,7 @@ struct RidesHistoryTabView: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
             // 365 天年度热力图（单 Canvas 高性能渲染）
-            YearRideHeatmapCard(todayDash: todayDash, days: days, tireFactor: factor)
+            YearRideHeatmapCard(todayDash: todayDash, days: days, tireFactor: 1.0)
 
             // 近 12 月里程趋势分布
             VStack(alignment: .leading, spacing: 10) {
@@ -407,7 +405,7 @@ struct RidesHistoryTabView: View {
                     .padding(.horizontal, 2)
 
                 let monthPairs: [(monthKey: String, km: Double)] = last12Months.map { key in
-                    let sumKm = days.filter { $0.dateDash.hasPrefix(key) }.reduce(0.0) { $0 + $1.mileageKm } * factor
+                    let sumKm = days.filter { $0.dateDash.hasPrefix(key) }.reduce(0.0) { $0 + $1.mileageKm }
                     return (key, sumKm)
                 }
                 let maxMonthKm = max(1.0, monthPairs.map(\.km).max() ?? 1.0)
@@ -782,7 +780,6 @@ struct RideDayDetailView: View {
     }
 
     var body: some View {
-        let factor = appState.rearTireSpec.factor
         let tracks = dayTracks
         let tracksKm = tracks.reduce(0.0) { $0 + $1.mileageKm }
         let tracksMins = tracks.reduce(0) { $0 + $1.durationMinutes }
@@ -791,9 +788,9 @@ struct RideDayDetailView: View {
         let todayDash = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
         let isToday = (dateDash == todayDash)
         let rawDayKm = max(tracksKm, max(daySummary?.mileageKm ?? 0, isToday ? appState.rideSummary.todayMileageKm : 0))
-        let dayKm = rawDayKm * factor
+        let dayKm = rawDayKm
         let dayMins = max(tracksMins, max(daySummary?.durationMinutes ?? 0, isToday ? appState.rideSummary.todayMinutes : 0))
-        let dayMaxSpd = max(tracksMaxSpd, max(daySummary?.maxSpeedKph ?? 0, isToday ? appState.rideSummary.todayMaxSpeedKph : 0)) * factor
+        let dayMaxSpd = max(tracksMaxSpd, max(daySummary?.maxSpeedKph ?? 0, isToday ? appState.rideSummary.todayMaxSpeedKph : 0))
 
         let monthTotalKm = max(
             appState.rideSummary.monthMileageKm,
@@ -859,7 +856,7 @@ struct RideDayDetailView: View {
                                             Text(track.timeSpanTitle)
                                                 .font(.body.weight(.semibold))
                                                 .foregroundStyle(Color.primary)
-                                            let maxS = track.maxSpeedKph.map { String(format: "极速 %.1f km/h", $0 * factor) } ?? "极速 —"
+                                            let maxS = track.maxSpeedKph.map { String(format: "极速 %.1f km/h", $0) } ?? "极速 —"
                                             let socPart = track.socUsed.flatMap { $0 > 0 ? String(format: " · 耗电 %.1f%%", $0) : nil } ?? ""
                                             Text("\(track.durationText) · \(maxS)\(socPart)")
                                                 .font(.caption)
@@ -867,7 +864,7 @@ struct RideDayDetailView: View {
                                         }
                                         Spacer()
                                         HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                            Text(String(format: "%.1f", track.mileageKm * factor))
+                                            Text(String(format: "%.1f", track.mileageKm))
                                                 .font(.headline.bold().monospacedDigit())
                                                 .foregroundStyle(Color.primary)
                                             Text("km")
@@ -921,7 +918,7 @@ struct RideDayDetailView: View {
                                 .font(.caption)
                                 .foregroundStyle(Color.secondary)
                         } else {
-                            RideDayHourGridView(buckets: Self.computeHourBuckets(tracks: tracks, factor: factor))
+                            RideDayHourGridView(buckets: Self.computeHourBuckets(tracks: tracks, factor: 1.0))
                         }
                     }
                 }
@@ -1083,10 +1080,9 @@ struct RideTrackDetailView: View {
     @State private var cachedSafeCoords: [CLLocationCoordinate2D] = []
 
     var body: some View {
-        let factor = appState.rearTireSpec.factor
-        let scaledKm = track.mileageKm * factor
-        let scaledMax = (track.maxSpeedKph ?? track.points.map(\.speedKph).max() ?? 0) * factor
-        let scaledAvg = (track.avgSpeedKph ?? (track.durationMinutes > 0 ? scaledKm / (Double(track.durationMinutes) / 60.0) : 0)) * factor
+        let scaledKm = track.mileageKm
+        let scaledMax = track.maxSpeedKph ?? track.points.map(\.speedKph).max() ?? 0
+        let scaledAvg = track.avgSpeedKph ?? (track.durationMinutes > 0 ? scaledKm / (Double(track.durationMinutes) / 60.0) : 0)
         let kin = cachedKinematics ?? RideKinematicsSummary(accelCount: track.accelTimes, accelEstimated: false, brakeCount: track.brakeTimes, brakeEstimated: false, bendCount: track.bendTimes, bendEstimated: false)
         let curve = cachedCurve
 
@@ -1268,7 +1264,6 @@ struct RideTrackDetailView: View {
         .navigationTitle(track.timeSpanTitle)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            let factor = appState.rearTireSpec.factor
             let vin = appState.selectedVehicle?.vinNo ?? ""
             let ledger = BatteryAndRangeStore.shared.records(
                 for: vin,
@@ -1281,7 +1276,7 @@ struct RideTrackDetailView: View {
                 ledgerRecords: ledger,
                 currentVehicleSoc: appState.displaySocDouble,
                 estimatedFullRangeKm: appState.currentRangeEstimate.fullKm,
-                tireFactor: factor
+                tireFactor: 1.0
             )
             cachedSafeCoords = track.points.map(\.clCoordinate).filter {
                 $0.latitude.isFinite && $0.longitude.isFinite &&

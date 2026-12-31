@@ -1,4 +1,6 @@
 /build/
+/Vendor/AMap/
+Configuration/AMapSDK.xcconfig
 xcuserdata/
 *.xcuserstate
 *.xcarchive

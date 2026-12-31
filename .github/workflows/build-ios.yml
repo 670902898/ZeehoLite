@@ -7,6 +7,7 @@ on:
       - 'ios-shell/**'
       - 'tools/ci-build-ios.sh'
       - 'tools/ci-preflight-ios.sh'
+      - 'tools/fetch-amap-ios-sdk.sh'
       - 'tools/ios-app-icons.py'
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
@@ -78,6 +79,16 @@ jobs:
       - name: Preflight static checks
         run: bash tools/ci-preflight-ios.sh
         timeout-minutes: 5
+
+      - name: Cache official AMap iOS NO-IDFA SDKs
+        uses: actions/cache@v4
+        with:
+          path: ios-shell/Vendor/AMap
+          key: amap-ios-sdk-v1.9.5-v9.8.1-${{ hashFiles('tools/fetch-amap-ios-sdk.sh') }}
+
+      - name: Fetch and verify official AMap iOS SDKs
+        run: bash tools/fetch-amap-ios-sdk.sh
+        timeout-minutes: 10
 
       - name: Build and package unsigned IPA
         id: build
