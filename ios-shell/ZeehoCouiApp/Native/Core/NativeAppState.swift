@@ -129,6 +129,10 @@ final class NativeAppState: ObservableObject {
     private var mailboxPollTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
     private let artworkKeyPrefix = "zeehocoui.native.artwork.v1."
+    private var lastBmsMetricsAt: Date = .distantPast
+    private var lastBmsWidgetSyncAt: Date = .distantPast
+    private var lastBmsSocDouble: Double = -1
+    private var lastBmsCharging: Bool?
 
     var activeAccount: NativeAccount? {
         accountSnapshot.accounts.first(where: { $0.id == accountSnapshot.activeAccountId })
@@ -169,9 +173,26 @@ final class NativeAppState: ObservableObject {
                 chemistryName: bmsReading.chemistryName,
                 liveVoltageV: bmsReading.voltageV
             )
-            BatteryAndRangeStore.shared.recordObservation(vehicle: vehicle, battery: self.batteryStatus, liveBms: bmsReading)
-            self.recomputeDerivedMetrics()
-            self.synchronizeWidgetsAndLiveActivity()
+
+            // 严格节流 BMS 高频帧（每 2.2s 一包），防止持续触发全 App SwiftUI 树重绘、磁盘写与 WidgetKit IPC 造成界面掉帧！
+            let now = Date()
+            let prevSocDouble = self.lastBmsSocDouble
+            let socChanged = abs(bmsReading.socDouble - prevSocDouble) >= 0.1
+            let chgChanged = self.lastBmsCharging != bmsReading.isCharging
+            let metricsDue = now.timeIntervalSince(self.lastBmsMetricsAt) >= 12.0
+            if socChanged || chgChanged || metricsDue {
+                self.lastBmsMetricsAt = now
+                self.lastBmsSocDouble = bmsReading.socDouble
+                self.lastBmsCharging = bmsReading.isCharging
+                BatteryAndRangeStore.shared.recordObservation(vehicle: vehicle, battery: self.batteryStatus, liveBms: bmsReading)
+                self.recomputeDerivedMetrics()
+            }
+
+            let intSocChanged = Int(bmsReading.socDouble.rounded()) != Int(prevSocDouble.rounded())
+            if chgChanged || intSocChanged || now.timeIntervalSince(self.lastBmsWidgetSyncAt) >= 18.0 {
+                self.lastBmsWidgetSyncAt = now
+                self.synchronizeWidgetsAndLiveActivity()
+            }
         }
 
         cancellables.removeAll()
@@ -242,6 +263,7 @@ final class NativeAppState: ObservableObject {
 
         let est = ZLinkRangeAndChargeAlgorithms.estimateRange(
             records: records,
+            cloudTracks: monthRides,
             currentSoc: soc,
             currentOdometerKm: v.totalMileageKm,
             isCharging: isCharging,
@@ -249,21 +271,30 @@ final class NativeAppState: ObservableObject {
             batteryTotalWh: prefs.ratedWh,
             tireFactor: rearTireSpec.factor
         )
-        cachedRangeEstimate = est
+        if cachedRangeEstimate != est {
+            cachedRangeEstimate = est
+        }
 
+        let newDisplayRange: Double
         switch prefs.rangeMode {
         case .vehicle:
-            cachedDisplayRangeKm = ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+            newDisplayRange = ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
         case .custom:
             let usable = ZLinkRangeAndChargeAlgorithms.usableSoc(soc)
-            cachedDisplayRangeKm = ZLinkRangeAndChargeAlgorithms.round1(prefs.customFullRangeKm * usable / 100.0)
+            newDisplayRange = ZLinkRangeAndChargeAlgorithms.round1(prefs.customFullRangeKm * usable / 100.0)
         case .estimated:
-            cachedDisplayRangeKm = est.remainingKm ?? ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+            newDisplayRange = est.remainingKm ?? ZLinkRangeAndChargeAlgorithms.round1(v.rangeKm)
+        }
+        if cachedDisplayRangeKm != newDisplayRange {
+            cachedDisplayRangeKm = newDisplayRange
         }
 
         let cal = ZLinkRangeAndChargeAlgorithms.calibrateChargeTime(records: records, batteryTotalWh: prefs.ratedWh)
-        cachedChargeCalibration = cal
+        if cachedChargeCalibration != cal {
+            cachedChargeCalibration = cal
+        }
 
+        let newEta: ZLinkChargeEtaResult?
         if isCharging {
             let powerW: Double? = {
                 if let bms = liveBms, abs(bms.powerW) >= 20 { return Double(abs(bms.powerW)) }
@@ -271,7 +302,7 @@ final class NativeAppState: ObservableObject {
                 if let p = v.powerW, abs(p) >= 20 { return abs(p) }
                 return nil
             }()
-            cachedChargeEta = ZLinkRangeAndChargeAlgorithms.estimateChargeEta(
+            newEta = ZLinkRangeAndChargeAlgorithms.estimateChargeEta(
                 currentSoc: soc,
                 currentPowerW: powerW,
                 batteryTotalWh: prefs.ratedWh,
@@ -281,7 +312,10 @@ final class NativeAppState: ObservableObject {
                 fallbackMinutes: v.expectFullMinutes
             )
         } else {
-            cachedChargeEta = nil
+            newEta = nil
+        }
+        if cachedChargeEta != newEta {
+            cachedChargeEta = newEta
         }
     }
 
@@ -554,6 +588,7 @@ final class NativeAppState: ObservableObject {
             userId: userId
         )
         monthRides = tracks
+        recomputeDerivedMetrics()
     }
 
     /// 单独刷新某一天（如今日行程）的全部轨迹段
@@ -573,6 +608,7 @@ final class NativeAppState: ObservableObject {
             if $0.dayKey != $1.dayKey { return $0.dayKey > $1.dayKey }
             return $0.startTimeText > $1.startTimeText
         }
+        recomputeDerivedMetrics()
     }
 
     func reloadVehicleSettings() async {

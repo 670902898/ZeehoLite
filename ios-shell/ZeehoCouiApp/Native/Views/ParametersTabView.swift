@@ -19,7 +19,7 @@ struct ParametersTabView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 // 搜索框 + 能力表过滤开关
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Color.secondary)

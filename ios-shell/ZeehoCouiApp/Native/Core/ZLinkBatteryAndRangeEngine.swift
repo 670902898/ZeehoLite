@@ -101,17 +101,17 @@ struct ZLinkChargeEtaResult: Equatable {
     }
 }
 
-/// 1:1 移植 Z-Link 软件估算续航引擎（RangeLearner）与充电时间修正引擎（ChargeTimeLearner）
+/// 1:1 移植 Z-Link 软件估算续航引擎（RangeLearner）与充电时间修正引擎（ChargeTimeLearner），并针对 70Ah 大电池优化自学习灵敏度
 enum ZLinkRangeAndChargeAlgorithms {
     static let reserveSoc = 5.0
-    private static let minSegmentKm = 2.5
-    private static let minSegmentDSoc = 5.0
-    private static let maxSegmentGapMs: Int64 = 48 * 3_600_000
+    private static let minSegmentKm = 1.2
+    private static let minSegmentDSoc = 1.5
+    private static let maxSegmentGapMs: Int64 = 72 * 3_600_000
     private static let maxRealisticSpeedKph = 135.0
     private static let minFullRangeKm = 20.0
-    private static let maxFullRangeKm = 320.0
+    private static let maxFullRangeKm = 360.0
     private static let halfLifeDays = 14.0
-    static let coldStartFullWeightDSoc = 60.0
+    static let coldStartFullWeightDSoc = 40.0
     private static let defaultWhPerKm = 42.0
     private static let minStandbyHours = 4.0
     private static let maxStandbyPctPerDay = 5.0
@@ -144,6 +144,7 @@ enum ZLinkRangeAndChargeAlgorithms {
 
     static func estimateRange(
         records: [NativeBatteryRecord],
+        cloudTracks: [RideTrack] = [],
         currentSoc: Double?,
         currentOdometerKm: Double?,
         isCharging: Bool,
@@ -266,18 +267,38 @@ enum ZLinkRangeAndChargeAlgorithms {
         let standbyRate = computeStandbyRate(standbySamples, nowMs: nowMs)
         var totalLearnedDSoc = 0.0
         var weightedFullRanges: [(Double, Double)] = []
+        var learnedSegments = 0
+
         for seg in segments {
             let standbyDrop = standbyRate * (seg.parkedHours / 24.0)
-            let netDSoc = max(seg.rawDSoc * 0.5, seg.rawDSoc - standbyDrop)
+            let netDSoc = max(seg.rawDSoc * 0.55, seg.rawDSoc - standbyDrop)
             if netDSoc < minSegmentDSoc { continue }
             let fullKm = (seg.dKm / netDSoc) * 100.0
             if !(minFullRangeKm...maxFullRangeKm).contains(fullKm) { continue }
 
             let ageDays = max(0.0, Double(nowMs - seg.endMs) / 86_400_000.0)
             let timeWeight = exp(-log(2.0) * ageDays / halfLifeDays)
-            let depthWeight = max(0.25, min(1.0, netDSoc / 15.0))
+            let depthWeight = max(0.22, min(1.0, netDSoc / 12.0))
             weightedFullRanges.append((fullKm, timeWeight * depthWeight))
             totalLearnedDSoc += netDSoc
+            learnedSegments += 1
+        }
+
+        // 若本机台账学习样本尚少，自动吸收云端行程轨迹中带实测掉电量 (socUsed) 的有效路段，避免新装 App 长期卡 0%！
+        if totalLearnedDSoc < coldStartFullWeightDSoc && !cloudTracks.isEmpty {
+            for t in cloudTracks {
+                let dKm = t.mileageKm * factor
+                guard dKm >= minSegmentKm, let used = t.socUsed, used >= minSegmentDSoc, used <= 95.0 else { continue }
+                let fullKm = (dKm / used) * 100.0
+                guard (minFullRangeKm...maxFullRangeKm).contains(fullKm) else { continue }
+                let endMs = t.endEpochMs ?? t.startEpochMs ?? nowMs
+                let ageDays = max(0.0, Double(nowMs - endMs) / 86_400_000.0)
+                let timeWeight = exp(-log(2.0) * ageDays / halfLifeDays) * 0.75
+                let depthWeight = max(0.20, min(0.85, used / 12.0))
+                weightedFullRanges.append((fullKm, timeWeight * depthWeight))
+                totalLearnedDSoc += used
+                learnedSegments += 1
+            }
         }
 
         let learnedFullKm: Double? = {
@@ -307,17 +328,32 @@ enum ZLinkRangeAndChargeAlgorithms {
             return nil
         }()
 
+        // 实时自学习融合：一旦学到真实骑行掉电段，立刻以平滑权重动态修正满电续航（不再死锁冷启动基准）
         let finalFullKm: Double?
         let isBlended: Bool
         if let learned = learnedFullKm, let anchor = simpleAnchorKm, totalLearnedDSoc < coldStartFullWeightDSoc {
-            let alpha = min(1.0, max(0.10, totalLearnedDSoc / coldStartFullWeightDSoc))
+            let alpha = min(1.0, max(0.22, totalLearnedDSoc / coldStartFullWeightDSoc))
             finalFullKm = learned * alpha + anchor * (1.0 - alpha)
             isBlended = true
         } else if let learned = learnedFullKm {
             finalFullKm = learned
             isBlended = false
+        } else if let anchor = simpleAnchorKm {
+            // 纯冷启动但已有车机上报剩余续航时，做轻度实车校准（避免 70Ah 大电池永远只显示固定 120.0）
+            if let api = apiReportedRangeKm, api.isFinite, api > 5.0, usable >= 15.0 {
+                let apiFull = min(maxFullRangeKm, max(minFullRangeKm, api / (usable / 100.0)))
+                // 仅当车机推算在合理物理区间内（铭牌基准的 0.65~1.35 倍）才温和融合 25%
+                if apiFull >= anchor * 0.65 && apiFull <= anchor * 1.35 {
+                    finalFullKm = anchor * 0.75 + apiFull * 0.25
+                } else {
+                    finalFullKm = anchor
+                }
+            } else {
+                finalFullKm = anchor
+            }
+            isBlended = true
         } else {
-            finalFullKm = simpleAnchorKm
+            finalFullKm = nil
             isBlended = true
         }
 
@@ -341,7 +377,7 @@ enum ZLinkRangeAndChargeAlgorithms {
                 fullKm: nil,
                 remainingKm: apiReportedRangeKm.map(round1),
                 learningProgressPct: progressPct,
-                segmentCount: segments.count,
+                segmentCount: learnedSegments,
                 totalLearnedSocDrop: round1(totalLearnedDSoc),
                 standbyRatePctPerDay: round1(standbyRate),
                 whPerKm: nil,
@@ -357,7 +393,7 @@ enum ZLinkRangeAndChargeAlgorithms {
             fullKm: round1(full),
             remainingKm: round1(full * usable / 100.0),
             learningProgressPct: progressPct,
-            segmentCount: segments.count,
+            segmentCount: learnedSegments,
             totalLearnedSocDrop: round1(totalLearnedDSoc),
             standbyRatePctPerDay: round1(standbyRate),
             whPerKm: whPerKm,
@@ -773,10 +809,15 @@ final class BatteryAndRangeStore: ObservableObject {
         var list = records(for: key, accountId: vehicle.ownerAccountId, ownerAccountId: vehicle.ownerAccountId)
         if let last = list.last {
             let dt = nowMs - last.t
-            let sameSoc = abs(last.soc - soc) < 0.2
+            let sameSoc = abs(last.soc - soc) < 0.3
             let sameChg = last.chg == chg
-            let sameOdo = abs(last.odo - vehicle.totalMileageKm) < 0.2
-            if dt < 120_000 && sameSoc && sameChg && sameOdo {
+            let sameOdo = abs(last.odo - vehicle.totalMileageKm) < 0.1
+            // 当车停着没动且电量变化不足 0.3% 时 3 分钟内去重，避免 BMS 静态 ±0.1% 抖动写爆磁盘
+            if dt < 180_000 && sameSoc && sameChg && sameOdo {
+                return
+            }
+            // 若刚骑行移动了 >=0.1km 或电量明显变化 >=0.3%，即使间隔短也立即记录以实时学习续航
+            if dt < 15_000 && sameOdo && sameChg && abs(last.soc - soc) < 0.5 {
                 return
             }
         }

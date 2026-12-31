@@ -184,7 +184,9 @@ struct Vehicle: Identifiable, Equatable, Sendable {
             self.isSeatClosed = nil
         }
 
-        self.totalMileageKm = JSONValue.double(json["totalRideMile"] ?? json["totalMileage"] ?? json["odo"]) ?? 0
+        self.totalMileageKm = JSONValue.double(
+            json["totalRideMile"] ?? json["totalMileage"] ?? json["mileage"] ?? json["allMileage"] ?? json["odo"]
+        ) ?? 0
 
         // 100% 对齐原版 ParkingLocation.kt：vehicleHomePageV2 的经纬度/地址优先位于嵌套 json["location"] 对象内
         let locDict = (json["location"] as? [String: Any])

@@ -102,6 +102,30 @@ enum RideKinematicsAndSocEngine {
         var sign: Int
     }
 
+    private static let cacheLock = NSLock()
+    private static var kinematicsCache: [String: RideKinematicsSummary] = [:]
+
+    /// 带内存缓存的轨迹运动学分析（避免行程列表滑动重绘时反复执行三角函数循环造成掉帧）
+    static func cachedAnalyzeTrack(_ track: RideTrack) -> RideKinematicsSummary {
+        let key = "\(track.id)|\(track.points.count)|\(track.accelTimes)|\(track.brakeTimes)|\(track.bendTimes)"
+        cacheLock.lock()
+        if let hit = kinematicsCache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
+        let result = analyzeTrack(track)
+
+        cacheLock.lock()
+        if kinematicsCache.count > 400 {
+            kinematicsCache.removeAll(keepingCapacity: true)
+        }
+        kinematicsCache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+
     static func analyzeTrack(_ track: RideTrack) -> RideKinematicsSummary {
         let needEstimate = track.accelTimes <= 0 || track.brakeTimes <= 0 || track.bendTimes <= 0
         let samples: [Sample] = needEstimate ? buildSamples(from: track) : []
@@ -446,6 +470,79 @@ enum RideKinematicsAndSocEngine {
     }
 }
 
+/// 中国大陆 WGS-84（手机 GPS）与 GCJ-02（高德/极核云端/中国 Apple MapKit 底图）精准互转工具
+enum ChinaCoordinateTransform {
+    private static let pi = Double.pi
+    private static let a = 6378245.0
+    private static let ee = 0.00669342162296594323
+
+    static func isInMainlandChina(_ coord: CLLocationCoordinate2D) -> Bool {
+        let lat = coord.latitude
+        let lon = coord.longitude
+        guard lat.isFinite && lon.isFinite else { return false }
+        if lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271 {
+            return false
+        }
+        // 排除台湾岛近似边界
+        if lat >= 21.8 && lat <= 25.4 && lon >= 119.9 && lon <= 122.1 {
+            return false
+        }
+        return true
+    }
+
+    /// 手机 GPS（WGS-84）→ 中国地图底图坐标（GCJ-02），用于对齐极核车辆位置并消除 300~600m 偏移
+    static func wgs84ToGcj02(_ coord: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard isInMainlandChina(coord) else { return coord }
+        let (dLat, dLon) = delta(lat: coord.latitude, lon: coord.longitude)
+        return CLLocationCoordinate2D(latitude: coord.latitude + dLat, longitude: coord.longitude + dLon)
+    }
+
+    /// 中国地图坐标（GCJ-02）→ WGS-84（用于 Apple 地图 MKMapItem 与 Google Maps 导航，避免二次加偏）
+    static func gcj02ToWgs84(_ coord: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        guard isInMainlandChina(coord) else { return coord }
+        // 迭代两轮达到亚米级逆解精度
+        var wgs = coord
+        for _ in 0..<2 {
+            let gcj = wgs84ToGcj02(wgs)
+            wgs = CLLocationCoordinate2D(
+                latitude: wgs.latitude + (coord.latitude - gcj.latitude),
+                longitude: wgs.longitude + (coord.longitude - gcj.longitude)
+            )
+        }
+        return wgs
+    }
+
+    private static func delta(lat: Double, lon: Double) -> (Double, Double) {
+        let x = lon - 105.0
+        let y = lat - 35.0
+        var dLat = transformLat(x: x, y: y)
+        var dLon = transformLon(x: x, y: y)
+        let radLat = lat / 180.0 * pi
+        var magic = sin(radLat)
+        magic = 1.0 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        dLat = (dLat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * pi)
+        dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * pi)
+        return (dLat, dLon)
+    }
+
+    private static func transformLat(x: Double, y: Double) -> Double {
+        var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * pi) + 20.0 * sin(2.0 * x * pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(y * pi) + 40.0 * sin(y / 3.0 * pi)) * 2.0 / 3.0
+        ret += (160.0 * sin(y / 12.0 * pi) + 320.0 * sin(y * pi / 30.0)) * 2.0 / 3.0
+        return ret
+    }
+
+    private static func transformLon(x: Double, y: Double) -> Double {
+        var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * pi) + 20.0 * sin(2.0 * x * pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(x * pi) + 40.0 * sin(x / 3.0 * pi)) * 2.0 / 3.0
+        ret += (150.0 * sin(x / 12.0 * pi) + 300.0 * sin(x / 30.0 * pi)) * 2.0 / 3.0
+        return ret
+    }
+}
+
 /// 外部地图导航跳转助手（仅列出本机真实已安装的地图应用，Apple 地图始终可用，点击高德/百度/腾讯/Google 精准直达不误跳 Apple 地图！）
 enum InstalledMapNavigator {
     struct MapAppOption: Identifiable, Equatable {
@@ -474,7 +571,7 @@ enum InstalledMapNavigator {
         return list
     }
 
-    /// 按用户选择的地图 App 直接调起对应 URL Scheme（极核服务端坐标在中国境内为 GCJ-02）
+    /// 按用户选择的地图 App 直接调起对应 URL Scheme（传入坐标统一为 GCJ-02；Apple/Google 自动逆解为 WGS-84 防止二次加偏）
     @MainActor
     static func openNavigation(appId: String, coordinate: CLLocationCoordinate2D, destinationName: String) {
         let encodedName = destinationName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "车辆位置"
@@ -483,7 +580,7 @@ enum InstalledMapNavigator {
 
         switch appId {
         case "amap":
-            // 高德原生支持 GCJ-02 (dev=0)，使用 navi 或 path 直接拉起高德骑行/驾车导航
+            // 高德原生支持 GCJ-02 (dev=0)，使用 path 直接拉起高德导航
             let urlStr = "iosamap://path?sourceApplication=ZeehoCoui&dlat=\(lat)&dlon=\(lon)&dname=\(encodedName)&dev=0&t=0"
             if let url = URL(string: urlStr) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -506,7 +603,8 @@ enum InstalledMapNavigator {
             }
 
         case "google":
-            let urlStr = "comgooglemaps://?daddr=\(lat),\(lon)&directionsmode=driving"
+            let wgs = ChinaCoordinateTransform.gcj02ToWgs84(coordinate)
+            let urlStr = "comgooglemaps://?daddr=\(wgs.latitude),\(wgs.longitude)&directionsmode=driving"
             if let url = URL(string: urlStr) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 return
@@ -516,8 +614,9 @@ enum InstalledMapNavigator {
             break
         }
 
-        // Apple 地图官方原生 MKMapItem 打开
-        let placemark = MKPlacemark(coordinate: coordinate)
+        // Apple 地图官方原生 MKMapItem 在中国大陆接收 WGS-84 并自动加偏展示，先逆解回 WGS-84 防止双重偏移
+        let appleCoord = ChinaCoordinateTransform.gcj02ToWgs84(coordinate)
+        let placemark = MKPlacemark(coordinate: appleCoord)
         let item = MKMapItem(placemark: placemark)
         item.name = destinationName
         item.openInMaps(launchOptions: [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeWalking])

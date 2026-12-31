@@ -940,6 +940,7 @@ struct VehicleLocationFullMapView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Map(position: $cameraPosition, interactionModes: .all) {
+                UserAnnotation()
                 if let vc = vehicleCoordinate {
                     Annotation(appState.selectedVehicle?.name ?? "车辆位置", coordinate: vc) {
                         VStack(spacing: 2) {
@@ -956,17 +957,6 @@ struct VehicleLocationFullMapView: View {
                                 .padding(.vertical, 2)
                                 .background(.ultraThinMaterial, in: Capsule())
                         }
-                    }
-                }
-                if let mc = locHelper.coordinate {
-                    Annotation("我的位置", coordinate: mc) {
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(8)
-                            .background(Color.green, in: Circle())
-                            .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                            .shadow(color: .black.opacity(0.25), radius: 4, y: 2)
                     }
                 }
             }
@@ -1200,8 +1190,10 @@ private final class FullMapLocationHelper: NSObject, ObservableObject, CLLocatio
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        // 将手机 GPS 的 WGS-84 坐标精准转换为中国底图 GCJ-02 坐标，对齐极核车机 GCJ-02 定位与距离计算
+        let gcjCoord = ChinaCoordinateTransform.wgs84ToGcj02(loc.coordinate)
         Task { @MainActor in
-            self.coordinate = loc.coordinate
+            self.coordinate = gcjCoord
         }
     }
 

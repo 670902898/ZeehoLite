@@ -224,11 +224,10 @@ enum Vehicle3DAssetManager {
           disable-zoom
           auto-rotate
           auto-rotate-delay="1800"
-          rotation-per-second="14deg"
+          rotation-per-second="10deg"
           interaction-prompt="none"
-          shadow-intensity="0.85"
-          shadow-softness="0.9"
-          exposure="1.08"
+          shadow-intensity="0.28"
+          exposure="1.06"
           camera-orbit="-32deg 78deg 105%"
           min-camera-orbit="auto 55deg auto"
           max-camera-orbit="auto 92deg auto">
@@ -238,6 +237,11 @@ enum Vehicle3DAssetManager {
         function post(msg){
           try{ window.webkit.messageHandlers.\(messageHandlerName).postMessage(msg); }catch(e){}
         }
+        window.setVehicleSpinActive = function(active){
+          if(!mv) return;
+          if(active){ mv.setAttribute('auto-rotate', ''); }
+          else { mv.removeAttribute('auto-rotate'); }
+        };
         window.applyVehiclePaint = function(hex, finish){
           if(!mv || !mv.model || !mv.model.materials) return;
           if(!hex || hex.length < 7) return;
@@ -374,11 +378,15 @@ private struct OfflineModelWebView: UIViewRepresentable {
     let modelRelPath: String
     let paintHex: String
     let finish: VehicleArtworkPreference.PaintFinish
+    let isSpinActive: Bool
     @Binding var isLoaded: Bool
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
         var parent: OfflineModelWebView
         var loadedModelPath: String = ""
+        var lastPaintHex: String = ""
+        var lastFinish: VehicleArtworkPreference.PaintFinish = .original
+        var lastSpinActive: Bool = true
         weak var webView: WKWebView?
 
         init(parent: OfflineModelWebView) {
@@ -414,6 +422,9 @@ private struct OfflineModelWebView: UIViewRepresentable {
         wv.scrollView.isScrollEnabled = false
         context.coordinator.webView = wv
         context.coordinator.loadedModelPath = modelRelPath
+        context.coordinator.lastPaintHex = paintHex
+        context.coordinator.lastFinish = finish
+        context.coordinator.lastSpinActive = isSpinActive
         if let url = URL(string: "zeeho-model://local/viewer-host.html") {
             wv.load(URLRequest(url: url))
         }
@@ -424,11 +435,24 @@ private struct OfflineModelWebView: UIViewRepresentable {
         context.coordinator.parent = self
         if context.coordinator.loadedModelPath != modelRelPath {
             context.coordinator.loadedModelPath = modelRelPath
+            context.coordinator.lastPaintHex = paintHex
+            context.coordinator.lastFinish = finish
+            context.coordinator.lastSpinActive = isSpinActive
             if let url = URL(string: "zeeho-model://local/viewer-host.html") {
                 webView.load(URLRequest(url: url))
             }
-        } else {
+            return
+        }
+        // 仅在车漆颜色或质感真正变化时才注入 JS，杜绝父视图刷新时反复跨进程唤醒 WebContent 造成掉帧！
+        if context.coordinator.lastPaintHex != paintHex || context.coordinator.lastFinish != finish {
+            context.coordinator.lastPaintHex = paintHex
+            context.coordinator.lastFinish = finish
             let js = "window.applyVehiclePaint && window.applyVehiclePaint('\(paintHex)', '\(finish.rawValue)');"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+        if context.coordinator.lastSpinActive != isSpinActive {
+            context.coordinator.lastSpinActive = isSpinActive
+            let js = "window.setVehicleSpinActive && window.setVehicleSpinActive(\(isSpinActive ? "true" : "false"));"
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
@@ -443,6 +467,7 @@ private struct OfflineModelWebView: UIViewRepresentable {
 struct VehicleHeroStageView: View {
     let vehicle: Vehicle
     let preference: VehicleArtworkPreference
+    var isSpinActive: Bool = true
 
     @State private var stagedRootURL: URL?
     @State private var stagedRelPath: String?
@@ -463,6 +488,7 @@ struct VehicleHeroStageView: View {
                     modelRelPath: rel,
                     paintHex: preference.paintHex,
                     finish: preference.paintFinish,
+                    isSpinActive: isSpinActive,
                     isLoaded: $is3DLoaded
                 )
                 .opacity(is3DLoaded ? 1.0 : 0.01)

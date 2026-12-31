@@ -8,7 +8,7 @@ struct BmsHubAndDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 if bmsManager.isConnected, let r = bmsManager.reading {
                     zlinkBmsHeroCard(r)
                     zlinkCurrentPowerEtaRow(r)
@@ -470,7 +470,7 @@ struct BatteryParametersAndLedgerView: View {
         let vin = appState.selectedVehicle?.vinNo ?? ""
 
         ScrollView {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 // 1. 额定能量 kWh 主卡
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .firstTextBaseline) {
@@ -531,7 +531,7 @@ struct BatteryParametersAndLedgerView: View {
                                 .font(.caption)
                                 .foregroundStyle(Color.secondary)
                             Spacer()
-                            Text("\(est.learningProgressPct)%（累计实测放电 \(String(format: "%.1f", est.totalLearnedSocDrop))% / 60%）")
+                            Text("\(est.learningProgressPct)%（累计实测放电 \(String(format: "%.1f", est.totalLearnedSocDrop))% / 40%）")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
                         }
@@ -546,7 +546,7 @@ struct BatteryParametersAndLedgerView: View {
                         miniInfo("学习段数", "\(est.segmentCount) 段")
                     }
 
-                    Text("注：主页面与灵动岛/桌面小组件严格共享同一续航来源并预留 5% 护池底电。")
+                    Text("注：主页面与灵动岛/桌面小组件严格共享同一续航来源并预留 5% 护池底电；单段骑行满 1.2 km 且掉电 ≥1.5% 即自动推进学习并动态修正续航。")
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
                 }

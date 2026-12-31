@@ -375,7 +375,7 @@ final class ExternalBmsManager: NSObject, ObservableObject {
     @Published private(set) var connectedDeviceName: String?
     @Published private(set) var reading: ExternalBmsLiveReading?
     @Published private(set) var rxFrameCount = 0
-    @Published private(set) var txFrameCount = 0
+    private(set) var txFrameCount = 0
 
     /// 收到有效 BMS 规格（串数 + 总容量）时的自动持久化回调
     var onValidProfileReceived: ((ExternalBmsLiveReading) -> Void)?
@@ -605,7 +605,7 @@ final class ExternalBmsManager: NSObject, ObservableObject {
                 self.txFrameCount += 1
                 tickIndex += 1
 
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
                 guard !Task.isCancelled else { break }
                 if self.rxFrameCount == 0 {
                     noReplyTicks += 1

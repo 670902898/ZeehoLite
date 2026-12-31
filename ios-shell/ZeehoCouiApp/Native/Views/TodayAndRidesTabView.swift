@@ -86,7 +86,7 @@ struct TodayAndRidesTabView: View {
         }
         var a = 0, b = 0, c = 0, est = false
         for t in tracks {
-            let k = RideKinematicsAndSocEngine.analyzeTrack(t)
+            let k = RideKinematicsAndSocEngine.cachedAnalyzeTrack(t)
             a += k.accelCount
             b += k.brakeCount
             c += k.bendCount
@@ -106,7 +106,7 @@ struct TodayAndRidesTabView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 headerAndScopeBar
                 summaryHeroCard
                 kinematicsSummaryCard
@@ -443,7 +443,7 @@ private struct RideTrackRowCard: View {
     let tireFactor: Double
 
     var body: some View {
-        let kin = RideKinematicsAndSocEngine.analyzeTrack(track)
+        let kin = RideKinematicsAndSocEngine.cachedAnalyzeTrack(track)
         let scaledKm = track.mileageKm * tireFactor
         let scaledMax = track.maxSpeedKph.map { $0 * tireFactor }
 
@@ -451,6 +451,7 @@ private struct RideTrackRowCard: View {
             MiniTrajectoryPreview(points: track.points)
                 .frame(width: 68, height: 68)
                 .background(Color.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .drawingGroup()
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -545,7 +546,7 @@ struct RideTrackDetailView: View {
         let scaledKm = track.mileageKm * factor
         let scaledMax = (track.maxSpeedKph ?? track.points.map(\.speedKph).max() ?? 0) * factor
         let scaledAvg = (track.avgSpeedKph ?? (track.durationMinutes > 0 ? scaledKm / (Double(track.durationMinutes) / 60.0) : 0)) * factor
-        let kin = RideKinematicsAndSocEngine.analyzeTrack(track)
+        let kin = RideKinematicsAndSocEngine.cachedAnalyzeTrack(track)
 
         let vin = appState.selectedVehicle?.vinNo ?? ""
         let ledger = batteryStore.records(for: vin, accountId: appState.activeAccount?.id ?? "", ownerAccountId: appState.selectedVehicle?.ownerAccountId ?? "")

@@ -5,8 +5,6 @@ import SwiftUI
 /// Tab 0：车辆主页（3D/2D 展台、BMS/软件估算续航、4G 远控、投屏导航 + 蓝牙仪表快捷栏、仅已安装地图导航寻车）
 struct HomeTabView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @ObservedObject private var bmsManager = ExternalBmsManager.shared
-    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
     @Binding var path: [NativeRoute]
 
     @State private var pendingControlAction: ZeehoCloudClient.RemoteControlAction?
@@ -23,7 +21,7 @@ struct HomeTabView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 topHeaderBar
 
                 if let err = appState.errorBanner {
@@ -42,11 +40,9 @@ struct HomeTabView: View {
                 if let vehicle = appState.selectedVehicle {
                     heroVehicleCard(vehicle)
 
-                    if (bmsManager.isConnected && bmsManager.reading?.isCharging == true) || vehicle.isCharging {
-                        liveChargingBanner(vehicle)
-                    }
+                    HomeLiveChargingBannerView(vehicle: vehicle, path: $path)
 
-                    externalBmsCard(vehicle)
+                    HomeExternalBmsCardView(path: $path)
 
                     if let tire = appState.tireStatus, tire.hasAnyValue {
                         tirePressureStrip(tire)
@@ -172,274 +168,24 @@ struct HomeTabView: View {
             .background(.ultraThinMaterial, in: Circle())
     }
 
-    // MARK: - 核心车况与 3D 展台大卡
+    // MARK: - 核心车况与 3D 展台大卡（将 BMS 高频指标拆到独立子视图，确保 3D 展台与地图零重绘）
 
     private func heroVehicleCard(_ vehicle: Vehicle) -> some View {
-        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
-        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
-        let soc = appState.displaySocPercent
-        let rangeKm = appState.displayRangeKm
-        let prefs = appState.currentBatteryPrefs
-        let est = appState.currentRangeEstimate
+        VStack(spacing: 14) {
+            HomeHeroStatusPillsView(vehicle: vehicle)
 
-        return VStack(spacing: 14) {
-            // 状态胶囊条
-            HStack(spacing: 8) {
-                statusPill(
-                    vehicle.isOnline ? "在线" : "离线",
-                    tint: vehicle.isOnline ? .green : .secondary
-                )
-                statusPill(
-                    isCharging ? "充电中" : "未充电",
-                    tint: isCharging ? .green : .secondary
-                )
-                Spacer()
-                if let seatClosed = vehicle.isSeatClosed {
-                    statusPill(
-                        seatClosed ? "坐垫已锁" : "坐垫已开",
-                        tint: seatClosed ? .secondary : .orange
-                    )
-                }
-                statusPill(
-                    vehicle.isLocked ? "已关锁" : "已开锁",
-                    tint: vehicle.isLocked ? .blue : .orange
-                )
-            }
-
-            // 3D 离线车模 / 2D 立绘展台
+            // 3D 离线车模 / 2D 立绘展台（切离首页或进入二级页时自动暂停 WebGL 旋转，彻底释放 GPU 帧预算）
             VehicleHeroStageView(
                 vehicle: vehicle,
-                preference: appState.artworkPreference(for: vehicle.vinNo)
+                preference: appState.artworkPreference(for: vehicle.vinNo),
+                isSpinActive: appState.activeTabIndex == 0 && path.isEmpty
             )
             .frame(height: 205)
 
-            // 电量与软件估算续航双主指标
-            HStack(alignment: .lastTextBaseline) {
-                Button {
-                    path.append(bmsManager.isConnected ? .bmsDetail : .batteryParameters)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 4) {
-                            Text("电量")
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                            if liveBms != nil {
-                                Text("BMS 实时")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.green.opacity(0.18), in: Capsule())
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text("\(soc)")
-                                .font(.system(size: 42, weight: .bold, design: .rounded))
-                                .foregroundStyle(soc <= 15 ? Color.red : Color.accentColor)
-                            Text("%")
-                                .font(.headline)
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Menu {
-                    ForEach(RangeDisplayMode.allCases) { mode in
-                        Button {
-                            var updated = prefs
-                            updated.rangeMode = mode
-                            batteryStore.savePreferences(updated, for: vehicle.vinNo, currentEstimate: est)
-                            appState.recomputeDerivedMetrics()
-                            appState.synchronizeWidgetsAndLiveActivity()
-                        } label: {
-                            HStack {
-                                Text(mode.label)
-                                if prefs.rangeMode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        path.append(.batteryParameters)
-                    } label: {
-                        Label("电池参数与续航校准进度 (\(est.learningProgressPct)%)", systemImage: "gauge.with.dots.needle.67percent")
-                    }
-                } label: {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        HStack(spacing: 4) {
-                            Text(prefs.rangeMode.label)
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Color.secondary)
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text(String(format: "%.1f", rangeKm))
-                                .font(.system(size: 42, weight: .bold, design: .rounded))
-                                .foregroundStyle(Color.primary)
-                            Text("km")
-                                .font(.headline)
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                }
-            }
-
-            // 电量进度条 + 总里程/学习进度小字
-            VStack(spacing: 6) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.16))
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: isCharging ? [.green, .mint] : [.blue, .cyan],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: max(8, geo.size.width * CGFloat(min(100, max(0, soc))) / 100.0))
-                    }
-                }
-                .frame(height: 7)
-
-                HStack {
-                    Text(String(format: "总里程 %.1f km", vehicle.totalMileageKm * appState.rearTireSpec.factor))
-                        .font(.caption2)
-                        .foregroundStyle(Color.secondary)
-                    Spacer()
-                    if prefs.rangeMode == .estimated {
-                        Text("自学习校准 \(est.learningProgressPct)% · 预留 5% 底电")
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
-                    } else {
-                        Text("VIN …\(vehicle.vinSuffix)")
-                            .font(.caption2)
-                            .foregroundStyle(Color.secondary)
-                    }
-                }
-            }
+            HomeHeroMetricsFooterView(vehicle: vehicle, path: $path)
         }
         .padding(18)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-    }
-
-    private func statusPill(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(tint == .secondary ? Color.secondary : tint)
-    }
-
-    // MARK: - Z-Link 实时充电横幅
-
-    private func liveChargingBanner(_ vehicle: Vehicle) -> some View {
-        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
-        let v = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle.voltage
-        let a = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle.current
-        let w = liveBms.map { Double(abs($0.powerW)) } ?? appState.batteryStatus?.powerW.map(abs) ?? vehicle.powerW.map(abs)
-        let eta = appState.currentChargeEta
-
-        return Button {
-            path.append(.batteryParameters)
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: "bolt.batteryblock.fill")
-                    .font(.title2)
-                    .foregroundStyle(.green)
-                    .frame(width: 44, height: 44)
-                    .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text("正在充电")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.green)
-                        if let eta {
-                            Text("约 \(eta.formattedRemaining) 充满（\(eta.formattedFinishClock)）")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.primary)
-                        }
-                    }
-                    HStack(spacing: 12) {
-                        if let w { Text(String(format: "%.0f W", w)) }
-                        if let v { Text(String(format: "%.1f V", v)) }
-                        if let a { Text(String(format: "%.1f A", abs(a))) }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-            }
-            .padding(14)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - 蓝牙 BMS 实时摘要卡片（点击进入 1:1 Z-Link 20S 单体详情）
-
-    private func externalBmsCard(_ vehicle: Vehicle) -> some View {
-        Button {
-            path.append(.bmsDetail)
-        } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(bmsManager.isConnected ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 8, height: 8)
-                        Text(bmsManager.connectedDeviceName ?? bmsManager.rememberedDevice?.name ?? "蓝牙电池 BMS")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.primary)
-                    }
-                    Spacer()
-                    Text(bmsManager.isConnected ? "查看 20S 单体详情" : "点击连接保护板")
-                        .font(.caption)
-                        .foregroundStyle(bmsManager.isConnected ? Color.green : Color.accentColor)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(Color.secondary)
-                }
-
-                if bmsManager.isConnected, let r = bmsManager.reading {
-                    HStack(spacing: 0) {
-                        miniMetric("总压", String(format: "%.2f V", r.voltageV))
-                        miniMetric("电流", String(format: "%.2f A", r.currentA))
-                        miniMetric("功率", "\(r.powerW) W")
-                        miniMetric("压差", "\(r.cellDeltaMv ?? 0) mV")
-                        miniMetric("温度", r.maxTempC.map { String(format: "%.0f°C", $0) } ?? "--")
-                    }
-                } else {
-                    Text("连接蚂蚁/极空/嘉佰达蓝牙保护板后，自动展示实时 20S 单体压差并覆盖持久化电池容量设置。")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            .padding(16)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func miniMetric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption2).foregroundStyle(Color.secondary)
-            Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func tirePressureStrip(_ tire: TireStatus) -> some View {
@@ -458,7 +204,7 @@ struct HomeTabView: View {
         let factor = appState.rearTireSpec.factor
         let todayKm = appState.rideSummary.todayMileageKm * factor
         let todayMin = appState.rideSummary.todayMinutes
-        let recCount = batteryStore.records(for: vehicle.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: vehicle.ownerAccountId).count
+        let recCount = BatteryAndRangeStore.shared.records(for: vehicle.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: vehicle.ownerAccountId).count
 
         return HStack(spacing: 10) {
             Button {
@@ -708,13 +454,10 @@ struct HomeTabView: View {
             if activeCoord != nil {
                 ZStack(alignment: .bottomTrailing) {
                     Map(position: $mapCameraPosition, interactionModes: []) {
+                        UserAnnotation()
                         if let vc = vCoord {
                             Marker(vehicle.name, systemImage: "scooter", coordinate: vc)
                                 .tint(.blue)
-                        }
-                        if let mc = mCoord {
-                            Marker("我的位置", systemImage: "person.fill", coordinate: mc)
-                                .tint(.green)
                         }
                     }
                     .frame(height: 185)
@@ -830,10 +573,287 @@ private final class SingleShotLocationHelper: NSObject, ObservableObject, CLLoca
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
+        // 将手机 GPS 的 WGS-84 坐标精准转换为中国底图 GCJ-02 坐标，与极核车辆位置同坐标系零偏移
+        let gcjCoord = ChinaCoordinateTransform.wgs84ToGcj02(loc.coordinate)
         Task { @MainActor in
-            self.coordinate = loc.coordinate
+            self.coordinate = gcjCoord
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+}
+
+// MARK: - 独立 BMS 隔离刷新子视图（杜绝每 2.2 秒蓝牙保护板收包触发整个首页 3D 展台与地图重绘！）
+
+private struct HomeHeroStatusPillsView: View {
+    let vehicle: Vehicle
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+
+    var body: some View {
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
+
+        HStack(spacing: 8) {
+            pill(vehicle.isOnline ? "在线" : "离线", tint: vehicle.isOnline ? .green : .secondary)
+            pill(isCharging ? "充电中" : "未充电", tint: isCharging ? .green : .secondary)
+            Spacer()
+            if let seatClosed = vehicle.isSeatClosed {
+                pill(seatClosed ? "坐垫已锁" : "坐垫已开", tint: seatClosed ? .secondary : .orange)
+            }
+            pill(vehicle.isLocked ? "已关锁" : "已开锁", tint: vehicle.isLocked ? .blue : .orange)
+        }
+    }
+
+    private func pill(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint == .secondary ? Color.secondary : tint)
+    }
+}
+
+private struct HomeHeroMetricsFooterView: View {
+    let vehicle: Vehicle
+    @Binding var path: [NativeRoute]
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
+
+    var body: some View {
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
+        let soc = appState.displaySocPercent
+        let rangeKm = appState.displayRangeKm
+        let prefs = appState.currentBatteryPrefs
+        let est = appState.currentRangeEstimate
+
+        VStack(spacing: 12) {
+            HStack(alignment: .lastTextBaseline) {
+                Button {
+                    path.append(bmsManager.isConnected ? .bmsDetail : .batteryParameters)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text("电量")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            if liveBms != nil {
+                                Text("BMS 实时")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.18), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(soc)")
+                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .foregroundStyle(soc <= 15 ? Color.red : Color.accentColor)
+                            Text("%")
+                                .font(.headline)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Menu {
+                    ForEach(RangeDisplayMode.allCases) { mode in
+                        Button {
+                            var updated = prefs
+                            updated.rangeMode = mode
+                            batteryStore.savePreferences(updated, for: vehicle.vinNo, currentEstimate: est)
+                            appState.recomputeDerivedMetrics()
+                            appState.synchronizeWidgetsAndLiveActivity()
+                        } label: {
+                            HStack {
+                                Text(mode.label)
+                                if prefs.rangeMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        path.append(.batteryParameters)
+                    } label: {
+                        Label("电池参数与续航校准进度 (\(est.learningProgressPct)%)", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                } label: {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text(prefs.rangeMode.label)
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(String(format: "%.1f", rangeKm))
+                                .font(.system(size: 42, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.primary)
+                            Text("km")
+                                .font(.headline)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+            }
+
+            VStack(spacing: 6) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.16))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: isCharging ? [.green, .mint] : [.blue, .cyan],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(8, geo.size.width * CGFloat(min(100, max(0, soc))) / 100.0))
+                    }
+                }
+                .frame(height: 7)
+
+                HStack {
+                    Text(String(format: "总里程 %.1f km", vehicle.totalMileageKm * appState.rearTireSpec.factor))
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    if prefs.rangeMode == .estimated {
+                        Text("自学习校准 \(est.learningProgressPct)% · 预留 5% 底电")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    } else {
+                        Text("VIN …\(vehicle.vinSuffix)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct HomeLiveChargingBannerView: View {
+    let vehicle: Vehicle
+    @Binding var path: [NativeRoute]
+    @EnvironmentObject private var appState: NativeAppState
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+
+    var body: some View {
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle.isCharging
+        if isCharging {
+            let v = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle.voltage
+            let a = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle.current
+            let w = liveBms.map { Double(abs($0.powerW)) } ?? appState.batteryStatus?.powerW.map(abs) ?? vehicle.powerW.map(abs)
+            let eta = appState.currentChargeEta
+
+            Button {
+                path.append(.batteryParameters)
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "bolt.batteryblock.fill")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                        .frame(width: 44, height: 44)
+                        .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("正在充电")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.green)
+                            if let eta {
+                                Text("约 \(eta.formattedRemaining) 充满（\(eta.formattedFinishClock)）")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.primary)
+                            }
+                        }
+                        HStack(spacing: 12) {
+                            if let w { Text(String(format: "%.0f W", w)) }
+                            if let v { Text(String(format: "%.1f V", v)) }
+                            if let a { Text(String(format: "%.1f A", abs(a))) }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(14)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct HomeExternalBmsCardView: View {
+    @Binding var path: [NativeRoute]
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+
+    var body: some View {
+        Button {
+            path.append(.bmsDetail)
+        } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(bmsManager.isConnected ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 8, height: 8)
+                        Text(bmsManager.connectedDeviceName ?? bmsManager.rememberedDevice?.name ?? "蓝牙电池 BMS")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.primary)
+                    }
+                    Spacer()
+                    Text(bmsManager.isConnected ? "查看 20S 单体详情" : "点击连接保护板")
+                        .font(.caption)
+                        .foregroundStyle(bmsManager.isConnected ? Color.green : Color.accentColor)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                }
+
+                if bmsManager.isConnected, let r = bmsManager.reading {
+                    HStack(spacing: 0) {
+                        miniMetric("总压", String(format: "%.2f V", r.voltageV))
+                        miniMetric("电流", String(format: "%.2f A", r.currentA))
+                        miniMetric("功率", "\(r.powerW) W")
+                        miniMetric("压差", "\(r.cellDeltaMv ?? 0) mV")
+                        miniMetric("温度", r.maxTempC.map { String(format: "%.0f°C", $0) } ?? "--")
+                    }
+                } else {
+                    Text("连接蚂蚁/极空/嘉佰达蓝牙保护板后，自动展示实时 20S 单体压差并覆盖持久化电池容量设置。")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func miniMetric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption2).foregroundStyle(Color.secondary)
+            Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }

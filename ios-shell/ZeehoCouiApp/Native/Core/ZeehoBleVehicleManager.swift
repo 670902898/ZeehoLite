@@ -699,10 +699,11 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         var ble2PairedOk = !needDualBle
         if needDualBle {
             disconnect()
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            // 留足 1.8s 让 iOS CoreBluetooth SMP 栈从 BLE1 系统配对弹窗完全收敛、释放连接槽，避免静默拒绝第二路系统配对请求
             pairingProgress.currentStep = 4
-            pairingProgress.stepTitle = "步骤 4/6 · 配对第二路 BLE2 (ZEEHOK2)"
-            pairingProgress.detailText = "正在扫描并连接仪表蓝牙 ZEEHOK2（含 MAC 与系统已连列表），若弹出第二次「蓝牙配对请求」请继续点击【配对】！"
+            pairingProgress.stepTitle = "步骤 4/6 · 准备唤醒第二路 BLE2 (ZEEHOK2)"
+            pairingProgress.detailText = "BLE1 已完成，正在释放蓝牙通道并重新扫描仪表蓝牙 ZEEHOK2，请保持仪表屏幕常亮…"
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
 
             let (_, freshBle2) = await collectDualRolePeripherals(
                 vin: activeVehicle.vinNo,
@@ -710,7 +711,8 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
                 ble2Mac: ble2Mac,
                 scanSeconds: 5.0
             )
-            let mergedBle2 = dedupePeripherals(ble2List + freshBle2).filter { $0.identifier != ble1Peripheral.identifier }
+            // 优先使用刚刚全新扫描到的外设句柄（freshBle2），避免复用步骤 1 缓存的陈旧外设对象
+            let mergedBle2 = dedupePeripherals(freshBle2 + ble2List).filter { $0.identifier != ble1Peripheral.identifier }
 
             if mergedBle2.isEmpty {
                 pairingProgress.ble2Summary = "未扫到 ZEEHOK2（请确认仪表已亮屏且在车旁，也可在下方手动扫描选择仪表蓝牙）"
@@ -718,6 +720,10 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             } else {
                 for cand2 in mergedBle2.prefix(3) {
                     let cname2 = cand2.name ?? "ZEEHOK2"
+                    pairingProgress.detailText = "正在连接第二路 \(cname2) 并唤醒 iOS 第二次「蓝牙配对请求」弹窗，请在弹窗点击【配对】…"
+                    stopScan()
+                    disconnect()
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                     if !(await connectAndDiscoverAsync(peripheral: cand2)) {
                         disconnect()
                         continue
@@ -742,28 +748,35 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
                         }
                     }
 
+                    // 顺序读写/订阅 0x1812 唤醒系统配对窗；若首次因刚切通道 SMP 繁忙或未刷出 1812 而失败，则干净重连再唤醒一次（对齐手动单独配对路径）
                     var (b2HidOk, b2HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
-                    if !b2HidOk && b2HidDetail.hasPrefix("no_hid_1812") {
+                    if !b2HidOk {
+                        DiagnosticsStore.log("BLE3", "BLE2(\(cname2)) 首次系统配对未完成(\(b2HidDetail))，1.8s 后干净重连重试唤醒…", level: .warn)
                         if !b2SentHid, b2Auth, controlWriteChar != nil {
                             let hidPayload = BikeFrameCodec.encodeVarintField(number: 1, value: 2)
                             _ = await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.switchHID, payload: hidPayload, expectedAck: BikeFrameCodec.Cmd.switchHIDAck, timeoutSec: 3.0)
                         }
                         disconnect()
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
                         if await connectAndDiscoverAsync(peripheral: cand2) {
                             (b2HidOk, b2HidDetail) = await triggerSystemHidBondingAsync(timeoutSec: 20.0)
-                            if controlWriteChar != nil {
+                            if b2HidOk, controlWriteChar != nil {
                                 b2Auth = await performChallengeAuthAsync(encryptHex: encryptHex, aesKey: aesKey)
+                                if b2Auth && !b2Bind {
+                                    b2Bind = (await sendAndWaitFrameAsync(command: BikeFrameCodec.Cmd.bindKey, payload: bindPayload, expectedAck: BikeFrameCodec.Cmd.bindKeyAck, timeoutSec: 5.0)) != nil
+                                }
                             }
                         }
                     }
                     if b2Auth {
                         b2Query = await queryPairStatus0x7FAsync(role: 2)
                     }
-                    ble2PairedOk = b2Bind || b2HidOk
+                    ble2PairedOk = b2HidOk || b2Bind
                     pairingProgress.ble2Summary = "\(cname2) · \(controlWriteChar != nil ? "0x77\(b2Bind ? "✓" : "×") · " : "纯HID · ")系统HID\(b2HidOk ? "✓" : "(\(b2HidDetail))")\(b2Query == "skip" ? "" : " · 0x7F:\(b2Query)")"
                     DiagnosticsStore.log("BLE3", "BLE2 完成：\(pairingProgress.ble2Summary)", level: b2HidOk ? .ok : .warn)
-                    break
+                    if b2HidOk {
+                        break
+                    }
                 }
             }
         }
