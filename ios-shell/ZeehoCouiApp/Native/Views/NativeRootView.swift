@@ -16,6 +16,7 @@ enum NativeRoute: Hashable {
     case carPlayHost
     case bluetoothGauge
     case inductiveUnlock3
+    case rideDay(String)
     case rideMonthAll
     case rideDetail(String)
     case customModes
@@ -32,16 +33,12 @@ enum NativeRoute: Hashable {
 
 /// 纯 SwiftUI 根视图：
 /// - 主页面使用 iOS 26/27 官方原生 `TabView` + `.tabBarMinimizeBehavior(.onScrollDown)`（上滑自动收起为原生液态玻璃底栏）；
-/// - 进入任何二级菜单时，仅通过原生 `.toolbar(.hidden, for: .tabBar)` 隐藏底部栏，不叠加任何悬浮圆球按钮，彻底保证 120Hz 推页流畅度；
-/// - 仅在根部注入 `NativeAppState`，蓝牙/BMS/电池台账改为由对应页面局部订阅，杜绝高频蓝牙刷新触发整棵导航树重绘掉帧。
+/// - 四个 Tab 拆分为独立拥有本地 `@State path` 的宿主子视图，任意页面推页/退页绝不触发其余三个 Tab 重绘；
+/// - Toast 与小组件确认弹窗拆至独立轻量子视图，彻底杜绝全局状态更新阻塞 120Hz 转场动画。
 struct NativeRootView: View {
     @StateObject private var appState = NativeAppState.shared
     @Environment(\.scenePhase) private var scenePhase
-
-    @State private var tab0Path: [NativeRoute] = []
-    @State private var tab1Path: [NativeRoute] = []
-    @State private var tab2Path: [NativeRoute] = []
-    @State private var tab3Path: [NativeRoute] = []
+    @State private var selectedTab: Int = 0
 
     var body: some View {
         ZStack {
@@ -55,22 +52,8 @@ struct NativeRootView: View {
                 nativeTabsContainer
             }
 
-            // 顶部浮动轻提示 Toast
-            if let toast = appState.toastMessage {
-                VStack {
-                    Text(toast)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Color.primary)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.regularMaterial, in: Capsule())
-                        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
-                        .padding(.top, 12)
-                    Spacer()
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .animation(.spring(duration: 0.28), value: appState.toastMessage)
-            }
+            NativeRootToastOverlay()
+            NativeWidgetConfirmAlertHost()
         }
         .environmentObject(appState)
         .preferredColorScheme(appState.appearanceMode.colorScheme)
@@ -86,34 +69,6 @@ struct NativeRootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             appState.onScenePhaseChanged(newPhase)
         }
-        .alert("确认执行桌面小组件控车指令？", isPresented: Binding(
-            get: { appState.pendingWidgetCommand != nil },
-            set: { if !$0 { appState.pendingWidgetCommand = nil } }
-        )) {
-            Button("取消", role: .cancel) {
-                appState.pendingWidgetCommand = nil
-            }
-            Button("确认执行") {
-                guard let cmd = appState.pendingWidgetCommand else { return }
-                appState.pendingWidgetCommand = nil
-                Task {
-                    switch cmd {
-                    case "seat": await appState.executeRemoteControl(.openSeat)
-                    case "loud": await appState.executeRemoteControl(.findHorn)
-                    default: await appState.executeRemoteControl(.findFlash)
-                    }
-                }
-            }
-        } message: {
-            let label: String = {
-                switch appState.pendingWidgetCommand {
-                case "seat": return "打开当前车辆坐垫锁"
-                case "loud": return "触发鸣笛闪灯寻车"
-                default: return "触发闪灯寻车"
-                }
-            }()
-            Text("即将对 \(appState.selectedVehicle?.name ?? "当前车辆") 执行：\(label)。")
-        }
     }
 
     // MARK: - 原生 iOS 26/27 Liquid Glass TabView（带旧版系统安全回退）
@@ -122,18 +77,18 @@ struct NativeRootView: View {
     private var nativeTabsContainer: some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            TabView(selection: $appState.activeTabIndex) {
+            TabView(selection: $selectedTab) {
                 Tab("车辆", systemImage: "car.fill", value: 0) {
-                    tab0NavigationStack
+                    HomeTabStackHost(isTabActive: selectedTab == 0)
                 }
-                Tab("今日行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill", value: 1) {
-                    tab1NavigationStack
+                Tab("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill", value: 1) {
+                    RidesTabStackHost()
                 }
                 Tab("参数", systemImage: "square.grid.2x2.fill", value: 2) {
-                    tab2NavigationStack
+                    ParametersTabStackHost()
                 }
                 Tab("设置", systemImage: "gearshape.fill", value: 3) {
-                    tab3NavigationStack
+                    SettingsTabStackHost()
                 }
             }
             .tabBarMinimizeBehavior(.onScrollDown)
@@ -147,78 +102,165 @@ struct NativeRootView: View {
     }
 
     private var legacyTabView: some View {
-        TabView(selection: $appState.activeTabIndex) {
-            tab0NavigationStack
+        TabView(selection: $selectedTab) {
+            HomeTabStackHost(isTabActive: selectedTab == 0)
                 .tabItem { Label("车辆", systemImage: "car.fill") }
                 .tag(0)
 
-            tab1NavigationStack
-                .tabItem { Label("今日行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill") }
+            RidesTabStackHost()
+                .tabItem { Label("行程", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill") }
                 .tag(1)
 
-            tab2NavigationStack
+            ParametersTabStackHost()
                 .tabItem { Label("参数", systemImage: "square.grid.2x2.fill") }
                 .tag(2)
 
-            tab3NavigationStack
+            SettingsTabStackHost()
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
                 .tag(3)
         }
         .tint(.blue)
     }
+}
 
-    private var tab0NavigationStack: some View {
-        NavigationStack(path: $tab0Path) {
-            HomeTabView(path: $tab0Path)
+// MARK: - 独立隔离的四 Tab NavigationStack 宿主（各 Tab 独立持有 @State path，推页零波及兄弟 Tab）
+
+private struct HomeTabStackHost: View {
+    let isTabActive: Bool
+    @State private var path: [NativeRoute] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            HomeTabView(path: $path, isTabActive: isTabActive)
                 .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
-                    destinationView(for: route, path: $tab0Path)
+                    NativeRouteDestinationView(route: route, path: $path)
                         .toolbar(.hidden, for: .tabBar)
                         .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
+}
 
-    private var tab1NavigationStack: some View {
-        NavigationStack(path: $tab1Path) {
-            TodayAndRidesTabView(path: $tab1Path, initialShowAllMonth: false)
+private struct RidesTabStackHost: View {
+    @State private var path: [NativeRoute] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            RidesHistoryTabView(path: $path, embeddedInTab: true)
                 .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
-                    destinationView(for: route, path: $tab1Path)
+                    NativeRouteDestinationView(route: route, path: $path)
                         .toolbar(.hidden, for: .tabBar)
                         .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
+}
 
-    private var tab2NavigationStack: some View {
-        NavigationStack(path: $tab2Path) {
-            ParametersTabView(path: $tab2Path)
+private struct ParametersTabStackHost: View {
+    @State private var path: [NativeRoute] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ParametersTabView(path: $path)
                 .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
-                    destinationView(for: route, path: $tab2Path)
+                    NativeRouteDestinationView(route: route, path: $path)
                         .toolbar(.hidden, for: .tabBar)
                         .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
+}
 
-    private var tab3NavigationStack: some View {
-        NavigationStack(path: $tab3Path) {
-            SettingsTabView(path: $tab3Path)
+private struct SettingsTabStackHost: View {
+    @State private var path: [NativeRoute] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            SettingsTabView(path: $path)
                 .toolbar(.visible, for: .tabBar)
                 .navigationDestination(for: NativeRoute.self) { route in
-                    destinationView(for: route, path: $tab3Path)
+                    NativeRouteDestinationView(route: route, path: $path)
                         .toolbar(.hidden, for: .tabBar)
                         .background(SubpageTabBarTransitionAnchor())
                 }
         }
     }
+}
 
-    // MARK: - 路由分发（二级页面隐藏底部栏，不渲染悬浮圆球）
+// MARK: - 独立 Toast 与小组件确认弹窗（变更绝不触发 TabView 重建）
 
-    @ViewBuilder
-    private func destinationView(for route: NativeRoute, path: Binding<[NativeRoute]>) -> some View {
+private struct NativeRootToastOverlay: View {
+    @EnvironmentObject private var appState: NativeAppState
+
+    var body: some View {
+        if let toast = appState.toastMessage {
+            VStack {
+                Text(toast)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                    .padding(.top, 12)
+                Spacer()
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .animation(.spring(duration: 0.28), value: appState.toastMessage)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct NativeWidgetConfirmAlertHost: View {
+    @EnvironmentObject private var appState: NativeAppState
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .alert("确认执行桌面小组件控车指令？", isPresented: Binding(
+                get: { appState.pendingWidgetCommand != nil },
+                set: { if !$0 { appState.pendingWidgetCommand = nil } }
+            )) {
+                Button("取消", role: .cancel) {
+                    appState.pendingWidgetCommand = nil
+                }
+                Button("确认执行") {
+                    guard let cmd = appState.pendingWidgetCommand else { return }
+                    appState.pendingWidgetCommand = nil
+                    Task {
+                        switch cmd {
+                        case "seat": await appState.executeRemoteControl(.openSeat)
+                        case "loud": await appState.executeRemoteControl(.findHorn)
+                        default: await appState.executeRemoteControl(.findFlash)
+                        }
+                    }
+                }
+            } message: {
+                let label: String = {
+                    switch appState.pendingWidgetCommand {
+                    case "seat": return "打开当前车辆坐垫锁"
+                    case "loud": return "触发鸣笛闪灯寻车"
+                    default: return "触发闪灯寻车"
+                    }
+                }()
+                Text("即将对 \(appState.selectedVehicle?.name ?? "当前车辆") 执行：\(label)。")
+            }
+    }
+}
+
+// MARK: - 路由分发（二级页面隐藏底部栏，不渲染悬浮圆球）
+
+private struct NativeRouteDestinationView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    let route: NativeRoute
+    @Binding var path: [NativeRoute]
+
+    var body: some View {
         switch route {
         case .bigMap:
             VehicleLocationFullMapView()
@@ -246,8 +288,10 @@ struct NativeRootView: View {
             BluetoothTwinGaugeView()
         case .inductiveUnlock3:
             InductiveUnlock3WizardView()
+        case .rideDay(let dateDash):
+            RideDayDetailView(dateDash: dateDash, path: $path)
         case .rideMonthAll:
-            TodayAndRidesTabView(path: path, initialShowAllMonth: true)
+            RidesHistoryTabView(path: $path, embeddedInTab: false)
         case .rideDetail(let trackId):
             if let track = appState.monthRides.first(where: { $0.id == trackId }) {
                 RideTrackDetailView(track: track)
@@ -278,40 +322,38 @@ struct NativeRootView: View {
     }
 }
 
-/// 同步设置二级页 UIHostingController.hidesBottomBarWhenPushed = true，
-/// 使 UINavigationController 在点击返回或侧滑退栈时由原生过渡协调器平滑滑出底部导航栏，避免退栈结束后导航栏突兀飞入。
+/// 一次性将二级页 UIHostingController.hidesBottomBarWhenPushed 设为 true，
+/// 使 UINavigationController 在退栈时由原生过渡协调器平滑滑出底部导航栏；
+/// updateUIViewController 留空，绝不在动画或重绘期间重复遍历控制器树。
 private struct SubpageTabBarTransitionAnchor: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AnchorViewController {
         AnchorViewController()
     }
 
-    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {
-        uiViewController.syncHidesBottomBar()
-    }
+    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {}
 
     final class AnchorViewController: UIViewController {
+        private var didConfigure = false
+
         override func willMove(toParent parent: UIViewController?) {
             super.willMove(toParent: parent)
-            syncHidesBottomBar(candidateParent: parent)
+            configureOnce(candidateParent: parent)
         }
 
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            syncHidesBottomBar(candidateParent: parent)
+            configureOnce(candidateParent: parent)
         }
 
-        override func viewWillAppear(_ animated: Bool) {
-            super.viewWillAppear(animated)
-            syncHidesBottomBar()
-        }
-
-        func syncHidesBottomBar(candidateParent: UIViewController? = nil) {
+        private func configureOnce(candidateParent: UIViewController?) {
+            guard !didConfigure else { return }
             var cursor = candidateParent ?? parent
             while let vc = cursor {
                 if let nav = vc.navigationController, nav.viewControllers.first !== vc {
                     if !vc.hidesBottomBarWhenPushed {
                         vc.hidesBottomBarWhenPushed = true
                     }
+                    didConfigure = true
                     break
                 }
                 cursor = vc.parent

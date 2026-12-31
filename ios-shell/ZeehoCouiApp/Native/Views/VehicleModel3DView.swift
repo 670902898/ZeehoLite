@@ -387,6 +387,7 @@ private struct OfflineModelWebView: UIViewRepresentable {
         var lastPaintHex: String = ""
         var lastFinish: VehicleArtworkPreference.PaintFinish = .original
         var lastSpinActive: Bool = true
+        var pendingSpinWorkItem: DispatchWorkItem?
         weak var webView: WKWebView?
 
         init(parent: OfflineModelWebView) {
@@ -452,8 +453,15 @@ private struct OfflineModelWebView: UIViewRepresentable {
         }
         if context.coordinator.lastSpinActive != isSpinActive {
             context.coordinator.lastSpinActive = isSpinActive
-            let js = "window.setVehicleSpinActive && window.setVehicleSpinActive(\(isSpinActive ? "true" : "false"));"
-            webView.evaluateJavaScript(js, completionHandler: nil)
+            context.coordinator.pendingSpinWorkItem?.cancel()
+            let spinTarget = isSpinActive
+            let work = DispatchWorkItem { [weak webView] in
+                let js = "window.setVehicleSpinActive && window.setVehicleSpinActive(\(spinTarget ? "true" : "false"));"
+                webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
+            context.coordinator.pendingSpinWorkItem = work
+            // 延后 320ms 再同步 WebGL 旋转状态，彻底避免推页/退页 120Hz 动画首帧触发 WebContent 跨进程 IPC 抢占主线程！
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
         }
     }
 

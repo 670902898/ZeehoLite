@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 /// Tab 3：设置与车机互联总控页（聚合车机互联、电池 BMS/台账、仪表壁纸/主题/音效、胎压曲线、OTA、小组件灵动岛、每日签到任务、多账号与诊断日志）
 struct SettingsTabView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @ObservedObject private var bmsManager = ExternalBmsManager.shared
     @Binding var path: [NativeRoute]
 
     var body: some View {
@@ -51,13 +50,7 @@ struct SettingsTabView: View {
                 settingsNavRow("离屏地图投屏导航", subtitle: "锁屏后台持续推流 H.264 导航画面", icon: "map.fill", tint: .blue, route: .offscreenNavCast)
                 settingsNavRow("蓝牙孪生仪表", subtitle: "实时功率 · 极光 HUD · GPS 真实车速", icon: "gauge.with.dots.needle.67percent", tint: .purple, route: .bluetoothGauge)
                 settingsNavRow("感应解锁 3.0 双蓝牙向导", subtitle: "ZEEHOK1 + ZEEHOK2 系统级 HID 配对", icon: "wave.3.forward.circle.fill", tint: .green, route: .inductiveUnlock3)
-                settingsNavRow(
-                    "蓝牙电池 BMS",
-                    subtitle: bmsManager.isConnected ? "已连接 \(bmsManager.connectedDeviceName ?? "保护板")" : "20S 单体压差监控与容量自动同步",
-                    icon: "bolt.batteryblock.fill",
-                    tint: .mint,
-                    route: .bmsDetail
-                )
+                SettingsBmsNavRow()
                 settingsNavRow("ReplayKit 屏幕镜像", subtitle: "将高德或全屏画面投射至 6.2 寸仪表", icon: "airplayvideo", tint: .cyan, route: .screenMirrorCast)
                 settingsNavRow("Apple CarPlay 桥接", subtitle: "自动识别车机 Wi-Fi 密码 · MFi 虚拟配件会话", icon: "car.circle.fill", tint: .indigo, route: .carPlayHost)
             }
@@ -119,6 +112,31 @@ struct SettingsTabView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body).foregroundStyle(Color.primary)
                     Text(subtitle).font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+/// 将蓝牙 BMS 实时连接状态隔离为独立极小行视图，避免 2.2s BMS 心跳触发整页 20 行设置列表重绘掉帧
+private struct SettingsBmsNavRow: View {
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+
+    var body: some View {
+        NavigationLink(value: NativeRoute.bmsDetail) {
+            HStack(spacing: 12) {
+                Image(systemName: "bolt.batteryblock.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.mint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("蓝牙电池 BMS").font(.body).foregroundStyle(Color.primary)
+                    Text(bmsManager.isConnected ? "已连接 \(bmsManager.connectedDeviceName ?? "保护板")" : "20S 单体压差监控与容量自动同步")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
                 }
             }
             .padding(.vertical, 2)
@@ -259,6 +277,7 @@ struct AudioMarketAndPushView: View {
         .navigationTitle("自定义音效")
         .navigationBarTitleDisplayMode(.inline)
         .task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
             await loadBundledMarketAsync()
             await reloadCloudAudio()
         }
@@ -891,7 +910,10 @@ struct PointsAndSignInView: View {
             }
         }
         .navigationTitle("每日签到与积分")
-        .task { await reload() }
+        .task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            await reload()
+        }
         .refreshable { await reload() }
     }
 
@@ -921,10 +943,7 @@ struct PointsAndSignInView: View {
     }
 
     private func appendLog(_ text: String) {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "HH:mm:ss"
-        actionLogs.append("[\(df.string(from: Date()))] \(text)")
+        actionLogs.append("[\(ZeehoCloudClient.formatDate(Date(), "HH:mm:ss"))] \(text)")
     }
 
     private func triggerTaskByCode(_ code: String) {

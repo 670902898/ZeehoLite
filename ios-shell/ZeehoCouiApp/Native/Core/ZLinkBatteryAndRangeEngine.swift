@@ -120,10 +120,7 @@ struct ZLinkChargeEtaResult: Equatable {
     }
 
     var formattedFinishClock: String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "zh_CN")
-        df.dateFormat = "HH:mm"
-        return df.string(from: finishDate)
+        ZeehoCloudClient.formatDate(finishDate, "HH:mm")
     }
 }
 

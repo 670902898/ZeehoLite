@@ -2,88 +2,530 @@ import CoreLocation
 import MapKit
 import SwiftUI
 
-/// Tab 1：今日行程与整月全部行程页（支持今日摘要、月度分页全量轨迹、轨迹压弯/急加速/急刹运动学汇总与荧光缩略轨迹）
-struct TodayAndRidesTabView: View {
+// MARK: - 1. 原版几何面板 1:1 复刻「行程」主标签页（月 / 年切换 + 月度圆点热力日历 + 每日记录列表 + 年度 365 天热力图与月度趋势）
+
+struct RidesHistoryTabView: View {
     @EnvironmentObject private var appState: NativeAppState
     @Binding var path: [NativeRoute]
-    let initialShowAllMonth: Bool
+    var embeddedInTab: Bool = true
 
-    enum ScopeMode: String, CaseIterable, Identifiable {
-        case today = "今日行程"
-        case month = "整月行程"
+    enum PeriodMode: String, CaseIterable, Identifiable {
+        case month = "月"
+        case year = "年"
         var id: String { rawValue }
     }
 
-    @State private var scopeMode: ScopeMode = .today
-    @State private var isReloading = false
-    @State private var selectedMonthDayDash: String? = nil
-    @State private var loadingDayDash: String? = nil
+    @State private var periodMode: PeriodMode = .month
+    @State private var includeZeroDays = false
+    @State private var isReloadingMonth = false
 
     private var todayDash: String {
         ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
     }
 
-    private var todayKey: String {
-        ZeehoCloudClient.formatDate(Date(), "yyyy.MM.dd")
+    private var selectedMonthDash: String {
+        ZeehoCloudClient.formatDate(appState.selectedRideMonth, "yyyy-MM")
     }
 
-    private var todayTracks: [RideTrack] {
-        appState.monthRides.filter { $0.dayKey == todayKey }
+    private var selectedMonthTitle: String {
+        let comps = Calendar.current.dateComponents([.year, .month], from: appState.selectedRideMonth)
+        return "\(comps.year ?? 2026)年\(comps.month ?? 1)月"
     }
 
-    private var displayedTracks: [RideTrack] {
-        if scopeMode == .today { return todayTracks }
-        if let dayDash = selectedMonthDayDash {
-            let dot = dayDash.replacingOccurrences(of: "-", with: ".")
-            return appState.monthRides.filter { $0.dayKey == dot }
+    private var canMoveNextMonth: Bool {
+        selectedMonthDash < String(todayDash.prefix(7))
+    }
+
+    private var monthDays: [RideDayRecord] {
+        let cached = appState.rideDaysByMonth[selectedMonthDash]
+        let raw = (cached != nil && !(cached?.isEmpty ?? true)) ? (cached ?? []) : appState.rideSummary.monthDays
+        return raw.filter { $0.dateDash.hasPrefix(selectedMonthDash) }
+    }
+
+    private var activeMonthDays: [RideDayRecord] {
+        monthDays.filter { $0.mileageKm > 0 || $0.durationMinutes > 0 }
+    }
+
+    private var visibleDailyRows: [RideDayRecord] {
+        let list = includeZeroDays ? monthDays : activeMonthDays
+        return list.sorted { $0.dateDash > $1.dateDash }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                periodToolbar
+
+                if periodMode == .month {
+                    monthHeroAndHeatmapCard
+                    dailyRecordsSection
+                } else {
+                    yearOverviewSection
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 36)
         }
-        return appState.monthRides
-    }
-
-    private struct DaySectionItem: Identifiable {
-        let dayDot: String
-        let dayDash: String
-        let daySummary: RideDayRecord?
-        let tracks: [RideTrack]
-        var id: String { dayDot }
-    }
-
-    /// 融合 myRideInfo 返回的每日记录（monthDays）与 ridetrack_v2 分段轨迹，确保所有骑行日全部可见
-    private var daySections: [DaySectionItem] {
-        let tracksByDay = Dictionary(grouping: displayedTracks) { $0.dayKey }
-        if scopeMode == .today {
-            let todaySummary = appState.rideSummary.monthDays.first(where: { $0.dateDot == todayKey })
-            let tracks = (tracksByDay[todayKey] ?? []).sorted { $0.startTimeText > $1.startTimeText }
-            if tracks.isEmpty && (todaySummary?.mileageKm ?? 0) <= 0 { return [] }
-            return [DaySectionItem(dayDot: todayKey, dayDash: todayDash, daySummary: todaySummary, tracks: tracks)]
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("行程")
+        .navigationBarTitleDisplayMode(embeddedInTab ? .large : .inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await refreshCurrentPeriod() }
+                } label: {
+                    if isReloadingMonth || appState.isLoadingYearRides {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .accessibilityLabel("刷新行程")
+            }
         }
-
-        var summaryByDot: [String: RideDayRecord] = [:]
-        for d in appState.rideSummary.monthDays {
-            if let filterDash = selectedMonthDayDash, d.dateDash != filterDash { continue }
-            summaryByDot[d.dateDot] = d
+        .task {
+            if monthDays.isEmpty && appState.monthRides.isEmpty {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                await reloadMonth(appState.selectedRideMonth)
+            }
         }
-        var allDots = Set(tracksByDay.keys)
-        allDots.formUnion(summaryByDot.keys)
-
-        return allDots.sorted(by: >).map { dot in
-            let dash = dot.replacingOccurrences(of: ".", with: "-")
-            let tracks = (tracksByDay[dot] ?? []).sorted { $0.startTimeText > $1.startTimeText }
-            return DaySectionItem(dayDot: dot, dayDash: dash, daySummary: summaryByDot[dot], tracks: tracks)
+        .onChange(of: periodMode) { _, mode in
+            if mode == .year {
+                Task { await appState.reloadYearRidesIfNeeded(force: false) }
+            }
+        }
+        .refreshable {
+            await refreshCurrentPeriod()
         }
     }
 
-    private var aggregatedKinematics: (accel: Int, brake: Int, bend: Int, anyEstimated: Bool) {
-        let tracks = displayedTracks
-        if tracks.isEmpty && scopeMode == .today {
-            let d = appState.rideSummary.monthDays.first(where: { $0.dateDot == todayKey })
-            return (
-                max(appState.rideSummary.accelTimes, d?.accelTimes ?? 0),
-                max(appState.rideSummary.brakeTimes, d?.brakeTimes ?? 0),
-                max(appState.rideSummary.bendTimes, d?.bendTimes ?? 0),
-                false
+    // MARK: - 顶部 月/年 分段与月份切换条
+
+    private var periodToolbar: some View {
+        VStack(spacing: 10) {
+            Picker("周期", selection: $periodMode) {
+                ForEach(PeriodMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if periodMode == .month {
+                HStack {
+                    Button {
+                        shiftMonth(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 34, height: 34)
+                            .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Text(selectedMonthTitle)
+                        .font(.headline.monospacedDigit())
+
+                    Spacer()
+
+                    Button {
+                        shiftMonth(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 34, height: 34)
+                            .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                            .foregroundStyle(canMoveNextMonth ? Color.primary : Color.secondary.opacity(0.35))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canMoveNextMonth)
+                }
+            }
+        }
+    }
+
+    // MARK: - 月视图：左侧月度总览 + 右侧圆点热力日历 + 底部驾驶行为三联统计
+
+    private var monthHeroAndHeatmapCard: some View {
+        let factor = appState.rearTireSpec.factor
+        let s = appState.rideSummary
+        let daysKm = activeMonthDays.reduce(0.0) { $0 + $1.mileageKm }
+        let daysMins = activeMonthDays.reduce(0) { $0 + $1.durationMinutes }
+        let daysMaxSpd = activeMonthDays.map(\.maxSpeedKph).max() ?? 0
+
+        let totalKm = max(s.monthMileageKm, daysKm) * factor
+        let totalMins = max(s.monthMinutes, daysMins)
+        let maxSpd = max(s.monthMaxSpeedKph, daysMaxSpd) * factor
+        let rideDayCount = max(activeMonthDays.count, s.monthRideDays)
+
+        let monthPrefixDot = selectedMonthDash.replacingOccurrences(of: "-", with: ".")
+        let monthTracks = appState.monthRides.filter { $0.dayKey.hasPrefix(monthPrefixDot) }
+        let kin = Self.aggregateKinematics(
+            serverAccel: max(s.accelTimes, monthDays.reduce(0) { $0 + $1.accelTimes }),
+            serverBrake: max(s.brakeTimes, monthDays.reduce(0) { $0 + $1.brakeTimes }),
+            serverBend: max(s.bendTimes, monthDays.reduce(0) { $0 + $1.bendTimes }),
+            tracks: monthTracks
+        )
+
+        return VStack(spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
+                // 左侧月度总计与三项指标（原版 AndroidRideHistory 左栏）
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("本月总里程")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(String(format: "%.1f", totalKm))
+                            .font(.system(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Text("km")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.secondary)
+                    }
+
+                    summaryKeyValueRow(label: "骑行天数", value: "\(rideDayCount) 天")
+                    summaryKeyValueRow(label: "骑行时长", value: Self.formatMinutes(totalMins))
+                    summaryKeyValueRow(label: "最高速度", value: maxSpd > 0 ? String(format: "%.1f km/h", maxSpd) : "—")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // 右侧 7 列圆点月度热力日历（原版 AndroidRideMonthDots）
+                MonthHeatDotsView(
+                    monthDash: selectedMonthDash,
+                    todayDash: todayDash,
+                    days: monthDays,
+                    tireFactor: factor,
+                    onTapDate: { dateDash in
+                        path.append(.rideDay(dateDash))
+                    }
+                )
+                .frame(maxWidth: .infinity)
+            }
+
+            Divider()
+
+            // 底部一行：急加速 / 急刹车 / 压弯（原版 AndroidRideDrivingStatsOneRow）
+            RideDrivingStatsOneRowView(
+                accel: kin.accel,
+                brake: kin.brake,
+                bend: kin.bend,
+                anyEstimated: kin.anyEstimated
             )
         }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private func summaryKeyValueRow(label: String, value: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Color.primary)
+        }
+    }
+
+    // MARK: - 月视图：每日记录列表（原版 CardListGroup 极轻原生行，120Hz 零掉帧）
+
+    private var dailyRecordsSection: some View {
+        let factor = appState.rearTireSpec.factor
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("每日记录")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        includeZeroDays.toggle()
+                    }
+                } label: {
+                    let label = includeZeroDays
+                        ? "仅看骑行日 (\(activeMonthDays.count))"
+                        : "显示全部 (\(monthDays.count))"
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            includeZeroDays ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(includeZeroDays ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 2)
+
+            if isReloadingMonth && visibleDailyRows.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在同步本月骑行记录…")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else if visibleDailyRows.isEmpty {
+                Text("本月暂无骑行记录")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 30)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(visibleDailyRows.enumerated()), id: \.element.id) { idx, day in
+                        Button {
+                            path.append(.rideDay(day.dateDash))
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(Self.dayRowTitle(day.dateDash))
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
+                                    let spdStr = day.maxSpeedKph > 0
+                                        ? String(format: "%.1f km/h", day.maxSpeedKph * factor)
+                                        : "—"
+                                    Text("\(Self.formatMinutes(day.durationMinutes)) · 极速 \(spdStr)")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                Spacer()
+                                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                    Text(String(format: "%.1f", day.mileageKm * factor))
+                                        .font(.headline.bold().monospacedDigit())
+                                        .foregroundStyle(Color.primary)
+                                    Text("km")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.secondary.opacity(0.6))
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < visibleDailyRows.count - 1 {
+                            Divider().padding(.leading, 16)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+        }
+    }
+
+    // MARK: - 年视图：年度总览 + 365 天热力图 + 近 12 月趋势柱状图（原版 AndroidRideHistory 年视图）
+
+    private var yearOverviewSection: some View {
+        let factor = appState.rearTireSpec.factor
+        let startDash = Self.shiftDateDash(todayDash, byDays: -364)
+        let days = appState.yearRideDays.filter { $0.dateDash >= startDash && $0.dateDash <= todayDash }
+        let activeDays = days.filter { $0.mileageKm > 0 }
+        let totalKm = activeDays.reduce(0.0) { $0 + $1.mileageKm } * factor
+        let avgKm = activeDays.isEmpty ? 0.0 : (totalKm / Double(activeDays.count))
+        let last12Months = Self.recentYearMonthKeys(endingAt: Date())
+
+        return VStack(spacing: 14) {
+            // 年度总览主卡
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("近一年总里程")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    if appState.isLoadingYearRides {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(String(format: "%.1f", totalKm))
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                    Text("km")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("骑行天数").font(.caption).foregroundStyle(Color.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text("\(activeDays.count)")
+                                .font(.title3.bold().monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                            Text("天").font(.caption2).foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("日均里程").font(.caption).foregroundStyle(Color.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                            Text(activeDays.isEmpty ? "—" : String(format: "%.1f", avgKm))
+                                .font(.title3.bold().monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                            Text("km").font(.caption2).foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Text("\(startDash) – \(todayDash)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+            }
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+            // 365 天年度热力图（单 Canvas 高性能渲染）
+            YearRideHeatmapCard(todayDash: todayDash, days: days, tireFactor: factor)
+
+            // 近 12 月里程趋势分布
+            VStack(alignment: .leading, spacing: 10) {
+                Text("月度趋势")
+                    .font(.headline)
+                    .padding(.horizontal, 2)
+
+                let monthPairs: [(monthKey: String, km: Double)] = last12Months.map { key in
+                    let sumKm = days.filter { $0.dateDash.hasPrefix(key) }.reduce(0.0) { $0 + $1.mileageKm } * factor
+                    return (key, sumKm)
+                }
+                let maxMonthKm = max(1.0, monthPairs.map(\.km).max() ?? 1.0)
+
+                VStack(spacing: 10) {
+                    ForEach(Array(monthPairs.reversed()), id: \.monthKey) { item in
+                        Button {
+                            if let d = ZeehoCloudClient.parseDate(item.monthKey + "-01", "yyyy-MM-dd") {
+                                periodMode = .month
+                                Task { await reloadMonth(d) }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(item.monthKey.replacingOccurrences(of: "-", with: "."))
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(Color.secondary)
+                                    .frame(width: 58, alignment: .leading)
+
+                                GeometryReader { geo in
+                                    let ratio = min(1.0, max(0.0, item.km / maxMonthKm))
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.primary.opacity(0.07))
+                                        if item.km > 0 {
+                                            Capsule()
+                                                .fill(Color.accentColor)
+                                                .frame(width: max(8, geo.size.width * CGFloat(ratio)))
+                                        }
+                                    }
+                                }
+                                .frame(height: 10)
+
+                                Text(String(format: "%.1f km", item.km))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(item.km > 0 ? Color.primary : Color.secondary)
+                                    .frame(width: 66, alignment: .trailing)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+        }
+    }
+
+    // MARK: - 辅助操作
+
+    private func shiftMonth(by delta: Int) {
+        guard let next = Calendar.current.date(byAdding: .month, value: delta, to: appState.selectedRideMonth) else { return }
+        Task { await reloadMonth(next) }
+    }
+
+    private func reloadMonth(_ target: Date) async {
+        isReloadingMonth = true
+        await appState.reloadMonthRides(month: target)
+        isReloadingMonth = false
+    }
+
+    private func refreshCurrentPeriod() async {
+        if periodMode == .month {
+            await reloadMonth(appState.selectedRideMonth)
+        } else {
+            await appState.reloadYearRidesIfNeeded(force: true)
+        }
+    }
+
+    // MARK: - 公共格式化与运动学统计工具
+
+    static func formatMinutes(_ mins: Int) -> String {
+        guard mins > 0 else { return "0 min" }
+        if mins >= 60 {
+            let h = mins / 60
+            let m = mins % 60
+            return m > 0 ? "\(h)h \(m)m" : "\(h)h"
+        }
+        return "\(mins) min"
+    }
+
+    static func dayRowTitle(_ dateDash: String) -> String {
+        let short = dateDash.count >= 10 ? String(dateDash.dropFirst(5)).replacingOccurrences(of: "-", with: ".") : dateDash
+        let wd = weekdayChineseLabel(dateDash)
+        return wd.isEmpty ? short : "\(short) \(wd)"
+    }
+
+    static func weekdayChineseLabel(_ dateDash: String) -> String {
+        guard let d = ZeehoCloudClient.parseDate(dateDash, "yyyy-MM-dd") else { return "" }
+        let wd = Calendar.current.component(.weekday, from: d) // 1=Sun ... 7=Sat
+        let labels = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        return (wd >= 1 && wd <= 7) ? labels[wd] : ""
+    }
+
+    static func shiftDateDash(_ dateDash: String, byDays delta: Int) -> String {
+        guard let d = ZeehoCloudClient.parseDate(dateDash, "yyyy-MM-dd"),
+              let shifted = Calendar.current.date(byAdding: .day, value: delta, to: d) else { return dateDash }
+        return ZeehoCloudClient.formatDate(shifted, "yyyy-MM-dd")
+    }
+
+    static func recentYearMonthKeys(endingAt end: Date) -> [String] {
+        let cal = Calendar.current
+        var out: [String] = []
+        for offset in stride(from: 11, through: 0, by: -1) {
+            if let d = cal.date(byAdding: .month, value: -offset, to: end) {
+                out.append(ZeehoCloudClient.formatDate(d, "yyyy-MM"))
+            }
+        }
+        return out
+    }
+
+    static func heatAlpha(forKm km: Double) -> Double {
+        if km <= 0 { return 0 }
+        if km <= 25 { return 0.32 }
+        if km <= 50 { return 0.52 }
+        if km <= 100 { return 0.74 }
+        return 1.0
+    }
+
+    static func aggregateKinematics(
+        serverAccel: Int,
+        serverBrake: Int,
+        serverBend: Int,
+        tracks: [RideTrack]
+    ) -> (accel: Int, brake: Int, bend: Int, anyEstimated: Bool) {
         var a = 0, b = 0, c = 0, est = false
         for t in tracks {
             let k = RideKinematicsAndSocEngine.cachedAnalyzeTrack(t)
@@ -92,471 +534,544 @@ struct TodayAndRidesTabView: View {
             c += k.bendCount
             if k.hasAnyEstimated { est = true }
         }
-        if scopeMode == .today {
-            if appState.rideSummary.accelTimes > a { a = appState.rideSummary.accelTimes }
-            if appState.rideSummary.brakeTimes > b { b = appState.rideSummary.brakeTimes }
-            if appState.rideSummary.bendTimes > c { c = appState.rideSummary.bendTimes }
-        } else if selectedMonthDayDash == nil {
-            if appState.rideSummary.accelTimes > a { a = appState.rideSummary.accelTimes }
-            if appState.rideSummary.brakeTimes > b { b = appState.rideSummary.brakeTimes }
-            if appState.rideSummary.bendTimes > c { c = appState.rideSummary.bendTimes }
-        }
-        return (a, b, c, est)
+        let finalA = max(serverAccel, a)
+        let finalB = max(serverBrake, b)
+        let finalC = max(serverBend, c)
+        let usedEst = est && (finalA > serverAccel || finalB > serverBrake || finalC > serverBend)
+        return (finalA, finalB, finalC, usedEst)
     }
+}
+
+// MARK: - 原版几何面板 7 列圆点月度热力日历（AndroidRideMonthDots）
+
+private struct MonthHeatDotsView: View {
+    let monthDash: String
+    let todayDash: String
+    let days: [RideDayRecord]
+    let tireFactor: Double
+    let onTapDate: (String) -> Void
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 16) {
-                headerAndScopeBar
-                summaryHeroCard
-                kinematicsSummaryCard
+        let parts = monthDash.split(separator: "-")
+        let year = parts.count == 2 ? (Int(parts[0]) ?? 2026) : 2026
+        let month = parts.count == 2 ? (Int(parts[1]) ?? 1) : 1
+        let cal = Calendar.current
+        let firstDate = cal.date(from: DateComponents(year: year, month: month, day: 1)) ?? Date()
+        let daysInMonth = cal.range(of: .day, in: .month, for: firstDate)?.count ?? 30
+        let firstWeekdayZeroSun = (cal.component(.weekday, from: firstDate) - 1 + 7) % 7 // 0=周日..6=周六
 
-                if scopeMode == .month && !appState.rideSummary.monthDays.isEmpty {
-                    monthActiveDaysRibbon
+        let kmByDate: [String: Double] = Dictionary(
+            days.map { ($0.dateDash, $0.mileageKm * tireFactor) },
+            uniquingKeysWith: { max($0, $1) }
+        )
+        var cells: [Int] = Array(repeating: 0, count: firstWeekdayZeroSun)
+        cells.append(contentsOf: 1...daysInMonth)
+        while cells.count % 7 != 0 { cells.append(0) }
+        let weeks = stride(from: 0, to: cells.count, by: 7).map { Array(cells[$0..<min($0 + 7, cells.count)]) }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                Text("少")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.secondary)
+                ForEach([0.32, 0.52, 0.74, 1.0], id: \.self) { alpha in
+                    Circle()
+                        .fill(Color.accentColor.opacity(alpha))
+                        .frame(width: 8, height: 8)
                 }
+                Text("多")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.secondary)
+            }
 
-                if isReloading && daySections.isEmpty {
-                    ProgressView("正在拉取完整行程记录…")
-                        .padding(.vertical, 40)
-                } else if daySections.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
-                            .font(.system(size: 44))
-                            .foregroundStyle(Color.secondary)
-                        Text(scopeMode == .today ? "今日暂无骑行记录" : "该月暂无骑行记录")
-                            .font(.headline)
-                        if scopeMode == .today && (!appState.monthRides.isEmpty || !appState.rideSummary.monthDays.isEmpty) {
-                            let cnt = max(appState.monthRides.count, appState.rideSummary.monthDays.count)
-                            Button("查看本月骑行记录（共 \(cnt) 项）") {
-                                withAnimation(.spring(duration: 0.25)) {
-                                    scopeMode = .month
-                                }
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 42)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                } else {
-                    ForEach(daySections) { section in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text(section.dayDot)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(Color.secondary)
-                                Spacer()
-                                let tracksKm = section.tracks.reduce(0.0) { $0 + $1.mileageKm }
-                                let dayKm = max(tracksKm, section.daySummary?.mileageKm ?? 0) * appState.rearTireSpec.factor
-                                Text(String(format: "%d 段 · %.1f km", section.tracks.count, dayKm))
-                                    .font(.caption)
-                                    .foregroundStyle(Color.secondary)
-                            }
-                            .padding(.horizontal, 4)
+            VStack(spacing: 5) {
+                ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
+                    HStack(spacing: 5) {
+                        ForEach(Array(week.enumerated()), id: \.offset) { _, dayNum in
+                            if dayNum == 0 {
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                            } else {
+                                let dateStr = String(format: "%04d-%02d-%02d", year, month, dayNum)
+                                let km = kmByDate[dateStr] ?? 0
+                                let alpha = RidesHistoryTabView.heatAlpha(forKm: km)
+                                let isFuture = dateStr > todayDash
+                                let fillColor: Color = (alpha > 0 && !isFuture)
+                                    ? Color.accentColor.opacity(alpha)
+                                    : Color.primary.opacity(0.09)
 
-                            if section.tracks.isEmpty {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        let km = (section.daySummary?.mileageKm ?? 0) * appState.rearTireSpec.factor
-                                        let mins = section.daySummary?.durationMinutes ?? 0
-                                        Text(String(format: "当日骑行 %.1f km · %d 分钟", km, mins))
-                                            .font(.subheadline.weight(.semibold))
-                                        Text("点击右侧按日加载该天分段轨迹与压弯统计")
-                                            .font(.caption2)
-                                            .foregroundStyle(Color.secondary)
-                                    }
-                                    Spacer()
-                                    if loadingDayDash == section.dayDash {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Button("加载轨迹") {
-                                            Task {
-                                                loadingDayDash = section.dayDash
-                                                await appState.reloadDayRides(dateDash: section.dayDash)
-                                                loadingDayDash = nil
-                                            }
+                                Circle()
+                                    .fill(fillColor)
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .onTapGesture {
+                                        if km > 0 && !isFuture {
+                                            onTapDate(dateStr)
                                         }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
                                     }
-                                }
-                                .padding(14)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            } else {
-                                ForEach(section.tracks) { track in
-                                    Button {
-                                        path.append(.rideDetail(track.id))
-                                    } label: {
-                                        RideTrackRowCard(track: track, tireFactor: appState.rearTireSpec.factor)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
                             }
                         }
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 36)
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle(initialShowAllMonth ? "历史骑行轨迹" : "今日行程")
-        .navigationBarTitleDisplayMode(initialShowAllMonth ? .inline : .large)
-        .task {
-            if initialShowAllMonth {
-                scopeMode = .month
-            }
-            if appState.monthRides.isEmpty && appState.rideSummary.monthDays.isEmpty {
-                await reloadMonth(appState.selectedRideMonth)
-            } else if scopeMode == .today && todayTracks.isEmpty {
-                await appState.reloadDayRides(dateDash: todayDash)
-            }
-        }
-        .refreshable {
-            if scopeMode == .today {
-                await appState.reloadDayRides(dateDash: todayDash)
-                await reloadMonth(appState.selectedRideMonth)
-            } else {
-                await reloadMonth(appState.selectedRideMonth)
-            }
         }
     }
+}
 
-    private var monthActiveDaysRibbon: some View {
-        let days = appState.rideSummary.monthDays
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("本月骑行日历（共 \(days.count) 天有骑行）")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.secondary)
-                Spacer()
-                if selectedMonthDayDash != nil {
-                    Button("显示整月") {
-                        selectedMonthDayDash = nil
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-            }
+// MARK: - 原版几何面板 365 天年度热力图卡（单 Canvas 极速绘制）
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(days) { day in
-                        let selected = selectedMonthDayDash == day.dateDash
-                        let shortDay = String(day.dateDash.suffix(2))
-                        Button {
-                            if selected {
-                                selectedMonthDayDash = nil
-                            } else {
-                                selectedMonthDayDash = day.dateDash
-                                let dot = day.dateDot
-                                if !appState.monthRides.contains(where: { $0.dayKey == dot }) {
-                                    Task {
-                                        loadingDayDash = day.dateDash
-                                        await appState.reloadDayRides(dateDash: day.dateDash)
-                                        loadingDayDash = nil
-                                    }
-                                }
-                            }
-                        } label: {
-                            VStack(spacing: 3) {
-                                Text("\(shortDay)日")
-                                    .font(.caption.weight(.bold))
-                                Text(String(format: "%.1fkm", day.mileageKm * appState.rearTireSpec.factor))
-                                    .font(.system(size: 10))
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(selected ? Color.accentColor : Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .foregroundStyle(selected ? Color.white : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
+private struct YearRideHeatmapCard: View {
+    let todayDash: String
+    let days: [RideDayRecord]
+    let tireFactor: Double
 
-    private var headerAndScopeBar: some View {
-        HStack(spacing: 12) {
-            Picker("范围", selection: $scopeMode) {
-                ForEach(ScopeMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
+    var body: some View {
+        let kmByDate: [String: Double] = Dictionary(
+            days.map { ($0.dateDash, $0.mileageKm * tireFactor) },
+            uniquingKeysWith: { max($0, $1) }
+        )
+        let startDash = RidesHistoryTabView.shiftDateDash(todayDash, byDays: -364)
+        let startDate = ZeehoCloudClient.parseDate(startDash, "yyyy-MM-dd") ?? Date()
+        let lead = (Calendar.current.component(.weekday, from: startDate) - 1 + 7) % 7
+        let totalSlots = lead + 365
+        let weekCount = (totalSlots + 6) / 7
 
-            if scopeMode == .month {
-                HStack(spacing: 6) {
-                    Button {
-                        shiftMonth(by: -1)
-                    } label: {
-                        Image(systemName: "chevron.left.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                    }
-
-                    Text(ZeehoCloudClient.formatDate(appState.selectedRideMonth, "yyyy.MM"))
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-
-                    Button {
-                        shiftMonth(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.right.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(canMoveNextMonth ? Color.accentColor : Color.secondary.opacity(0.3))
-                    }
-                    .disabled(!canMoveNextMonth)
-                }
-            }
-        }
-    }
-
-    private var canMoveNextMonth: Bool {
-        let curMonth = ZeehoCloudClient.formatDate(Date(), "yyyy.MM")
-        let selMonth = ZeehoCloudClient.formatDate(appState.selectedRideMonth, "yyyy.MM")
-        return selMonth < curMonth
-    }
-
-    private func shiftMonth(by delta: Int) {
-        guard let next = Calendar.current.date(byAdding: .month, value: delta, to: appState.selectedRideMonth) else { return }
-        selectedMonthDayDash = nil
-        Task { await reloadMonth(next) }
-    }
-
-    private func reloadMonth(_ target: Date) async {
-        isReloading = true
-        await appState.reloadMonthRides(month: target)
-        isReloading = false
-    }
-
-    private var summaryHeroCard: some View {
-        let factor = appState.rearTireSpec.factor
-        let s = appState.rideSummary
-        let tracksKm = displayedTracks.reduce(0.0) { $0 + $1.mileageKm }
-        let tracksMins = displayedTracks.reduce(0) { $0 + $1.durationMinutes }
-        let tracksPeak = displayedTracks.compactMap(\.maxSpeedKph).max() ?? 0
-
-        let km: Double = scopeMode == .today
-            ? max(s.todayMileageKm, tracksKm) * factor
-            : max(s.monthMileageKm, tracksKm) * factor
-        let mins: Int = scopeMode == .today
-            ? max(s.todayMinutes, tracksMins)
-            : max(s.monthMinutes, tracksMins)
-        let maxSpd: Double = scopeMode == .today
-            ? max(s.todayMaxSpeedKph, tracksPeak) * factor
-            : max(s.monthMaxSpeedKph, tracksPeak) * factor
-        let countLabel = scopeMode == .today
-            ? "\(todayTracks.count) 段行程"
-            : "\(max(s.monthRideDays, max(s.monthDays.count, daySections.count))) 骑行天 / \(appState.monthRides.count) 段"
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(scopeMode == .today ? "今日骑行总览" : "月度骑行总览")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.secondary)
-                Spacer()
-                Text(countLabel)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
-            }
-
-            HStack(alignment: .lastTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("累计里程").font(.caption2).foregroundStyle(Color.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Text(String(format: "%.1f", km))
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
-                        Text("km").font(.subheadline).foregroundStyle(Color.secondary)
-                    }
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("骑行时长").font(.caption2).foregroundStyle(Color.secondary)
-                    Text(mins >= 60 ? "\(mins / 60)h \(mins % 60)m" : "\(mins) min")
-                        .font(.title3.bold())
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("最高车速").font(.caption2).foregroundStyle(Color.secondary)
-                    Text(maxSpd > 0 ? String(format: "%.1f km/h", maxSpd) : "--")
-                        .font(.title3.bold())
-                }
-            }
-        }
-        .padding(18)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private var kinematicsSummaryCard: some View {
-        let kin = aggregatedKinematics
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("驾驶动作统计")
+                Text("骑行热力图")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.secondary)
                 Spacer()
-                if kin.anyEstimated {
-                    Text("含轨迹运动学解析")
-                        .font(.caption2)
-                        .foregroundStyle(Color.accentColor)
+                HStack(spacing: 4) {
+                    Text("少").font(.system(size: 10)).foregroundStyle(Color.secondary)
+                    ForEach([0.32, 0.52, 0.74, 1.0], id: \.self) { alpha in
+                        Circle().fill(Color.accentColor.opacity(alpha)).frame(width: 8, height: 8)
+                    }
+                    Text("多").font(.system(size: 10)).foregroundStyle(Color.secondary)
                 }
             }
 
-            HStack(spacing: 10) {
-                kinematicsTile(title: "急加速", count: kin.accel, icon: "bolt.fill", tint: .orange)
-                kinematicsTile(title: "急刹车", count: kin.brake, icon: "exclamationmark.octagon.fill", tint: .red)
-                kinematicsTile(title: "压弯", count: kin.bend, icon: "arrow.turn.right.up", tint: .cyan)
+            Canvas { ctx, size in
+                let gap: CGFloat = 2.2
+                let cols = max(1, weekCount)
+                let cellW = (size.width - CGFloat(cols - 1) * gap) / CGFloat(cols)
+                let cellH = (size.height - 6.0 * gap) / 7.0
+                let side = max(2.0, min(cellW, cellH))
+                let cal = Calendar.current
+
+                for dayIdx in 0..<365 {
+                    let slot = lead + dayIdx
+                    let col = slot / 7
+                    let row = slot % 7
+                    let x = CGFloat(col) * (side + gap)
+                    let y = CGFloat(row) * (side + gap)
+                    let date = cal.date(byAdding: .day, value: dayIdx, to: startDate) ?? startDate
+                    let key = ZeehoCloudClient.formatDate(date, "yyyy-MM-dd")
+                    let km = kmByDate[key] ?? 0
+                    let alpha = RidesHistoryTabView.heatAlpha(forKm: km)
+                    let rect = CGRect(x: x, y: y, width: side, height: side)
+                    let rounded = Path(roundedRect: rect, cornerRadius: side * 0.28)
+                    let color: Color = alpha > 0 ? Color.accentColor.opacity(alpha) : Color.primary.opacity(0.08)
+                    ctx.fill(rounded, with: .color(color))
+                }
             }
+            .frame(height: 82)
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
+}
 
-    private func kinematicsTile(title: String, count: Int, icon: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: icon).font(.caption).foregroundStyle(tint)
-                Text(title).font(.caption).foregroundStyle(Color.secondary)
+// MARK: - 驾驶动作一行三列统计组件（急加速 / 急刹车 / 压弯，原版 AndroidRideDrivingStatsOneRow）
+
+private struct RideDrivingStatsOneRowView: View {
+    let accel: Int
+    let brake: Int
+    let bend: Int
+    let anyEstimated: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                statCol(title: "急加速", count: accel, tint: .orange)
+                statCol(title: "急刹车", count: brake, tint: .red)
+                statCol(title: "压弯", count: bend, tint: .cyan)
             }
+            if anyEstimated {
+                Text("部分指标已结合 GPS 轨迹物理运动学模型补齐")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+    }
+
+    private func statCol(title: String, count: Int, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text("\(count)").font(.title2.bold()).foregroundStyle(Color.primary)
-                Text("次").font(.caption).foregroundStyle(Color.secondary)
+                Text("\(count)")
+                    .font(.title3.bold().monospacedDigit())
+                    .foregroundStyle(count > 0 ? tint : Color.primary)
+                Text("次")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 
-/// 列表单次骑行卡片（含荧光青色缩略轨迹 Canvas 与运动学小徽章）
-private struct RideTrackRowCard: View {
-    let track: RideTrack
-    let tireFactor: Double
+// MARK: - 2. 原版几何面板 1:1 复刻「单日骑行详情页」（从首页「今日骑行」或「行程」每日列表 120Hz 顺滑推入）
+
+struct RideDayDetailView: View {
+    @EnvironmentObject private var appState: NativeAppState
+    let dateDash: String
+    @Binding var path: [NativeRoute]
+
+    @State private var isLoadingDay = false
+    @State private var expandHours = false
+    @State private var expandMoreStats = true
+
+    private var dateDot: String {
+        dateDash.replacingOccurrences(of: "-", with: ".")
+    }
+
+    private var monthDash: String {
+        String(dateDash.prefix(7))
+    }
+
+    private var navTitle: String {
+        let today = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+        let yesterday = RidesHistoryTabView.shiftDateDash(today, byDays: -1)
+        if dateDash == today { return "今日骑行" }
+        if dateDash == yesterday { return "昨日骑行" }
+        return RidesHistoryTabView.dayRowTitle(dateDash)
+    }
+
+    private var daySummary: RideDayRecord? {
+        if let list = appState.rideDaysByMonth[monthDash],
+           let hit = list.first(where: { $0.dateDash == dateDash }) {
+            return hit
+        }
+        return appState.rideSummary.monthDays.first(where: { $0.dateDash == dateDash })
+    }
+
+    private var dayTracks: [RideTrack] {
+        appState.monthRides
+            .filter { $0.dayKey == dateDot }
+            .sorted { $0.startTimeText > $1.startTimeText }
+    }
 
     var body: some View {
-        let kin = RideKinematicsAndSocEngine.cachedAnalyzeTrack(track)
-        let scaledKm = track.mileageKm * tireFactor
-        let scaledMax = track.maxSpeedKph.map { $0 * tireFactor }
+        let factor = appState.rearTireSpec.factor
+        let tracks = dayTracks
+        let tracksKm = tracks.reduce(0.0) { $0 + $1.mileageKm }
+        let tracksMins = tracks.reduce(0) { $0 + $1.durationMinutes }
+        let tracksMaxSpd = tracks.compactMap(\.maxSpeedKph).max() ?? 0
 
-        HStack(spacing: 14) {
-            MiniTrajectoryPreview(points: track.points)
-                .frame(width: 68, height: 68)
-                .background(Color.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .drawingGroup()
+        let todayDash = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+        let isToday = (dateDash == todayDash)
+        let rawDayKm = max(tracksKm, max(daySummary?.mileageKm ?? 0, isToday ? appState.rideSummary.todayMileageKm : 0))
+        let dayKm = rawDayKm * factor
+        let dayMins = max(tracksMins, max(daySummary?.durationMinutes ?? 0, isToday ? appState.rideSummary.todayMinutes : 0))
+        let dayMaxSpd = max(tracksMaxSpd, max(daySummary?.maxSpeedKph ?? 0, isToday ? appState.rideSummary.todayMaxSpeedKph : 0)) * factor
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(track.timeSpanTitle)
-                        .font(.headline)
-                        .foregroundStyle(Color.primary)
-                    Spacer()
-                    Text(String(format: "%.1f km", scaledKm))
-                        .font(.headline.bold())
-                        .foregroundStyle(Color.accentColor)
+        let monthTotalKm = max(
+            appState.rideSummary.monthMileageKm,
+            (appState.rideDaysByMonth[monthDash] ?? appState.rideSummary.monthDays).reduce(0.0) { $0 + $1.mileageKm }
+        )
+        let monthSharePct: Int? = (monthTotalKm > 0 && rawDayKm > 0)
+            ? min(100, Int((rawDayKm / monthTotalKm * 100.0).rounded()))
+            : nil
+        let carbonKg = dayKm * 0.14
+
+        let kin = RidesHistoryTabView.aggregateKinematics(
+            serverAccel: daySummary?.accelTimes ?? 0,
+            serverBrake: daySummary?.brakeTimes ?? 0,
+            serverBend: daySummary?.bendTimes ?? 0,
+            tracks: tracks
+        )
+
+        ScrollView {
+            LazyVStack(spacing: 16) {
+                // 1. 六维核心指标卡（2 行 × 3 列，精确复刻原版 AndroidRideDayPage）
+                VStack(spacing: 16) {
+                    HStack(spacing: 12) {
+                        dayMetricCell(title: "里程", value: String(format: "%.1f", dayKm), unit: "km")
+                        dayMetricCell(title: "时长", value: RidesHistoryTabView.formatMinutes(dayMins), unit: "")
+                        dayMetricCell(title: "最高速度", value: dayMaxSpd > 0 ? String(format: "%.1f", dayMaxSpd) : "—", unit: dayMaxSpd > 0 ? "km/h" : "")
+                    }
+                    HStack(spacing: 12) {
+                        dayMetricCell(title: "行程段数", value: tracks.isEmpty && dayKm <= 0 ? "0" : "\(tracks.count)", unit: "段")
+                        dayMetricCell(title: "本月占比", value: monthSharePct.map { "\($0)" } ?? "—", unit: monthSharePct != nil ? "%" : "")
+                        dayMetricCell(title: "碳贡献", value: String(format: "%.2f", carbonKg), unit: "kg")
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+                // 2. 当日行程分段列表（极轻原生行，点击 120Hz 顺滑进入单次速度与 SOC 详情页）
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("行程记录")
+                            .font(.headline)
+                        Spacer()
+                        if isLoadingDay {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    if tracks.isEmpty {
+                        Text(isLoadingDay ? "正在拉取当日分段轨迹…" : (dayKm > 0 ? "当日总里程 \(String(format: "%.1f", dayKm)) km，下拉刷新可重试拉取分段轨迹" : "当日暂无骑行记录"))
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                                Button {
+                                    path.append(.rideDetail(track.id))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(track.timeSpanTitle)
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(Color.primary)
+                                            let maxS = track.maxSpeedKph.map { String(format: "极速 %.1f km/h", $0 * factor) } ?? "极速 —"
+                                            let socPart = track.socUsed.flatMap { $0 > 0 ? String(format: " · 耗电 %.1f%%", $0) : nil } ?? ""
+                                            Text("\(track.durationText) · \(maxS)\(socPart)")
+                                                .font(.caption)
+                                                .foregroundStyle(Color.secondary)
+                                        }
+                                        Spacer()
+                                        HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                            Text(String(format: "%.1f", track.mileageKm * factor))
+                                                .font(.headline.bold().monospacedDigit())
+                                                .foregroundStyle(Color.primary)
+                                            Text("km")
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.secondary)
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.secondary.opacity(0.6))
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < tracks.count - 1 {
+                                    Divider().padding(.leading, 16)
+                                }
+                            }
+                        }
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
                 }
 
-                HStack(spacing: 10) {
-                    Text(track.durationText)
-                    if let maxSpd = scaledMax {
-                        Text(String(format: "极速 %.1f km/h", maxSpd))
+                // 3. 折叠卡：24 小时时段分布热力网格（原版 AndroidRideHourGrid）
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandHours.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Text("时段分布")
+                                .font(.headline)
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Text(expandHours ? "收起" : "展开")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            Image(systemName: expandHours ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
                     }
-                    if kin.bendCount > 0 {
-                        Text("压弯 \(kin.bendCount)")
-                            .foregroundStyle(.cyan)
-                    }
-                    if kin.accelCount > 0 {
-                        Text("急加速 \(kin.accelCount)")
-                            .foregroundStyle(.orange)
+                    .buttonStyle(.plain)
+
+                    if expandHours {
+                        if tracks.isEmpty {
+                            Text("暂无分时段样本")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        } else {
+                            RideDayHourGridView(buckets: Self.computeHourBuckets(tracks: tracks, factor: factor))
+                        }
                     }
                 }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                // 4. 折叠卡：更多驾驶统计（默认展开，急加速 / 急刹车 / 压弯）
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandMoreStats.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Text("更多驾驶统计")
+                                .font(.headline)
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Text(expandMoreStats ? "收起" : "展开")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                            Image(systemName: expandMoreStats ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if expandMoreStats {
+                        RideDrivingStatsOneRowView(
+                            accel: kin.accel,
+                            brake: kin.brake,
+                            bend: kin.bend,
+                            anyEstimated: kin.anyEstimated
+                        )
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 36)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(navTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await fetchDayTracks() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+        }
+        .task {
+            // 先让 120Hz 推页动画完整滑入（~250ms），再按需异步补拉单日分段轨迹，彻底杜绝进页首帧卡顿
+            if dayTracks.isEmpty {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await fetchDayTracks()
+            }
+        }
+        .refreshable {
+            await fetchDayTracks()
+        }
+    }
+
+    private func fetchDayTracks() async {
+        isLoadingDay = true
+        await appState.reloadDayRides(dateDash: dateDash)
+        isLoadingDay = false
+    }
+
+    private func dayMetricCell(title: String, value: String, unit: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
-
-                if let sAddr = track.startAddress ?? track.endAddress {
-                    let tailText: String = {
-                        if let endAddr = track.endAddress, endAddr != sAddr {
-                            return " → \(endAddr)"
-                        }
-                        return ""
-                    }()
-                    Text("\(sAddr)\(tailText)")
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.headline.bold().monospacedDigit())
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if !unit.isEmpty {
+                    Text(unit)
                         .font(.caption2)
                         .foregroundStyle(Color.secondary)
-                        .lineLimit(1)
                 }
             }
         }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func computeHourBuckets(tracks: [RideTrack], factor: Double) -> [Double] {
+        var buckets = [Double](repeating: 0, count: 24)
+        for t in tracks {
+            let hhmm = t.timeSpanTitle.prefix(2)
+            if let hour = Int(hhmm), (0..<24).contains(hour) {
+                buckets[hour] += t.mileageKm * factor
+            }
+        }
+        return buckets
     }
 }
 
-private struct MiniTrajectoryPreview: View {
-    let points: [RideCoordinate]
+private struct RideDayHourGridView: View {
+    let buckets: [Double]
 
     var body: some View {
-        Canvas { ctx, size in
-            guard points.count >= 2 else { return }
-            let lats = points.map(\.latitude)
-            let lons = points.map(\.longitude)
-            guard let minLat = lats.min(), let maxLat = lats.max(),
-                  let minLon = lons.min(), let maxLon = lons.max() else { return }
-            let dLat = max(0.0004, maxLat - minLat)
-            let dLon = max(0.0004, maxLon - minLon)
-            let pad: CGFloat = 10
-            let w = max(1, size.width - pad * 2)
-            let h = max(1, size.height - pad * 2)
-
-            func mapPt(_ c: RideCoordinate) -> CGPoint {
-                let x = pad + CGFloat((c.longitude - minLon) / dLon) * w
-                let y = pad + (1.0 - CGFloat((c.latitude - minLat) / dLat)) * h
-                return CGPoint(x: x, y: y)
+        VStack(spacing: 5) {
+            ForEach(0..<4, id: \.self) { row in
+                HStack(spacing: 5) {
+                    ForEach(0..<6, id: \.self) { col in
+                        let hr = row * 6 + col
+                        let km = hr < buckets.count ? buckets[hr] : 0
+                        let bg: Color = {
+                            if km <= 0 { return Color.primary.opacity(0.06) }
+                            if km <= 8 { return Color.accentColor.opacity(0.28) }
+                            if km <= 20 { return Color.accentColor.opacity(0.50) }
+                            if km <= 35 { return Color.accentColor.opacity(0.74) }
+                            return Color.accentColor
+                        }()
+                        VStack(spacing: 2) {
+                            Text(String(format: "%02d", hr))
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(km > 20 ? Color.white.opacity(0.85) : Color.secondary)
+                            Text(km > 0 ? String(format: "%.1f", km) : "—")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(km > 20 ? Color.white : Color.primary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
             }
-
-            var path = Path()
-            path.move(to: mapPt(points[0]))
-            for pt in points.dropFirst() {
-                path.addLine(to: mapPt(pt))
-            }
-            ctx.stroke(path, with: .color(.cyan.opacity(0.32)), style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round))
-            ctx.stroke(path, with: .color(.cyan), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+            Text("单位：km（按每段行程起始小时归类）")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
         }
     }
 }
 
-/// 单次行程详情页（速度与实数 SOC 双平滑曲线图 + 实测 SOC 消耗 + 交互轨迹地图 + 急加速/急刹车/压弯详情）
+// MARK: - 3. 单次行程详情页（速度与实数 SOC 双平滑曲线 + 延后挂载交互地图防掉帧 + 驾驶动作详情）
+
 struct RideTrackDetailView: View {
     @EnvironmentObject private var appState: NativeAppState
-    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
     let track: RideTrack
 
     @State private var expandMap = true
+    @State private var isMapMounted = false
+    @State private var cachedKinematics: RideKinematicsSummary?
+    @State private var cachedCurve: RideSocCurveSummary?
+    @State private var cachedSafeCoords: [CLLocationCoordinate2D] = []
 
     var body: some View {
         let factor = appState.rearTireSpec.factor
         let scaledKm = track.mileageKm * factor
         let scaledMax = (track.maxSpeedKph ?? track.points.map(\.speedKph).max() ?? 0) * factor
         let scaledAvg = (track.avgSpeedKph ?? (track.durationMinutes > 0 ? scaledKm / (Double(track.durationMinutes) / 60.0) : 0)) * factor
-        let kin = RideKinematicsAndSocEngine.cachedAnalyzeTrack(track)
-
-        let vin = appState.selectedVehicle?.vinNo ?? ""
-        let ledger = batteryStore.records(for: vin, accountId: appState.activeAccount?.id ?? "", ownerAccountId: appState.selectedVehicle?.ownerAccountId ?? "")
-        let curve = RideKinematicsAndSocEngine.buildDualCurve(
-            track: track,
-            ledgerRecords: ledger,
-            currentVehicleSoc: appState.displaySocDouble,
-            estimatedFullRangeKm: appState.currentRangeEstimate.fullKm,
-            tireFactor: factor
-        )
+        let kin = cachedKinematics ?? RideKinematicsSummary(accelCount: track.accelTimes, accelEstimated: false, brakeCount: track.brakeTimes, brakeEstimated: false, bendCount: track.bendTimes, bendEstimated: false)
+        let curve = cachedCurve
 
         ScrollView {
             VStack(spacing: 16) {
@@ -575,29 +1090,36 @@ struct RideTrackDetailView: View {
                     Text("速度与 SOC")
                         .font(.headline)
 
-                    HStack(spacing: 16) {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.blue).frame(width: 7, height: 7)
-                            Text(String(format: "速度 · %.1f–%.1f km/h", curve.minSpeedKph, curve.maxSpeedKph))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.blue)
-                        }
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.green).frame(width: 7, height: 7)
-                            if let s0 = curve.startSoc, let s1 = curve.endSoc {
-                                Text(String(format: "SOC 电量 · %.1f%% → %.1f%%", s0, s1))
+                    if let curve {
+                        HStack(spacing: 16) {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.blue).frame(width: 7, height: 7)
+                                Text(String(format: "速度 · %.1f–%.1f km/h", curve.minSpeedKph, curve.maxSpeedKph))
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(Color.green)
-                            } else {
-                                Text("SOC 电量 · --")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.secondary)
+                                    .foregroundStyle(Color.blue)
+                            }
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.green).frame(width: 7, height: 7)
+                                if let s0 = curve.startSoc, let s1 = curve.endSoc {
+                                    Text(String(format: "SOC 电量 · %.1f%% → %.1f%%", s0, s1))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(Color.green)
+                                } else {
+                                    Text("SOC 电量 · --")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.secondary)
+                                }
                             }
                         }
-                    }
 
-                    DualSpeedAndSocChartCanvas(summary: curve)
-                        .frame(height: 195)
+                        DualSpeedAndSocChartCanvas(summary: curve)
+                            .frame(height: 195)
+                    } else {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(height: 195)
+                            .overlay(ProgressView().controlSize(.small))
+                    }
 
                     HStack {
                         Text(Self.clockLabel(track.startTimeText))
@@ -620,7 +1142,7 @@ struct RideTrackDetailView: View {
                         Spacer()
                         VStack(alignment: .trailing, spacing: 3) {
                             Text("实测 SOC 消耗").font(.caption).foregroundStyle(Color.secondary)
-                            Text(curve.consumedSoc.map { String(format: "%.1f %%", $0) } ?? "--")
+                            Text((curve?.consumedSoc ?? track.socUsed).map { String(format: "%.1f %%", $0) } ?? "--")
                                 .font(.headline.bold())
                                 .foregroundStyle(Color.green)
                         }
@@ -629,11 +1151,11 @@ struct RideTrackDetailView: View {
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
 
-                // 3. 交互式骑行轨迹地图卡
+                // 3. 交互式骑行轨迹地图卡（推页动画完成后延后 240ms 挂载 Metal Map，彻底消除推页掉帧！）
                 if track.hasRoute {
                     VStack(alignment: .leading, spacing: 12) {
                         Button {
-                            withAnimation(.spring(duration: 0.25)) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
                                 expandMap.toggle()
                             }
                         } label: {
@@ -652,25 +1174,27 @@ struct RideTrackDetailView: View {
                         .buttonStyle(.plain)
 
                         if expandMap {
-                            let safeCoords = track.points.map(\.clCoordinate).filter {
-                                $0.latitude.isFinite && $0.longitude.isFinite &&
-                                (-85.0...85.0).contains($0.latitude) && (-180.0...180.0).contains($0.longitude)
-                            }
-                            if safeCoords.count >= 2 {
+                            if isMapMounted && cachedSafeCoords.count >= 2 {
                                 Map {
-                                    MapPolyline(coordinates: safeCoords)
+                                    MapPolyline(coordinates: cachedSafeCoords)
                                         .stroke(.blue, lineWidth: 4)
-                                    if let first = safeCoords.first {
+                                    if let first = cachedSafeCoords.first {
                                         Marker("起点", systemImage: "flag.fill", coordinate: first)
                                             .tint(.green)
                                     }
-                                    if let last = safeCoords.last {
+                                    if let last = cachedSafeCoords.last {
                                         Marker("终点", systemImage: "flag.checkered", coordinate: last)
                                             .tint(.red)
                                     }
                                 }
                                 .frame(height: 240)
                                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .transition(.opacity)
+                            } else {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                                    .frame(height: 240)
+                                    .overlay(ProgressView("正在载入轨迹地图…").font(.caption))
                             }
 
                             if track.startAddress != nil || track.endAddress != nil {
@@ -709,11 +1233,12 @@ struct RideTrackDetailView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        detailBehaviorBox(title: "急加速", count: kin.accelCount, estimated: kin.accelEstimated)
-                        detailBehaviorBox(title: "急刹车", count: kin.brakeCount, estimated: kin.brakeEstimated)
-                        detailBehaviorBox(title: "压弯", count: kin.bendCount, estimated: kin.bendEstimated)
-                    }
+                    RideDrivingStatsOneRowView(
+                        accel: kin.accelCount,
+                        brake: kin.brakeCount,
+                        bend: kin.bendCount,
+                        anyEstimated: false
+                    )
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -725,23 +1250,39 @@ struct RideTrackDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(track.timeSpanTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            let factor = appState.rearTireSpec.factor
+            let vin = appState.selectedVehicle?.vinNo ?? ""
+            let ledger = BatteryAndRangeStore.shared.records(
+                for: vin,
+                accountId: appState.activeAccount?.id ?? "",
+                ownerAccountId: appState.selectedVehicle?.ownerAccountId ?? ""
+            )
+            cachedKinematics = RideKinematicsAndSocEngine.cachedAnalyzeTrack(track)
+            cachedCurve = RideKinematicsAndSocEngine.buildDualCurve(
+                track: track,
+                ledgerRecords: ledger,
+                currentVehicleSoc: appState.displaySocDouble,
+                estimatedFullRangeKm: appState.currentRangeEstimate.fullKm,
+                tireFactor: factor
+            )
+            cachedSafeCoords = track.points.map(\.clCoordinate).filter {
+                $0.latitude.isFinite && $0.longitude.isFinite &&
+                (-85.0...85.0).contains($0.latitude) && (-180.0...180.0).contains($0.longitude)
+            }
+            if !isMapMounted {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isMapMounted = true
+                }
+            }
+        }
     }
 
     private func metricBlock(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption).foregroundStyle(Color.secondary)
             Text(value).font(.title3.bold()).foregroundStyle(Color.primary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func detailBehaviorBox(title: String, count: Int, estimated: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.caption).foregroundStyle(Color.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text("\(count)").font(.title2.bold()).foregroundStyle(Color.primary)
-                Text("次").font(.caption).foregroundStyle(Color.secondary)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -771,7 +1312,6 @@ private struct DualSpeedAndSocChartCanvas: View {
             let botPad: CGFloat = 10
             let plotH = max(10, h - topPad - botPad)
 
-            // 水平参考网格线
             for frac in [0.0, 0.5, 1.0] {
                 let y = topPad + CGFloat(frac) * plotH
                 var grid = Path()
@@ -780,7 +1320,6 @@ private struct DualSpeedAndSocChartCanvas: View {
                 ctx.stroke(grid, with: .color(Color.secondary.opacity(0.18)), lineWidth: 1)
             }
 
-            // 1. 速度平滑曲线
             let maxSpd = max(10.0, summary.maxSpeedKph * 1.08)
             let speedPoints: [CGPoint] = pts.map { p in
                 let x = CGFloat(p.progress) * w
@@ -803,7 +1342,6 @@ private struct DualSpeedAndSocChartCanvas: View {
             )
             ctx.stroke(speedPath, with: .color(Color.blue), style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
 
-            // 2. 实数 SOC 平滑曲线（自适应起止区间放大展示细微斜率变化）
             let validSocs = pts.compactMap(\.socPercent)
             if validSocs.count == pts.count, let lo = validSocs.min(), let hi = validSocs.max() {
                 let span = max(1.0, hi - lo)

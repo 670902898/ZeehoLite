@@ -6,9 +6,13 @@ import SwiftUI
 struct HomeTabView: View {
     @EnvironmentObject private var appState: NativeAppState
     @Binding var path: [NativeRoute]
+    var isTabActive: Bool = true
 
     @State private var pendingControlAction: ZeehoCloudClient.RemoteControlAction?
     @State private var showMapAppSheet = false
+    @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
+    @State private var cachedWallpaperImage: UIImage?
+    @State private var cachedWallpaperName: String = ""
     @State private var mapFocusTarget: MapFocusTarget = .vehicle
     @State private var mapCameraPosition: MapCameraPosition = .automatic
     @StateObject private var userLoc = SingleShotLocationHelper()
@@ -66,10 +70,19 @@ struct HomeTabView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
-        .padding(.bottom, 32)
+            .padding(.bottom, 32)
         }
         .background(homeBackgroundLayer)
-        .navigationBarHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            if installedMapApps.isEmpty {
+                installedMapApps = InstalledMapNavigator.installedApps()
+            }
+            reloadHomeWallpaperIfNeeded()
+        }
+        .onChange(of: appState.homeWallpaperFilename) { _, _ in
+            reloadHomeWallpaperIfNeeded()
+        }
         .refreshable {
             await appState.refreshAll(silent: false)
         }
@@ -93,7 +106,7 @@ struct HomeTabView: View {
                 let destName = mapFocusTarget == .vehicle
                     ? (appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置")
                     : "我的位置"
-                ForEach(InstalledMapNavigator.installedApps()) { app in
+                ForEach(installedMapApps) { app in
                     Button(app.title) {
                         InstalledMapNavigator.openNavigation(appId: app.id, coordinate: coord, destinationName: destName)
                     }
@@ -174,11 +187,11 @@ struct HomeTabView: View {
         VStack(spacing: 14) {
             HomeHeroStatusPillsView(vehicle: vehicle)
 
-            // 3D 离线车模 / 2D 立绘展台（切离首页或进入二级页时自动暂停 WebGL 旋转，彻底释放 GPU 帧预算）
+            // 3D 离线车模 / 2D 立绘展台（切离首页或进入二级页时延后平滑暂停 WebGL 旋转，不抢占推页首帧）
             VehicleHeroStageView(
                 vehicle: vehicle,
                 preference: appState.artworkPreference(for: vehicle.vinNo),
-                isSpinActive: appState.activeTabIndex == 0 && path.isEmpty
+                isSpinActive: isTabActive && path.isEmpty
             )
             .frame(height: 205)
 
@@ -204,11 +217,12 @@ struct HomeTabView: View {
         let factor = appState.rearTireSpec.factor
         let todayKm = appState.rideSummary.todayMileageKm * factor
         let todayMin = appState.rideSummary.todayMinutes
-        let recCount = BatteryAndRangeStore.shared.records(for: vehicle.vinNo, accountId: appState.activeAccount?.id ?? "", ownerAccountId: vehicle.ownerAccountId).count
+        let recCount = appState.cachedLedgerCount
 
         return HStack(spacing: 10) {
             Button {
-                appState.activeTabIndex = 1
+                let todayDash = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+                path.append(.rideDay(todayDash))
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -537,11 +551,20 @@ struct HomeTabView: View {
         }
     }
 
+    private func reloadHomeWallpaperIfNeeded() {
+        let name = appState.homeWallpaperFilename
+        guard name != cachedWallpaperName else { return }
+        cachedWallpaperName = name
+        guard !name.isEmpty, let dir = try? Vehicle3DAssetManager.customArtDirectory() else {
+            cachedWallpaperImage = nil
+            return
+        }
+        cachedWallpaperImage = UIImage(contentsOfFile: dir.appendingPathComponent(name).path)
+    }
+
     @ViewBuilder
     private var homeBackgroundLayer: some View {
-        if !appState.homeWallpaperFilename.isEmpty,
-           let dir = try? Vehicle3DAssetManager.customArtDirectory(),
-           let img = UIImage(contentsOfFile: dir.appendingPathComponent(appState.homeWallpaperFilename).path) {
+        if let img = cachedWallpaperImage {
             ZStack {
                 Image(uiImage: img)
                     .resizable()

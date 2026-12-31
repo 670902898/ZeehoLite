@@ -85,9 +85,10 @@ struct ParametersTabView: View {
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("车辆参数")
-        .onAppear {
+        .task {
             if appState.vehicleSettingsMap.isEmpty || !appState.vehicleCapabilities.hasLoaded {
-                Task { await appState.reloadVehicleSettings() }
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                await appState.reloadVehicleSettings()
             }
         }
         .refreshable {

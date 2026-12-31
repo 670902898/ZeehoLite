@@ -1094,10 +1094,7 @@ struct RideTrack: Identifiable, Equatable, Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let ts = Double(trimmed), ts > 1_000_000_000 {
             let secs = ts > 1e12 ? ts / 1000.0 : ts
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "HH:mm"
-            return df.string(from: Date(timeIntervalSince1970: secs))
+            return ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: secs), "HH:mm")
         }
         let parts = trimmed.split(separator: " ")
         let tail = parts.count >= 2 ? String(parts[1]) : trimmed
@@ -1116,19 +1113,15 @@ struct RideTrack: Identifiable, Equatable, Sendable {
         if let ts = Double(trimmed), ts > 1_000_000_000 {
             return ts > 1e12 ? Int64(ts) : Int64(ts * 1000.0)
         }
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
         let normalized = trimmed.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "/", with: "-")
         for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
-            df.dateFormat = fmt
-            if let d = df.date(from: normalized) {
+            if let d = ZeehoCloudClient.parseDate(normalized, fmt) {
                 return Int64(d.timeIntervalSince1970 * 1000.0)
             }
         }
         let dayNorm = dayHint.replacingOccurrences(of: ".", with: "-")
         for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
-            df.dateFormat = fmt
-            if let d = df.date(from: "\(dayNorm) \(normalized)") {
+            if let d = ZeehoCloudClient.parseDate("\(dayNorm) \(normalized)", fmt) {
                 return Int64(d.timeIntervalSince1970 * 1000.0)
             }
         }
@@ -1185,17 +1178,11 @@ struct SignInStatusInfo: Equatable, Sendable {
     var days: [SignInDayEntry] = []
 
     static func todayString() -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: Date())
+        ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
     }
 
     static func currentMonthString() -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM"
-        return df.string(from: Date())
+        ZeehoCloudClient.formatDate(Date(), "yyyy-MM")
     }
 }
 

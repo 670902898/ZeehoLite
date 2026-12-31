@@ -442,20 +442,13 @@ struct BatteryHistoryAndTelemetryView: View {
     }
 
     private static func formatClock(_ ms: Int64) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "MM-dd HH:mm"
-        return df.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+        ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(ms) / 1000.0), "MM-dd HH:mm")
     }
 
     private static func formatSpan(startMs: Int64, endMs: Int64) -> String {
-        let df1 = DateFormatter()
-        df1.locale = Locale(identifier: "en_US_POSIX")
-        df1.dateFormat = "MM-dd HH:mm"
-        let df2 = DateFormatter()
-        df2.locale = Locale(identifier: "en_US_POSIX")
-        df2.dateFormat = "HH:mm"
-        return "\(df1.string(from: Date(timeIntervalSince1970: Double(startMs) / 1000.0))) – \(df2.string(from: Date(timeIntervalSince1970: Double(endMs) / 1000.0)))"
+        let s = ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(startMs) / 1000.0), "MM-dd HH:mm")
+        let e = ZeehoCloudClient.formatDate(Date(timeIntervalSince1970: Double(endMs) / 1000.0), "HH:mm")
+        return "\(s) – \(e)"
     }
 }
 
@@ -626,7 +619,10 @@ struct MeterWallpaperGalleryView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("仪表壁纸库")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await reload() }
+        .task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            await reload()
+        }
         .refreshable { await reload() }
         .onChange(of: pickedItem) { _, item in
             guard let item else { return }
@@ -906,6 +902,8 @@ struct VehicleLocationFullMapView: View {
     @State private var currentSpanDelta: Double = 0.008
     @State private var showNavSheet = false
     @State private var isRefreshingLoc = false
+    @State private var isMapMounted = false
+    @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
 
     private var vehicleCoordinate: CLLocationCoordinate2D? {
         guard let v = appState.selectedVehicle,
@@ -939,19 +937,26 @@ struct VehicleLocationFullMapView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Map(position: $cameraPosition, interactionModes: .all) {
-                UserAnnotation {
-                    UserBluePersonMapBadgeView(label: "我的位置")
-                }
-                if let vc = vehicleCoordinate {
-                    Annotation("", coordinate: vc) {
-                        VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "车辆")
+            if isMapMounted {
+                Map(position: $cameraPosition, interactionModes: .all) {
+                    UserAnnotation {
+                        UserBluePersonMapBadgeView(label: "我的位置")
                     }
-                    .annotationTitles(.hidden)
+                    if let vc = vehicleCoordinate {
+                        Annotation("", coordinate: vc) {
+                            VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "车辆")
+                        }
+                        .annotationTitles(.hidden)
+                    }
                 }
+                .mapStyle(useSatellite ? .hybrid(elevation: .realistic) : .standard(elevation: .realistic))
+                .ignoresSafeArea(edges: .bottom)
+                .transition(.opacity)
+            } else {
+                Color(.systemGroupedBackground)
+                    .ignoresSafeArea(edges: .bottom)
+                    .overlay(ProgressView("正在载入高清地图…").font(.caption))
             }
-            .mapStyle(useSatellite ? .hybrid(elevation: .realistic) : .standard(elevation: .realistic))
-            .ignoresSafeArea(edges: .bottom)
 
             // 右上角浮动缩放与图层控制条
             VStack {
@@ -1072,8 +1077,19 @@ struct VehicleLocationFullMapView: View {
         .navigationTitle("车辆位置大地图")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            locHelper.requestOnce()
+            if installedMapApps.isEmpty {
+                installedMapApps = InstalledMapNavigator.installedApps()
+            }
             recenterCamera(animated: false)
+        }
+        .task {
+            if !isMapMounted {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isMapMounted = true
+                }
+                locHelper.requestOnce()
+            }
         }
         .onChange(of: cameraTriggerKey) { _, _ in
             recenterCamera(animated: true)
@@ -1081,7 +1097,7 @@ struct VehicleLocationFullMapView: View {
         .confirmationDialog("选择已安装的导航应用", isPresented: $showNavSheet, titleVisibility: .visible) {
             if let vc = vehicleCoordinate {
                 let destName = appState.selectedVehicle?.address ?? appState.selectedVehicle?.name ?? "车辆位置"
-                ForEach(InstalledMapNavigator.installedApps()) { app in
+                ForEach(installedMapApps) { app in
                     Button(app.title) {
                         InstalledMapNavigator.openNavigation(appId: app.id, coordinate: vc, destinationName: destName)
                     }

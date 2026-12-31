@@ -1478,6 +1478,46 @@ final class ZeehoCloudClient: @unchecked Sendable {
         return stats
     }
 
+    /// 仅拉取指定月份的每日骑行记录（myRideInfo.rideRecordList），专供原版几何面板「行程 → 年」12 个月聚合热力图与趋势柱状图使用
+    func fetchRideMonthDaysOnly(vin: String, monthDate: Date, token: String, userId: String?) async -> [RideDayRecord] {
+        let dottedMonth = Self.formatDate(monthDate, "yyyy.MM")
+        guard let res = try? await sendApp(
+            method: "GET",
+            path: "/v1.0/app/cfmotoserverapp/myRideInfo",
+            query: ["month": dottedMonth, "vinNo": vin],
+            body: nil,
+            token: token,
+            userId: userId
+        ), let monthData = Self.unwrapDict(res["data"]) else {
+            return []
+        }
+        let recordList = (monthData["rideRecordList"] as? [[String: Any]]) ?? Self.unwrapRowArray(monthData)
+        var parsedDays: [RideDayRecord] = []
+        var seenDates = Set<String>()
+        for row in recordList {
+            guard let rawDate = JSONValue.string(row["date"] ?? row["dayTime"] ?? row["rideDate"]) else { continue }
+            let normDash = String(rawDate.replacingOccurrences(of: ".", with: "-").replacingOccurrences(of: "/", with: "-").prefix(10))
+            guard normDash.count == 10, seenDates.insert(normDash).inserted else { continue }
+            let km = max(0, JSONValue.double(row["rideMileage"] ?? row["rideMileageDay"] ?? row["mileage"]) ?? 0)
+            let mins = max(0, JSONValue.int(row["ridingTimeDayUnitMinute"] ?? row["ridingTimeUnitMinute"]) ?? 0)
+            let spd = max(0, JSONValue.double(row["maxSpeed"] ?? row["maxSpeedDay"]) ?? 0)
+            let acc = max(0, JSONValue.int(row["accelerationTimes"] ?? row["accelerationTimesDay"]) ?? 0)
+            let brk = max(0, JSONValue.int(row["brakesTimes"] ?? row["brakeTimes"] ?? row["brakesTimesDay"]) ?? 0)
+            let bnd = max(0, JSONValue.int(row["bendingTimes"] ?? row["bendTimes"] ?? row["corneringTimes"]) ?? 0)
+            parsedDays.append(RideDayRecord(
+                dateDash: normDash,
+                dateDot: normDash.replacingOccurrences(of: "-", with: "."),
+                mileageKm: km,
+                durationMinutes: mins,
+                maxSpeedKph: spd,
+                accelTimes: acc,
+                brakeTimes: brk,
+                bendTimes: bnd
+            ))
+        }
+        return parsedDays.sorted { $0.dateDash > $1.dateDash }
+    }
+
     /// 100% 对齐原版 AppFeatureEndpoints.kt & AndroidRideRequests.kt：按具体日期拉取单日全部分段轨迹（ridetrack_v2）
     func fetchRideTracksForDate(
         vin: String,
@@ -2315,11 +2355,40 @@ final class ZeehoCloudClient: @unchecked Sendable {
         return JSONValue.string(dict["userId"] ?? dict["uid"] ?? dict["id"])
     }
 
+    private static let dateFormatterLock = NSLock()
+    private static var cachedDateFormatters: [String: DateFormatter] = [:]
+
+    /// 线程安全的格式化器池（避免在 SwiftUI View.body / 行程列表循环中反复 new DateFormatter 造成主线程卡顿）
     static func formatDate(_ date: Date, _ fmt: String) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = fmt
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        let df: DateFormatter
+        if let existing = cachedDateFormatters[fmt] {
+            df = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "en_US_POSIX")
+            created.dateFormat = fmt
+            cachedDateFormatters[fmt] = created
+            df = created
+        }
         return df.string(from: date)
+    }
+
+    static func parseDate(_ text: String, _ fmt: String) -> Date? {
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        let df: DateFormatter
+        if let existing = cachedDateFormatters[fmt] {
+            df = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "en_US_POSIX")
+            created.dateFormat = fmt
+            cachedDateFormatters[fmt] = created
+            df = created
+        }
+        return df.date(from: text)
     }
 
     private static func parseRideTracks(_ raw: Any?, defaultYear: Int) -> [RideTrack] {

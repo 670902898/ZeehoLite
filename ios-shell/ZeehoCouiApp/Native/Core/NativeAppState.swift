@@ -117,6 +117,9 @@ final class NativeAppState: ObservableObject {
     @Published var rideSummary = RideSummaryStats()
     @Published var monthRides: [RideTrack] = []
     @Published var selectedRideMonth: Date = Date()
+    @Published private(set) var rideDaysByMonth: [String: [RideDayRecord]] = [:]
+    @Published private(set) var yearRideDays: [RideDayRecord] = []
+    @Published private(set) var isLoadingYearRides = false
     @Published var vehicleSettingsMap: [String: Any] = [:]
     @Published var vehicleCapabilities = VehicleCapabilities()
     @Published var chargePowerOptions: [ChargePowerOptionItem] = ChargePowerOptionItem.defaultOptions
@@ -134,6 +137,8 @@ final class NativeAppState: ObservableObject {
     @Published private(set) var cachedDisplayRangeKm: Double = 0
     @Published private(set) var cachedChargeCalibration = ZLinkChargeCalibrationResult()
     @Published private(set) var cachedChargeEta: ZLinkChargeEtaResult?
+    @Published private(set) var cachedLedgerCount: Int = 0
+    private var yearRideLoadedVin: String = ""
 
     // 外观、胎径与系统能力
     @Published var appearanceMode: AppAppearanceMode = {
@@ -332,10 +337,14 @@ final class NativeAppState: ObservableObject {
             cachedDisplayRangeKm = 0
             cachedChargeCalibration = ZLinkChargeCalibrationResult()
             cachedChargeEta = nil
+            cachedLedgerCount = 0
             return
         }
         let prefs = currentBatteryPrefs
         let records = BatteryAndRangeStore.shared.records(for: v.vinNo, accountId: activeAccount?.id ?? "", ownerAccountId: v.ownerAccountId)
+        if cachedLedgerCount != records.count {
+            cachedLedgerCount = records.count
+        }
         let liveBms = ExternalBmsManager.shared.isConnected ? ExternalBmsManager.shared.reading : nil
         let isCharging = liveBms?.isCharging ?? v.isCharging
         let soc = displaySocDouble
@@ -657,6 +666,10 @@ final class NativeAppState: ObservableObject {
             sum = await ZeehoCloudClient.shared.fetchRideSummary(vin: vin, monthDate: month, token: token, userId: userId)
         }
         rideSummary = sum
+        let monthKey = ZeehoCloudClient.formatDate(month, "yyyy-MM")
+        if !sum.monthDays.isEmpty {
+            rideDaysByMonth[monthKey] = sum.monthDays
+        }
 
         // 第二步：按有骑行记录的真实日期拉取 ridetrack_v2 全量分段轨迹
         let tracks = await ZeehoCloudClient.shared.fetchRideTracks(
@@ -668,6 +681,61 @@ final class NativeAppState: ObservableObject {
         )
         monthRides = tracks
         recomputeDerivedMetrics()
+    }
+
+    /// 加载近 12 个月的每日骑行汇总（专供原版几何面板「行程 → 年」热力图与月度趋势柱状图，带 VIN 级缓存）
+    func reloadYearRidesIfNeeded(force: Bool = false) async {
+        guard let vehicle = selectedVehicle,
+              let ownerAcc = accountSnapshot.accounts.first(where: { $0.id == vehicle.ownerAccountId }) ?? activeAccount else { return }
+        let vin = vehicle.vinNo
+        if !force && yearRideLoadedVin == vin && !yearRideDays.isEmpty { return }
+        isLoadingYearRides = true
+        defer { isLoadingYearRides = false }
+
+        let cal = Calendar.current
+        let now = Date()
+        var monthDates: [Date] = []
+        for offset in stride(from: 11, through: 0, by: -1) {
+            if let d = cal.date(byAdding: .month, value: -offset, to: now) {
+                monthDates.append(d)
+            }
+        }
+
+        let token = ownerAcc.token
+        let userId = ownerAcc.userId
+        var byMonth = rideDaysByMonth
+        // 并发度受控的分批独立 Task（每次 4 个月，零 async let / withTaskGroup）
+        var idx = 0
+        while idx < monthDates.count {
+            let batch = Array(monthDates[idx..<min(idx + 4, monthDates.count)])
+            var tasks: [(String, Task<[RideDayRecord], Never>)] = []
+            for mDate in batch {
+                let mKey = ZeehoCloudClient.formatDate(mDate, "yyyy-MM")
+                if !force, let cached = byMonth[mKey], !cached.isEmpty {
+                    continue
+                }
+                let t = Task<[RideDayRecord], Never> {
+                    await ZeehoCloudClient.shared.fetchRideMonthDaysOnly(vin: vin, monthDate: mDate, token: token, userId: userId)
+                }
+                tasks.append((mKey, t))
+            }
+            for (mKey, t) in tasks {
+                let rows = await t.value
+                byMonth[mKey] = rows
+            }
+            idx += 4
+        }
+
+        rideDaysByMonth = byMonth
+        var mergedByDate: [String: RideDayRecord] = [:]
+        for mDate in monthDates {
+            let mKey = ZeehoCloudClient.formatDate(mDate, "yyyy-MM")
+            for day in byMonth[mKey] ?? [] {
+                mergedByDate[day.dateDash] = day
+            }
+        }
+        yearRideDays = mergedByDate.values.sorted { $0.dateDash > $1.dateDash }
+        yearRideLoadedVin = vin
     }
 
     /// 单独刷新某一天（如今日行程）的全部轨迹段

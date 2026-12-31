@@ -553,9 +553,15 @@ enum InstalledMapNavigator {
         let icon: String
     }
 
-    /// 检测当前 iPhone 已安装的地图 App（依赖 Info.plist LSApplicationQueriesSchemes 白名单）
+    private static var cachedApps: [MapAppOption]?
+    private static var cachedAppsAt: Date = .distantPast
+
+    /// 检测当前 iPhone 已安装的地图 App（带 30 秒内存缓存，避免 SwiftUI 重绘期间反复触发 LaunchServices XPC 造成转场掉帧）
     @MainActor
-    static func installedApps() -> [MapAppOption] {
+    static func installedApps(forceRefresh: Bool = false) -> [MapAppOption] {
+        if !forceRefresh, let cached = cachedApps, Date().timeIntervalSince(cachedAppsAt) < 30 {
+            return cached
+        }
         var list: [MapAppOption] = [
             MapAppOption(id: "apple", title: "Apple 地图", icon: "map.fill")
         ]
@@ -570,6 +576,8 @@ enum InstalledMapNavigator {
                 list.append(MapAppOption(id: p.id, title: p.title, icon: p.icon))
             }
         }
+        cachedApps = list
+        cachedAppsAt = Date()
         return list
     }
 

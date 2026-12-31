@@ -21,6 +21,7 @@ struct OffscreenNavCastView: View {
     @State private var isVehicleLinked = NativeScreenCastDelegate.shared.isNavigationVehicleConnected()
     @State private var logs: [String] = NativeScreenCastDelegate.shared.navigationLogs()
     @State private var installedMapApps: [InstalledMapNavigator.MapAppOption] = []
+    @State private var isMapMounted = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,7 +55,6 @@ struct OffscreenNavCastView: View {
             }
         }
         .onAppear {
-            navi.startLocationUpdates()
             installedMapApps = InstalledMapNavigator.installedApps()
             syncEngineState()
             if isStreaming { showCastPreview = true }
@@ -71,6 +71,13 @@ struct OffscreenNavCastView: View {
             }
         }
         .task {
+            if !isMapMounted {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isMapMounted = true
+                }
+                navi.startLocationUpdates()
+            }
             while !Task.isCancelled {
                 syncEngineState()
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -210,31 +217,37 @@ struct OffscreenNavCastView: View {
 
     private var interactiveMapStage: some View {
         ZStack(alignment: .top) {
-            Map(position: $cameraPosition) {
-                UserAnnotation {
-                    UserBluePersonMapBadgeView(label: "我")
-                }
-
-                if let vCoord = vehicleFallbackCoord {
-                    Annotation("", coordinate: vCoord) {
-                        VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "爱车")
+            if isMapMounted {
+                Map(position: $cameraPosition) {
+                    UserAnnotation {
+                        UserBluePersonMapBadgeView(label: "我")
                     }
-                    .annotationTitles(.hidden)
-                }
 
-                if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
-                    MapPolyline(coordinates: plan.fullPolyline)
-                        .stroke(Color(red: 0.16, green: 0.78, blue: 1.0), lineWidth: 6)
-                    Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
-                        .tint(.red)
-                } else if let poi = navi.selectedPOI {
-                    Marker(poi.name, coordinate: poi.coordinate)
-                        .tint(.red)
+                    if let vCoord = vehicleFallbackCoord {
+                        Annotation("", coordinate: vCoord) {
+                            VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "爱车")
+                        }
+                        .annotationTitles(.hidden)
+                    }
+
+                    if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
+                        MapPolyline(coordinates: plan.fullPolyline)
+                            .stroke(Color(red: 0.16, green: 0.78, blue: 1.0), lineWidth: 6)
+                        Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
+                            .tint(.red)
+                    } else if let poi = navi.selectedPOI {
+                        Marker(poi.name, coordinate: poi.coordinate)
+                            .tint(.red)
+                    }
                 }
-            }
-            .mapControls {
-                MapUserLocationButton()
-                MapCompass()
+                .mapControls {
+                    MapUserLocationButton()
+                    MapCompass()
+                }
+                .transition(.opacity)
+            } else {
+                Color(.systemGroupedBackground)
+                    .overlay(ProgressView("正在准备导航地图…").font(.caption))
             }
 
             VStack(spacing: 8) {
@@ -1204,6 +1217,7 @@ struct CarPlayHostView: View {
             }
         }
         .task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
             await autoDetectWifiCredentials(forceRefreshCloud: (appState.selectedVehicle?.wifiSsid ?? "").isEmpty)
         }
         .onChange(of: vehicleWifiSyncKey) { _, _ in
