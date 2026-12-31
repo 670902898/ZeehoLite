@@ -54,8 +54,8 @@ public enum WidgetStatField: String, CaseIterable, Codable, Sendable {
     /// Stable six-slot defaults inherited from the original native widget.
     /// Availability still depends on current sanitized samples; missing values remain unknown.
     public static let defaultLarge: [WidgetStatField] = [.total, .tireFront, .tireRear, .voltage, .integral, .range]
-    /// 4×2 两格默认：总里程 + 胎压（同样避开长期缺测的骑行项）。
-    public static let defaultMedium: [WidgetStatField] = [.total, .tirePair]
+    /// 4×2 两格默认：上方续航 + 下方总里程（不再用无胎压回退导致出现两个总里程）。
+    public static let defaultMedium: [WidgetStatField] = [.range, .total]
 
     public static var selectable: [WidgetStatField] {
         [.today, .last, .duration, .total, .soc, .range, .voltage, .current, .power, .chargeState,

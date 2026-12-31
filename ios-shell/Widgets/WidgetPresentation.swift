@@ -42,10 +42,10 @@ enum WidgetStrings {
     static var nativeGauge: String { localized("原生仪表", "Native gauge") }
     // 车控按钮与刷新（与 Android 4×2/4×4 底部同一套文案）
     static var refreshAction: String { localized("刷新", "Refresh") }
-    static var controlUnlock: String { localized("解锁", "Unlock") }
-    static var controlLock: String { localized("锁车", "Lock") }
+    static var controlUnlock: String { localized("开锁", "Unlock") }
+    static var controlLock: String { localized("关锁", "Lock") }
     static var controlHorn: String { localized("鸣笛", "Horn") }
-    static var controlSeat: String { localized("坐垫", "Seat") }
+    static var controlSeat: String { localized("座垫", "Seat") }
     static var controlLoud: String { localized("大声鸣笛", "Loud horn") }
 }
 

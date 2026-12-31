@@ -1,5 +1,433 @@
 import SwiftUI
 
+// MARK: - Z-Link 风格「电池」实时详情页（首页常驻电池状态栏点入：顶部胶囊 + 超大电量 + 渐变发光进度条 + 无框双列遥测 + 中控电池 + 本月充放电记录 + 健康度）
+
+struct ZLinkBatteryDetailView: View {
+    @Binding var path: [NativeRoute]
+    @EnvironmentObject private var appState: NativeAppState
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var bmsManager = ExternalBmsManager.shared
+    @ObservedObject private var batteryStore = BatteryAndRangeStore.shared
+
+    private struct MonthlyLedgerSummary {
+        var chargeSessions: Int = 0
+        var dischargeTrips: Int = 0
+        var chargedKwh: Double = 0
+        var dischargedKwh: Double = 0
+    }
+
+    private func computeMonthlySummary() -> MonthlyLedgerSummary {
+        guard let v = appState.selectedVehicle else { return MonthlyLedgerSummary() }
+        let all = batteryStore.records(
+            for: v.vinNo,
+            accountId: appState.activeAccount?.id ?? "",
+            ownerAccountId: v.ownerAccountId
+        )
+        let cal = Calendar.current
+        let now = Date()
+        let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        let cutoffMs = Int64(monthStart.timeIntervalSince1970 * 1000)
+        let recs = all.filter { $0.t >= cutoffMs }.sorted { $0.t < $1.t }
+        let ratedKwh = appState.currentBatteryPrefs.ratedKwh
+
+        var chargeCount = 0
+        var dischargeCount = 0
+        var chargedPct = 0.0
+        var dischargedPct = 0.0
+        var inCharge = false
+        var inDischarge = false
+        var segStartSoc = 0.0
+        var segEndSoc = 0.0
+        var lastT: Int64 = 0
+
+        for r in recs {
+            let isChg = r.chg == 1 || (r.a ?? 0) < -0.5 || (r.w ?? 0) < -25
+            if isChg {
+                if inDischarge {
+                    let drop = segStartSoc - segEndSoc
+                    if drop >= 1.5 {
+                        dischargeCount += 1
+                        dischargedPct += drop
+                    }
+                    inDischarge = false
+                }
+                if !inCharge || (r.t - lastT > 2 * 3_600_000) {
+                    if inCharge {
+                        let gain = segEndSoc - segStartSoc
+                        if gain >= 1.0 {
+                            chargeCount += 1
+                            chargedPct += gain
+                        }
+                    }
+                    inCharge = true
+                    segStartSoc = r.soc
+                    segEndSoc = r.soc
+                } else {
+                    segEndSoc = max(segEndSoc, r.soc)
+                }
+            } else {
+                if inCharge {
+                    let gain = segEndSoc - segStartSoc
+                    if gain >= 1.0 {
+                        chargeCount += 1
+                        chargedPct += gain
+                    }
+                    inCharge = false
+                }
+                if !inDischarge {
+                    inDischarge = true
+                    segStartSoc = r.soc
+                    segEndSoc = r.soc
+                } else if r.soc < segEndSoc {
+                    segEndSoc = r.soc
+                } else if r.soc > segEndSoc + 2.0 {
+                    let drop = segStartSoc - segEndSoc
+                    if drop >= 1.5 {
+                        dischargeCount += 1
+                        dischargedPct += drop
+                    }
+                    segStartSoc = r.soc
+                    segEndSoc = r.soc
+                }
+            }
+            lastT = r.t
+        }
+        if inCharge {
+            let gain = segEndSoc - segStartSoc
+            if gain >= 1.0 {
+                chargeCount += 1
+                chargedPct += gain
+            }
+        }
+        if inDischarge {
+            let drop = segStartSoc - segEndSoc
+            if drop >= 1.5 {
+                dischargeCount += 1
+                dischargedPct += drop
+            }
+        }
+        // 本月云端行程笔数与台账互为兜底
+        let finalDischargeTrips = max(dischargeCount, appState.monthRides.count)
+        return MonthlyLedgerSummary(
+            chargeSessions: chargeCount,
+            dischargeTrips: finalDischargeTrips,
+            chargedKwh: max(0, ratedKwh * chargedPct / 100.0),
+            dischargedKwh: max(0, ratedKwh * dischargedPct / 100.0)
+        )
+    }
+
+    var body: some View {
+        let vehicle = appState.selectedVehicle
+        let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
+        let isCharging = liveBms?.isCharging ?? vehicle?.isCharging ?? false
+        let soc = appState.displaySocPercent
+        let lowThreshold = appState.surfacePrefs.lowSocThreshold
+        let voltage = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle?.voltage
+        let current = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle?.current
+        let powerW: Double? = {
+            if let r = liveBms { return Double(abs(r.powerW)) }
+            if let p = appState.batteryStatus?.powerW ?? vehicle?.powerW { return abs(p) }
+            return nil
+        }()
+        let tempC = liveBms?.maxTempC ?? appState.batteryStatus?.tempC ?? vehicle?.batteryTempC
+        let eta = appState.currentChargeEta
+        let centralSoc = appState.batteryStatus?.centralBatterySoc ?? vehicle?.centralBatterySoc
+        let healthPct = liveBms?.sohPercent ?? appState.batteryStatus?.healthPercent ?? vehicle?.healthPercent ?? 100
+        let summary = computeMonthlySummary()
+        let greenAccent = Color(red: 0.22, green: 0.88, blue: 0.52)
+        let cyanAccent = Color(red: 0.30, green: 0.88, blue: 0.78)
+        let pageBg = colorScheme == .dark ? Color.black : Color(.systemGroupedBackground)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                // 1. 顶部居中：状态胶囊 + 超大电量数字 + 宽幅渐变发光进度条 + 一行摘要（1:1 复刻 Z-Link 电池页）
+                VStack(spacing: 16) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(isCharging ? greenAccent : (soc <= lowThreshold ? Color.red : Color.blue))
+                            .frame(width: 7, height: 7)
+                        Text(isCharging ? "充电中" : (soc <= lowThreshold ? "电量偏低" : "未充电"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemFill), in: Capsule())
+
+                    HStack(alignment: .top, spacing: 4) {
+                        Text("\(soc)")
+                            .font(.system(size: 76, weight: .light, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.primary)
+                        Text("%")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(Color.secondary)
+                            .padding(.top, 14)
+                    }
+
+                    // 立体发光胶囊进度条 + 0% / 100% 刻度
+                    VStack(spacing: 8) {
+                        GeometryReader { geo in
+                            let ratio = CGFloat(min(100, max(4, soc))) / 100.0
+                            let fillW = max(24, geo.size.width * ratio)
+                            let barColors: [Color] = isCharging
+                                ? [greenAccent, cyanAccent]
+                                : (soc <= lowThreshold ? [Color.red, Color.orange] : [Color.blue, Color.cyan])
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                                    )
+
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: barColors,
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: fillW)
+                                    .shadow(color: barColors[0].opacity(colorScheme == .dark ? 0.55 : 0.30), radius: 10, x: 0, y: 2)
+                                    .overlay(alignment: .trailing) {
+                                        Circle()
+                                            .fill(Color.white.opacity(0.45))
+                                            .frame(width: 14, height: 14)
+                                            .blur(radius: 3)
+                                            .padding(.trailing, 5)
+                                    }
+                            }
+                        }
+                        .frame(height: 28)
+
+                        HStack {
+                            Text("0%")
+                            Spacer()
+                            Text("100%")
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                    }
+
+                    // 进度条下方一行核心摘要
+                    if isCharging {
+                        let pStr = powerW.map { String(format: "%.0f W", $0) } ?? "-- W"
+                        let etaStr = eta.map { "约 \($0.formattedRemaining)后充满" } ?? "充满时间计算中"
+                        Text("\(pStr) · \(etaStr)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    } else {
+                        let fullStr = appState.currentRangeEstimate.fullKm.map { String(format: " · 满电约 %.0f km", $0) } ?? ""
+                        Text(String(format: "预估剩余 %.1f km%@", appState.displayRangeKm, fullStr))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 10)
+
+                // 2. 无框双列核心指标矩阵（对齐图 2：电压/充电电流、充电功率/电池温度、预计充满）
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                    spacing: 24
+                ) {
+                    metricBlock(
+                        title: "电压",
+                        value: voltage.map { String(format: "%.1f", $0) } ?? "--",
+                        unit: "V",
+                        tint: .primary
+                    )
+                    metricBlock(
+                        title: isCharging ? "充电电流" : "实时电流",
+                        value: current.map { String(format: "%.1f", abs($0)) } ?? "0.0",
+                        unit: "A",
+                        tint: .primary
+                    )
+                    metricBlock(
+                        title: isCharging ? "充电功率" : "实时功率",
+                        value: powerW.map { String(format: "%.0f", $0) } ?? "0",
+                        unit: "W",
+                        tint: isCharging ? greenAccent : .primary
+                    )
+                    metricBlock(
+                        title: "电池温度",
+                        value: tempC.map { String(format: "%.0f", $0) } ?? "--",
+                        unit: "°C",
+                        tint: .primary
+                    )
+                    if isCharging {
+                        metricBlock(
+                            title: "预计充满",
+                            value: eta?.formattedRemaining ?? "计算中",
+                            unit: "",
+                            tint: .primary
+                        )
+                    } else {
+                        metricBlock(
+                            title: "预估续航",
+                            value: String(format: "%.1f", appState.displayRangeKm),
+                            unit: "km",
+                            tint: .blue
+                        )
+                    }
+                    if let delta = liveBms?.cellDeltaMv {
+                        metricBlock(
+                            title: "电芯压差",
+                            value: "\(delta)",
+                            unit: "mV",
+                            tint: delta > 50 ? .orange : greenAccent
+                        )
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                Divider().opacity(0.35)
+
+                // 3. 中控电池
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("中控电池")
+                        .font(.footnote)
+                        .foregroundStyle(Color.secondary)
+                    HStack {
+                        Text("电量")
+                            .font(.body)
+                            .foregroundStyle(Color.primary)
+                        Spacer()
+                        Text(centralSoc.map { "\($0)%" } ?? (vehicle?.isOnline == true ? "100%" : "--"))
+                            .font(.body.weight(.medium).monospacedDigit())
+                            .foregroundStyle(Color.primary)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                Divider().opacity(0.35)
+
+                // 4. 充放电记录（点「全部 >」进入完整曲线与历史台账）
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("充放电记录")
+                        .font(.footnote)
+                        .foregroundStyle(Color.secondary)
+                    Button {
+                        AppleHaptics.light()
+                        path.append(.batteryHistory)
+                    } label: {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("充电 \(summary.chargeSessions) 次 · 放电 \(summary.dischargeTrips) 趟")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                Text(String(format: "本月充入 %.1f kWh · 放出 %.1f kWh", summary.chargedKwh, summary.dischargedKwh))
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Text("全部")
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 4)
+
+                Divider().opacity(0.35)
+
+                // 5. 健康度
+                HStack {
+                    Text("健康度")
+                        .font(.body)
+                        .foregroundStyle(Color.primary)
+                    Spacer()
+                    Text("\(healthPct)%")
+                        .font(.body.weight(.medium).monospacedDigit())
+                        .foregroundStyle(Color.primary)
+                }
+                .padding(.horizontal, 4)
+
+                Divider().opacity(0.35)
+
+                // 6. 快捷入口：电池参数设置 & 蓝牙 BMS 20S 单体
+                VStack(spacing: 10) {
+                    Button {
+                        AppleHaptics.light()
+                        path.append(.batteryParameters)
+                    } label: {
+                        HStack {
+                            Label("电池铭牌参数与续航/充电校准", systemImage: "slider.horizontal.3")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        AppleHaptics.light()
+                        path.append(.bmsDetail)
+                    } label: {
+                        HStack {
+                            Label(bmsManager.isConnected ? "查看蓝牙 BMS 20S 单体实时数据" : "连接蓝牙电池 BMS 保护板", systemImage: "bolt.horizontal.circle")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(bmsManager.isConnected ? greenAccent : Color.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 40)
+        }
+        .background(pageBg.ignoresSafeArea())
+        .appleScrollEdgeHaptics()
+        .navigationTitle("电池")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            AppleHaptics.light()
+            await Task { await appState.refreshCurrentVehicleDetail(silent: false) }.value
+        }
+    }
+
+    private func metricBlock(title: String, value: String, unit: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(Color.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 30, weight: .regular, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+        }
+    }
+}
+
 /// 1:1 复刻 Z-Link 电池 BMS 实时详情页（20S 单体电压四列矩阵、MOS/均衡胶囊、6 路温度、剩余/总容量/循环/SOH）与外设扫描管理页
 struct BmsHubAndDetailView: View {
     @EnvironmentObject private var appState: NativeAppState

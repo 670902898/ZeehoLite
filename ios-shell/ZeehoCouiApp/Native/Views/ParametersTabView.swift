@@ -332,6 +332,10 @@ struct ParametersTabView: View {
                     userId: acc.userId
                 )
                 await appState.reloadVehicleSettings()
+                if item.key == "lowPower", let vLow = Int(newValue), (5...50).contains(vLow) {
+                    appState.surfacePrefs.lowSocThreshold = vLow
+                    UserDefaults.standard.removeObject(forKey: "zeehocoui.native.user_low_soc_override.v1")
+                }
                 pendingValues.removeValue(forKey: item.key)
                 appState.showToast("\(item.title) 已下发并回读确认")
             } catch {

@@ -238,21 +238,48 @@ enum WidgetStatusText {
         default: return ("状态未知", .normal)
         }
     }
-    /// 锁车胶囊：只有明确的 1/0 才显示，未知整颗胶囊消失（同 Android 9.2）。
-    static func lockPill(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> String? {
+    /// 语义状态胶囊（对齐 Z-Link 绿/红圆点胶囊：已上锁/座垫已关为绿，未上锁/座垫未关为红）。
+    enum PillTone { case good, alert, neutral }
+
+    struct StatusPillSpec {
+        let text: String
+        let tone: PillTone
+    }
+
+    /// 锁车胶囊：1 = 已上锁（绿），0 = 未上锁（红），未知不显示。
+    static func lockPillSpec(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> StatusPillSpec? {
         switch vehicle?.visibleLockState(at: date, maxAgeSeconds: freshWindow) {
-        case .some(1): return "已锁车"
-        case .some(0): return "未锁车"
+        case .some(1): return StatusPillSpec(text: "已上锁", tone: .good)
+        case .some(0): return StatusPillSpec(text: "未上锁", tone: .alert)
         default: return nil
         }
     }
-    /// 坐垫胶囊：同上（Android 9.3）。
-    static func seatPill(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> String? {
+
+    /// 座垫胶囊：1 = 座垫已关（绿），0 = 座垫未关（红），未知不显示。
+    static func seatPillSpec(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> StatusPillSpec? {
         switch vehicle?.visibleSeatState(at: date, maxAgeSeconds: freshWindow) {
-        case .some(1): return "坐垫已锁"
-        case .some(0): return "坐垫未锁"
+        case .some(1): return StatusPillSpec(text: "座垫已关", tone: .good)
+        case .some(0): return StatusPillSpec(text: "座垫未关", tone: .alert)
         default: return nil
         }
+    }
+
+    /// 兼容旧签名
+    static func lockPill(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> String? {
+        lockPillSpec(vehicle: vehicle, date: date)?.text
+    }
+    static func seatPill(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> String? {
+        seatPillSpec(vehicle: vehicle, date: date)?.text
+    }
+
+    /// 4G 信号有效格数（0 = 离线，1–4 = 在线信号强度；在线但接口未报格数时显示 4 格满格）。
+    static func signalBars(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> Int {
+        guard let vehicle = vehicle else { return 0 }
+        if vehicle.visibleOnlineState(at: date, maxAgeSeconds: freshWindow) == 0 { return 0 }
+        if let raw = vehicle.signalLevel {
+            return max(1, min(4, raw))
+        }
+        return 4
     }
     /// 在线文案：只有明确的离线（0）才说离线；未知按在线（同 Android 9.4）。
     static func onlineText(vehicle: SystemVehicleSnapshot?, date: Date = Date()) -> String {

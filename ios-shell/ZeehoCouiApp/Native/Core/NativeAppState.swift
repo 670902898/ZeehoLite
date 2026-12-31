@@ -99,6 +99,27 @@ struct SystemSurfacePreferences: Codable, Equatable {
     var keepAliveMode: String = "off"        // 默认关闭后台定位保活，用户手动开启后生效
     var showVehicleName: Bool = true
     var showUpdateTime: Bool = true
+    /// 灵动岛未充电时低电量红字提醒阈值（默认 20%，自动与车机「低电量告警阈值」同步，也可单独调整）
+    var lowSocThreshold: Int = 20
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, liveVehicleActivity, liveChargingActivity, independentRefreshEnabled
+        case keepAliveMode, showVehicleName, showUpdateTime, lowSocThreshold
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+        liveVehicleActivity = (try? c.decode(Bool.self, forKey: .liveVehicleActivity)) ?? true
+        liveChargingActivity = (try? c.decode(Bool.self, forKey: .liveChargingActivity)) ?? true
+        independentRefreshEnabled = (try? c.decode(Bool.self, forKey: .independentRefreshEnabled)) ?? true
+        keepAliveMode = (try? c.decode(String.self, forKey: .keepAliveMode)) ?? "off"
+        showVehicleName = (try? c.decode(Bool.self, forKey: .showVehicleName)) ?? true
+        showUpdateTime = (try? c.decode(Bool.self, forKey: .showUpdateTime)) ?? true
+        lowSocThreshold = (try? c.decode(Int.self, forKey: .lowSocThreshold)) ?? 20
+    }
 }
 
 /// 全局应用状态协调中心（单一事实来源：多账号、车库、30s 自动刷新、BMS 自动覆盖电池参数、小组件与单实例灵动岛同步）
@@ -824,7 +845,14 @@ final class NativeAppState: ObservableObject {
         let map = (await mapTask.value).value
         let caps = await capsTask.value
         let powers = await powersTask.value
-        if let map { vehicleSettingsMap = map }
+        if let map {
+            vehicleSettingsMap = map
+            if let vLow = JSONValue.int(map["lowPower"]), (5...50).contains(vLow),
+               UserDefaults.standard.object(forKey: "zeehocoui.native.user_low_soc_override.v1") == nil,
+               surfacePrefs.lowSocThreshold != vLow {
+                surfacePrefs.lowSocThreshold = vLow
+            }
+        }
         if caps.hasLoaded { vehicleCapabilities = caps }
         if !powers.isEmpty { chargePowerOptions = powers }
 
@@ -934,6 +962,12 @@ final class NativeAppState: ObservableObject {
         let suffixRaw = String(vehicle.vinSuffix.filter { $0.isLetter || $0.isNumber }.suffix(6))
         let validSuffix: String? = (4...6).contains(suffixRaw.count) ? suffixRaw : nil
 
+        // 统一使用与车机「低电量告警阈值」联动的提醒阈值，并写入 App Group 供小组件/灵动岛后台共享
+        let effectiveLowSoc = max(5, min(50, surfacePrefs.lowSocThreshold))
+        if let defaults = UserDefaults(suiteName: AppGroup.current()) {
+            defaults.set(effectiveLowSoc, forKey: "zeehocoui.ios.widget-low-soc.v1")
+        }
+
         let vSnap = SystemVehicleSnapshot(
             name: safeName.isEmpty ? "AE3 Pro" : safeName,
             vinDisplaySuffix: validSuffix,
@@ -962,7 +996,9 @@ final class NativeAppState: ObservableObject {
             tireFrontTemp: tireStatus?.frontTempC,
             tireRearTemp: tireStatus?.rearTempC,
             statsUpdatedAt: nowMs,
-            dualDisplay: currentBatteryPrefs.dualBatteryDisplay
+            dualDisplay: currentBatteryPrefs.dualBatteryDisplay,
+            signalLevel: vehicle.signalLevel,
+            lowSocThreshold: effectiveLowSoc
         )
 
         let gaugeSnap: SystemGaugeSnapshot? = ZeehoBleVehicleManager.shared.isGaugeStreaming
@@ -1053,7 +1089,7 @@ final class NativeAppState: ObservableObject {
               let action = obj["action"] as? String {
             if action == "background_refresh" {
                 Task { await refreshCurrentVehicleDetail(silent: true) }
-            } else if ["horn", "seat", "loud"].contains(action) {
+            } else if ["unlock", "lock", "horn", "seat", "loud"].contains(action) {
                 pendingWidgetCommand = action
             }
         }

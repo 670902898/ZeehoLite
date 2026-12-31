@@ -48,6 +48,7 @@ struct ZeehoVehicleEntry: TimelineEntry {
     }
 
     /// 该档位实际使用的统计指标：4×2 只读中号列表、4×4 只读大号列表，空则用该档默认。
+    /// 中号 4×2 若因无胎压导致 tirePair 回退成 total 并与另一格 total 撞车，自动纠正为「上：续航，下：总里程」。
     func statFields(for family: WidgetFamily) -> [WidgetStatField] {
         let configured: [WidgetStatField]
         let defaults: [WidgetStatField]
@@ -60,7 +61,14 @@ struct ZeehoVehicleEntry: TimelineEntry {
         var result: [WidgetStatField] = []
         for field in resolved where !result.contains(field) { result.append(field) }
         for field in defaults where result.count < defaults.count && !result.contains(field) { result.append(field) }
-        return Array(result.prefix(defaults.count))
+        var finalFields = Array(result.prefix(defaults.count))
+        if family == .systemMedium, snapshot?.vehicle?.hasTirePressure != true {
+            let effective = finalFields.map { $0 == .tirePair ? .total : $0 }
+            if effective.count >= 2 && effective[0] == .total && effective[1] == .total {
+                finalFields = [.range, .total]
+            }
+        }
+        return finalFields
     }
 }
 
@@ -375,20 +383,85 @@ enum ZeehoWidgetReader {
 
 // MARK: - 共用小组件元件
 
-/// 锁车/坐垫胶囊（Android widget_pill：全圆角、左右 padding 6dp）。
+/// 锁车/座垫语义圆点胶囊（对齐 Z-Link：已上锁/座垫已关用绿点绿字，未上锁/座垫未关用红点红字）。
 private struct StatePill: View {
     let text: String
+    var tone: WidgetStatusText.PillTone = .neutral
     let colors: WidgetPalette.Colors
     let fontSize: CGFloat
+    var isDark: Bool = false
+
+    private var accentColor: Color {
+        switch tone {
+        case .good:
+            return isDark
+                ? Color(red: 0.24, green: 0.86, blue: 0.48)
+                : Color(red: 0.09, green: 0.62, blue: 0.32)
+        case .alert:
+            return isDark
+                ? Color(red: 1.00, green: 0.36, blue: 0.34)
+                : Color(red: 0.86, green: 0.18, blue: 0.18)
+        case .neutral:
+            return colors.text
+        }
+    }
+
+    private var pillBackground: Color {
+        switch tone {
+        case .good: return accentColor.opacity(isDark ? 0.20 : 0.13)
+        case .alert: return accentColor.opacity(isDark ? 0.22 : 0.13)
+        case .neutral: return colors.pillBg
+        }
+    }
 
     var body: some View {
-        Text(text)
-            .font(.system(size: fontSize))
-            .foregroundColor(colors.text)
-            .lineLimit(1)
-            .padding(.horizontal, WidgetMetrics.pillPadH)
-            .frame(maxHeight: .infinity)
-            .background(Capsule().fill(colors.pillBg))
+        HStack(spacing: 3) {
+            if tone != .neutral {
+                Circle()
+                    .fill(accentColor)
+                    .frame(width: 4.5, height: 4.5)
+            }
+            Text(text)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundColor(accentColor)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 5)
+        .frame(maxHeight: .infinity)
+        .background(Capsule().fill(pillBackground))
+    }
+}
+
+/// 4G 信号强度胶囊（对齐 Z-Link：4G + 4 格阶梯信号条）。
+private struct SignalPill: View {
+    let bars: Int
+    let colors: WidgetPalette.Colors
+    let fontSize: CGFloat
+    var isDark: Bool = false
+
+    private var activeColor: Color {
+        bars > 0 ? (isDark ? .white : colors.text) : colors.muted.opacity(0.45)
+    }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text("4G")
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundColor(bars > 0 ? colors.muted : colors.muted.opacity(0.55))
+                .lineLimit(1)
+            HStack(alignment: .bottom, spacing: 1.3) {
+                ForEach(1...4, id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 0.8, style: .continuous)
+                        .fill(level <= bars ? activeColor : colors.muted.opacity(0.26))
+                        .frame(width: 2.0, height: CGFloat(2.5 + Double(level) * 1.6))
+                }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 5)
+        .frame(maxHeight: .infinity)
+        .background(Capsule().fill(colors.pillBg))
     }
 }
 
@@ -573,21 +646,18 @@ struct ZeehoVehicleWidgetView: View {
             chargeLine(fontSize: WidgetFont.s2Charge)
                 .frame(height: 16)
 
-            // controls：锁车 / 坐垫胶囊（10sp，高 24）
-            HStack(spacing: 0) {
-                if let lock = WidgetStatusText.lockPill(vehicle: v, date: now) {
-                    StatePill(text: lock, colors: colors, fontSize: WidgetFont.s2Pill)
+            // controls：4G + 红绿锁车 / 座垫胶囊（10sp，高 22）
+            HStack(spacing: 3) {
+                let darkMode = entry.isDark(colorScheme)
+                if let lock = WidgetStatusText.lockPillSpec(vehicle: v, date: now) {
+                    StatePill(text: lock.text, tone: lock.tone, colors: colors, fontSize: 9, isDark: darkMode)
                 }
-                if let lock = WidgetStatusText.lockPill(vehicle: v, date: now),
-                   let seat = WidgetStatusText.seatPill(vehicle: v, date: now) {
-                    Spacer().frame(width: 4)
-                    StatePill(text: seat, colors: colors, fontSize: WidgetFont.s2Pill)
-                } else if let seat = WidgetStatusText.seatPill(vehicle: v, date: now) {
-                    StatePill(text: seat, colors: colors, fontSize: WidgetFont.s2Pill)
+                if let seat = WidgetStatusText.seatPillSpec(vehicle: v, date: now) {
+                    StatePill(text: seat.text, tone: seat.tone, colors: colors, fontSize: 9, isDark: darkMode)
                 }
                 Spacer(minLength: 0)
             }
-            .frame(height: 24)
+            .frame(height: 22)
             .padding(.top, 4)
         }
         .padding(contentPad(WidgetMetrics.padSmall))
@@ -601,37 +671,40 @@ struct ZeehoVehicleWidgetView: View {
     private var medium: some View {
         let v = presentation.vehicle
         let now = entry.date
+        let darkMode = entry.isDark(colorScheme)
         let fields = entry.statFields(for: .systemMedium)
+        let bars = WidgetStatusText.signalBars(vehicle: v, date: now)
         return VStack(alignment: .leading, spacing: 0) {
-            // header 一行：标题 10sp bold / 胶囊 / 弹簧 / 时间 / 刷新
-            HStack(spacing: 0) {
+            // header 一行：车名 / 4G信号 / 红绿锁态与座垫胶囊 / 弹簧 / 紧凑时间 / 刷新
+            HStack(spacing: 4) {
                 if entry.showName {
                     Text(v?.name?.isEmpty == false ? v!.name! : WidgetStrings.title)
                         .font(.system(size: WidgetFont.mTitle, weight: .bold))
                         .foregroundColor(colors.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .layoutPriority(3)
+                        .layoutPriority(2)
                 }
-                if let lock = WidgetStatusText.lockPill(vehicle: v, date: now) {
-                    StatePill(text: lock, colors: colors, fontSize: WidgetFont.mPill)
-                        .padding(.leading, 6)
+                SignalPill(bars: bars, colors: colors, fontSize: 8.5, isDark: darkMode)
+                if let lock = WidgetStatusText.lockPillSpec(vehicle: v, date: now) {
+                    StatePill(text: lock.text, tone: lock.tone, colors: colors, fontSize: 8.5, isDark: darkMode)
                 }
-                if let seat = WidgetStatusText.seatPill(vehicle: v, date: now) {
-                    StatePill(text: seat, colors: colors, fontSize: WidgetFont.mPill)
-                        .padding(.leading, 4)
+                if let seat = WidgetStatusText.seatPillSpec(vehicle: v, date: now) {
+                    StatePill(text: seat.text, tone: seat.tone, colors: colors, fontSize: 8.5, isDark: darkMode)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
                 if entry.showTime {
-                    Text(WidgetStatusText.updated(v?.updatedAt, stale: presentation.isStale, now: now))
-                        .font(.system(size: WidgetFont.mUpdated))
+                    let compactTime = WidgetStatusText.updated(v?.updatedAt, stale: presentation.isStale, now: now)
+                        .replacingOccurrences(of: " · 可能已过期", with: "·过期")
+                        .replacingOccurrences(of: " 更新", with: "")
+                    Text(compactTime)
+                        .font(.system(size: WidgetFont.mUpdated).monospacedDigit())
                         .foregroundColor(colors.muted)
                         .lineLimit(1)
-                        .padding(.leading, 4)
+                        .minimumScaleFactor(0.75)
                 }
-                RefreshPill(text: WidgetStrings.refreshAction, width: WidgetMetrics.refreshWidthMedium,
+                RefreshPill(text: WidgetStrings.refreshAction, width: 34,
                             fontSize: WidgetFont.mRefresh, colors: colors)
-                    .padding(.leading, 6)
             }
             .frame(height: 18)
 
@@ -727,21 +800,22 @@ struct ZeehoVehicleWidgetView: View {
             }
             .frame(height: 18)
 
-            // status 行：锁车 / 坐垫胶囊 + 弹簧 + 在线点 + 在线文案
-            HStack(spacing: 0) {
-                if let lock = WidgetStatusText.lockPill(vehicle: v, date: now) {
-                    StatePill(text: lock, colors: colors, fontSize: WidgetFont.lPill)
+            // status 行：4G 信号 / 红绿锁车与座垫胶囊 + 弹簧 + 在线点 + 在线文案
+            HStack(spacing: 4) {
+                let darkMode = entry.isDark(colorScheme)
+                let bars = WidgetStatusText.signalBars(vehicle: v, date: now)
+                SignalPill(bars: bars, colors: colors, fontSize: WidgetFont.lPill, isDark: darkMode)
+                if let lock = WidgetStatusText.lockPillSpec(vehicle: v, date: now) {
+                    StatePill(text: lock.text, tone: lock.tone, colors: colors, fontSize: WidgetFont.lPill, isDark: darkMode)
                 }
-                if let seat = WidgetStatusText.seatPill(vehicle: v, date: now) {
-                    StatePill(text: seat, colors: colors, fontSize: WidgetFont.lPill)
-                        .padding(.leading, 4)
+                if let seat = WidgetStatusText.seatPillSpec(vehicle: v, date: now) {
+                    StatePill(text: seat.text, tone: seat.tone, colors: colors, fontSize: WidgetFont.lPill, isDark: darkMode)
                 }
                 Spacer(minLength: 0)
                 if WidgetStatusText.outageDot(vehicle: v, date: now) {
                     Circle()
                         .fill(colors.dot)
                         .frame(width: 4, height: 4)
-                        .padding(.trailing, 4)
                 }
                 Text(WidgetStatusText.onlineText(vehicle: v, date: now))
                     .font(.system(size: WidgetFont.lPill))
@@ -905,14 +979,16 @@ struct ZeehoVehicleWidgetView: View {
         }
     }
 
-    /// 车控按钮行：解锁 / 锁车 / 鸣笛 / 坐垫（等分）。
+    /// 车控按钮行：左「开锁/关锁」（随锁态动态切换）、中「鸣笛」、右「座垫」。
     @ViewBuilder
     private func controlRow(height: CGFloat, fontSize: CGFloat) -> some View {
         // 交互按钮是 iOS 17+（Button(intent:)）；低系统整行不出现，
         // 不给不可点的假按钮——Android 上这行是真能车的，画个假的更糟。
         if #available(iOS 17.0, *) {
+            let lockState = presentation.vehicle?.visibleLockState(at: entry.date, maxAgeSeconds: WidgetRefreshPolicy.displayMaxAgeSeconds)
+            let commands = ZeehoWidgetCommand.barCommands(lockState: lockState)
             HStack(spacing: 0) {
-                ForEach(Array(ZeehoWidgetCommand.allCases.enumerated()), id: \.element) { index, command in
+                ForEach(Array(commands.enumerated()), id: \.element) { index, command in
                     ZeehoWidgetCommandButton(command: command, fontSize: fontSize, colors: colors,
                                              ownerID: presentation.ownerID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -203,6 +203,7 @@ public enum WidgetDataSource {
             socPercent: vehicle.socPercent,
             fallbackRangeKm: vehicle.rangeKm
         )
+        let savedLowSoc = resolvedWidgetLowSocThreshold()
         let value = SystemVehicleSnapshot(
             name: vehicle.name, vinDisplaySuffix: suffix,
             socPercent: vehicle.socPercent, socUpdatedAt: vehicle.socPercent == nil ? nil : vehicle.sampledAt,
@@ -218,7 +219,9 @@ public enum WidgetDataSource {
             tireFrontBar: vehicle.tireFrontBar, tireRearBar: vehicle.tireRearBar,
             tireFrontTemp: vehicle.tireFrontTemp, tireRearTemp: vehicle.tireRearTemp,
             statsUpdatedAt: statsAt,
-            dualDisplay: SystemSnapshotStore.dualDisplay(expectedOwner: owner))
+            dualDisplay: SystemSnapshotStore.dualDisplay(expectedOwner: owner),
+            signalLevel: vehicle.signalLevel,
+            lowSocThreshold: savedLowSoc)
         // 有效期给足 15 分钟（schema 上限）：扩展自己拉的条目靠 capturedAt 判新旧，
         // expiresAt 只是让 `isStale` 在绘制时有个一致的参考。
         let captured = max(vehicle.sampledAt, statsAt ?? 0)
@@ -248,5 +251,11 @@ public enum WidgetDataSource {
         }
         let usable = max(soc - 5.0, 0.0)
         return floor(fullKm * (usable / 100.0) * 10.0 + 0.5) / 10.0
+    }
+
+    private static func resolvedWidgetLowSocThreshold() -> Int? {
+        guard let defaults = UserDefaults(suiteName: AppGroup.current()) else { return nil }
+        let saved = defaults.integer(forKey: "zeehocoui.ios.widget-low-soc.v1")
+        return (5...50).contains(saved) ? saved : nil
     }
 }

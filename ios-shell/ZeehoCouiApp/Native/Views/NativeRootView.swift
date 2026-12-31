@@ -4,6 +4,7 @@ import UIKit
 /// 应用内所有二级路由枚举（统一由各 Tab 独立的原生 NavigationStack 托管，支持 120Hz 原生边缘侧滑返回）
 enum NativeRoute: Hashable {
     case bigMap
+    case batteryOverview
     case bmsDetail
     case batteryParameters
     case batteryHistory
@@ -372,8 +373,10 @@ private struct NativeWidgetConfirmAlertHost: View {
                     appState.pendingWidgetCommand = nil
                     Task {
                         switch cmd {
+                        case "unlock": await appState.executeRemoteControl(.unlock)
+                        case "lock": await appState.executeRemoteControl(.lock)
                         case "seat": await appState.executeRemoteControl(.openSeat)
-                        case "loud": await appState.executeRemoteControl(.findHorn)
+                        case "horn", "loud": await appState.executeRemoteControl(.findHorn)
                         default: await appState.executeRemoteControl(.findFlash)
                         }
                     }
@@ -381,8 +384,10 @@ private struct NativeWidgetConfirmAlertHost: View {
             } message: {
                 let label: String = {
                     switch appState.pendingWidgetCommand {
-                    case "seat": return "打开当前车辆坐垫锁"
-                    case "loud": return "触发鸣笛闪灯寻车"
+                    case "unlock": return "远程开锁当前车辆"
+                    case "lock": return "远程关锁当前车辆"
+                    case "seat": return "打开当前车辆座垫锁"
+                    case "horn", "loud": return "触发鸣笛寻车"
                     default: return "触发闪灯寻车"
                     }
                 }()
@@ -402,6 +407,8 @@ private struct NativeRouteDestinationView: View {
         switch route {
         case .bigMap:
             VehicleLocationFullMapView()
+        case .batteryOverview:
+            ZLinkBatteryDetailView(path: $path)
         case .bmsDetail:
             BmsHubAndDetailView()
         case .batteryParameters:

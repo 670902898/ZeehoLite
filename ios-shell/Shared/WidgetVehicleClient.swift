@@ -62,6 +62,7 @@ public struct WidgetFetchedVehicle: Equatable, Sendable {
     public var lockState: Int?
     public var seatState: Int?
     public var online: Int?
+    public var signalLevel: Int?
     public var todayMileKm: Double?
     public var lastMileKm: Double?
     public var lastRideMinutes: Double?
@@ -249,6 +250,7 @@ public enum WidgetVehicleClient {
         // 坐垫三态：字段缺失是「未知」而不是「未锁」，与 model.js 的 seatLock 一致。
         out.seatState = home["seatLockState"] == nil ? nil : state(home["seatLockState"])
         out.online = state(home["onlineStatus"])
+        out.signalLevel = parseSignalBars(home)
         out.totalMileKm = nonNegative(number(home["totalRideMile"]))
         out.rangeKm = nonNegative(number(home["hmiRidableMile"]))
         // 充电进度需要厂商确认的会话时间语义；iOS 只做零散采样，未知时保持 nil。
@@ -298,6 +300,32 @@ public enum WidgetVehicleClient {
         // 统计时间只在真的拿到至少一个统计字段时才写；否则保持 nil（缺测合法）。
         out.statsUpdatedAt = hasAnyStatistic(out) ? statsAt : nil
         return .success(out)
+    }
+
+    /// 解析 4G 信号格数（0–4）：优先顶层 gsmRxLevel / signalLevel，其次 iotProperties 里的 GSMRxLevel
+    private static func parseSignalBars(_ home: [String: Any]) -> Int? {
+        func clamp(_ v: Double) -> Int? {
+            guard v.isFinite else { return nil }
+            let iv = Int(v.rounded())
+            if (0...4).contains(iv) { return iv }
+            if iv == 5 { return 4 }
+            // 部分车机返回 CSQ (0..31) 或百分比 (0..100)
+            if (6...31).contains(iv) { return max(1, min(4, (iv + 6) / 7)) }
+            if (32...100).contains(iv) { return max(1, min(4, (iv + 24) / 25)) }
+            return nil
+        }
+        for key in ["gsmRxLevel", "GSMRxLevel", "signalLevel", "signal", "gsmRxLevValue"] {
+            if let d = number(home[key]), let bars = clamp(d) { return bars }
+        }
+        if let list = home["iotProperties"] as? [[String: Any]] {
+            for item in list {
+                let id = (item["identify"] as? String ?? "").lowercased()
+                if id == "gsmrxlevel" || id == "signallevel" || id == "gsmrxlevvalue" {
+                    if let d = number(item["value"]), let bars = clamp(d) { return bars }
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - 内部

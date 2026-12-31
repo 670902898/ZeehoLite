@@ -109,7 +109,8 @@ public enum SystemSnapshotStore {
             rangeKm: vehicle.rangeKm, integral: vehicle.integral, unread: vehicle.unread,
             tireFrontBar: vehicle.tireFrontBar, tireRearBar: vehicle.tireRearBar,
             tireFrontTemp: vehicle.tireFrontTemp, tireRearTemp: vehicle.tireRearTemp,
-            statsUpdatedAt: vehicle.statsUpdatedAt, dualDisplay: display)
+            statsUpdatedAt: vehicle.statsUpdatedAt, dualDisplay: display,
+            signalLevel: vehicle.signalLevel, lowSocThreshold: vehicle.lowSocThreshold)
         return SystemSnapshot(owner: snapshot.owner, capturedAt: snapshot.capturedAt,
             expiresAt: snapshot.expiresAt, vehicle: projected, ride: snapshot.ride, gauge: snapshot.gauge)
     }
@@ -559,7 +560,8 @@ public enum SystemSnapshotStore {
                                       "voltage", "current", "power", "lockState", "seatState", "online",
                                       "todayMileKm", "lastMileKm", "lastRideMinutes", "totalMileKm", "rangeKm",
                                       "integral", "unread", "tireFrontBar", "tireRearBar",
-                                      "tireFrontTemp", "tireRearTemp", "statsUpdatedAt", "dualDisplay"],
+                                      "tireFrontTemp", "tireRearTemp", "statsUpdatedAt", "dualDisplay",
+                                      "signalLevel", "lowSocThreshold"],
                      required: ["updatedAt"])
         }
         if let source = value["gauge"], !(source is NSNull) {

@@ -82,6 +82,10 @@ public struct SystemVehicleSnapshot: Codable, Equatable, Hashable, Sendable {
     public let statsUpdatedAt: Int64?    // 上述统计字段的统一采样时间
     /// 仅用于系统展示的双电倍率；旧快照缺字段时默认单电，原始 current/power 永远保持单倍。
     public let dualDisplay: Bool?
+    /// 4G 信号格数（0–4）；缺测为 nil。
+    public let signalLevel: Int?
+    /// 用户设置的低电量红字提醒阈值（百分比，如 20）；缺测默认按 20% 展示。
+    public let lowSocThreshold: Int?
 
     public init(name: String? = nil, vinDisplaySuffix: String? = nil, socPercent: Double? = nil,
                 socUpdatedAt: Int64? = nil, charging: Bool? = nil, chargingUpdatedAt: Int64? = nil,
@@ -92,7 +96,7 @@ public struct SystemVehicleSnapshot: Codable, Equatable, Hashable, Sendable {
                 totalMileKm: Double? = nil, rangeKm: Double? = nil, integral: Double? = nil, unread: Int? = nil,
                 tireFrontBar: Double? = nil, tireRearBar: Double? = nil,
                 tireFrontTemp: Double? = nil, tireRearTemp: Double? = nil, statsUpdatedAt: Int64? = nil,
-                dualDisplay: Bool? = false) {
+                dualDisplay: Bool? = false, signalLevel: Int? = nil, lowSocThreshold: Int? = nil) {
         self.name = name; self.vinDisplaySuffix = vinDisplaySuffix; self.socPercent = socPercent
         self.socUpdatedAt = socUpdatedAt; self.charging = charging; self.chargingUpdatedAt = chargingUpdatedAt
         self.chargeProgressPercent = chargeProgressPercent; self.chargeProgressUpdatedAt = chargeProgressUpdatedAt
@@ -105,6 +109,8 @@ public struct SystemVehicleSnapshot: Codable, Equatable, Hashable, Sendable {
         self.tireFrontTemp = tireFrontTemp; self.tireRearTemp = tireRearTemp
         self.statsUpdatedAt = statsUpdatedAt
         self.dualDisplay = dualDisplay == true
+        self.signalLevel = signalLevel
+        self.lowSocThreshold = lowSocThreshold
     }
     // 云端时间是接口同步时间，不宣称是传感器时间；缺时间或超过 maxAgeSeconds 一律显示未知。
     //
@@ -293,6 +299,8 @@ public struct SystemSnapshot: Codable, Equatable, Hashable, Sendable {
                   value.lockState.map({ [0, 1].contains($0) }) ?? true,
                   value.seatState.map({ [0, 1].contains($0) }) ?? true,
                   value.online.map({ [0, 1].contains($0) }) ?? true,
+                  value.signalLevel.map({ (0...5).contains($0) }) ?? true,
+                  value.lowSocThreshold.map({ (1...95).contains($0) }) ?? true,
                   value.unread.map({ (0...100_000).contains($0) }) ?? true,
                   sampleTime(value.statsUpdatedAt),
                   value.statsUpdatedAt.map({ $0 <= capturedAt }) ?? true else {

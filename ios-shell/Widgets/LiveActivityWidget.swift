@@ -67,13 +67,61 @@ private struct LiveActivityPresentation {
         speedDisplay ? WidgetValueText.speed(speed) : WidgetValueText.percent(vehicle.soc)
     }
     var primaryLabel: String { speedDisplay ? WidgetStrings.speed : WidgetStrings.soc }
-    var compactLeadingValue: String {
-        guard !speedDisplay else { return primaryText }
-        return WidgetStatValue.resolve(context.state.compactLeading ?? .soc, vehicle: snapshot?.vehicle, date: date).value
+    /// 灵动岛专用高对比语义色（黑底灵动岛清晰醒目）
+    static let islandGreen = Color(red: 0.22, green: 0.86, blue: 0.48)
+    static let islandRed = Color(red: 1.00, green: 0.30, blue: 0.28)
+    static let islandBlue = Color(red: 0.30, green: 0.70, blue: 1.00)
+
+    var isChargingActive: Bool {
+        kind == .charging || vehicle.charging == true
     }
-    var compactTrailingValue: String {
-        guard !speedDisplay else { return elapsedText }
-        return WidgetStatValue.resolve(context.state.compactTrailing ?? .range, vehicle: snapshot?.vehicle, date: date).value
+
+    var lowSocThreshold: Double {
+        Double(snapshot?.vehicle?.lowSocThreshold ?? 20)
+    }
+
+    var isLowBattery: Bool {
+        guard !isChargingActive, let soc = vehicle.soc else { return false }
+        return soc <= lowSocThreshold
+    }
+
+    var socTintColor: Color {
+        if isChargingActive { return Self.islandGreen }
+        return isLowBattery ? Self.islandRed : Self.islandGreen
+    }
+
+    var compactLeadingParts: (value: String, unit: String) {
+        guard !speedDisplay else { return (primaryText, "") }
+        if let soc = vehicle.soc, soc.isFinite {
+            return (String(format: "%.0f", soc), "%")
+        }
+        let stat = WidgetStatValue.resolve(context.state.compactLeading ?? .soc, vehicle: snapshot?.vehicle, date: date)
+        return (stat.value, stat.unit)
+    }
+
+    var compactTrailingParts: (value: String, unit: String) {
+        guard !speedDisplay else { return (elapsedText, "") }
+        if isChargingActive {
+            // 充电时右边固定展示 W 数（对齐 Z-Link：如 720 W；若云端未直报 power 则用 V×I 兜底）
+            if let v = snapshot?.vehicle {
+                let rate = v.dualDisplay == true ? 2.0 : 1.0
+                if let rawPower = v.power ?? v.visiblePower(at: date), rawPower.isFinite, abs(rawPower) > 0.5 {
+                    return (String(format: "%.0f", abs(rawPower * rate)), "W")
+                }
+                if let volt = v.voltage ?? v.visibleVoltage(at: date),
+                   let curr = v.current ?? v.visibleCurrent(at: date),
+                   volt.isFinite, curr.isFinite, abs(volt * curr) > 0.5 {
+                    return (String(format: "%.0f", abs(volt * curr * rate)), "W")
+                }
+            }
+            return ("--", "W")
+        }
+        // 未充电时右边展示与首页同步的续航（如 48.6 km）
+        if let v = snapshot?.vehicle, let rng = v.rangeKm ?? v.visibleRange(at: date), rng.isFinite {
+            return (String(format: "%.1f", rng), "km")
+        }
+        let stat = WidgetStatValue.resolve(context.state.compactTrailing ?? .range, vehicle: snapshot?.vehicle, date: date)
+        return (stat.value, stat.unit)
     }
     var activityStats: [WidgetStatValue] {
         // 锁屏卡片顶部已大号展示当前电量；默认充电统计自动过滤重复的 .soc 并优先补齐实用遥测
@@ -177,6 +225,7 @@ private struct LiveActivityBanner: View {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(presentation.primaryText)
                             .font(.title2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(presentation.socTintColor)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                         Text(WidgetStrings.soc)
@@ -309,7 +358,27 @@ private struct LiveActivityCompactLeading: View {
 
     var body: some View {
         let presentation = LiveActivityPresentation(context: context, date: Date())
-        Text(presentation.compactLeadingValue).font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.55)
+        let parts = presentation.compactLeadingParts
+        let tint = presentation.speedDisplay ? Color.white : presentation.socTintColor
+        HStack(alignment: .firstTextBaseline, spacing: 2) {
+            if !presentation.speedDisplay && presentation.isChargingActive {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(LiveActivityPresentation.islandGreen)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(parts.value)
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                if !parts.unit.isEmpty {
+                    Text(parts.unit)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(tint.opacity(0.9))
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(presentation.accessibilityText)
     }
@@ -321,7 +390,20 @@ private struct LiveActivityCompactTrailing: View {
 
     var body: some View {
         let presentation = LiveActivityPresentation(context: context, date: Date())
-        Text(presentation.compactTrailingValue).font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.55)
+        let parts = presentation.compactTrailingParts
+        let tint = presentation.speedDisplay ? Color.white : LiveActivityPresentation.islandBlue
+        HStack(alignment: .firstTextBaseline, spacing: 1) {
+            Text(parts.value)
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(tint)
+            if !parts.unit.isEmpty {
+                Text(parts.unit)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(tint.opacity(0.9))
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(presentation.accessibilityText)
     }
@@ -333,9 +415,13 @@ private struct LiveActivityMinimal: View {
 
     var body: some View {
         let presentation = LiveActivityPresentation(context: context, date: Date())
-        Text(presentation.primaryText).font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.55)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(presentation.accessibilityText)
+        Text(presentation.primaryText)
+            .font(.caption2.weight(.bold).monospacedDigit())
+            .foregroundStyle(presentation.speedDisplay ? Color.white : presentation.socTintColor)
+            .lineLimit(1)
+            .minimumScaleFactor(0.55)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(presentation.accessibilityText)
     }
 }
 

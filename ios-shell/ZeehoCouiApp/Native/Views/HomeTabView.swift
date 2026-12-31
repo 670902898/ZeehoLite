@@ -702,7 +702,7 @@ private struct HomeHeroMetricsFooterView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(soc)")
                                 .font(.system(size: 42, weight: .bold, design: .rounded))
-                                .foregroundStyle(soc <= 15 ? Color.red : Color.accentColor)
+                                .foregroundStyle(soc <= appState.surfacePrefs.lowSocThreshold ? Color.red : Color.accentColor)
                             Text("%")
                                 .font(.headline)
                                 .foregroundStyle(Color.secondary)
@@ -804,23 +804,38 @@ private struct HomeLiveChargingBannerView: View {
     var body: some View {
         let liveBms = bmsManager.isConnected ? bmsManager.reading : nil
         let isCharging = liveBms?.isCharging ?? vehicle.isCharging
-        if isCharging {
-            let v = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle.voltage
-            let a = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle.current
-            let w = liveBms.map { Double(abs($0.powerW)) } ?? appState.batteryStatus?.powerW.map(abs) ?? vehicle.powerW.map(abs)
-            let eta = appState.currentChargeEta
+        let soc = appState.displaySocPercent
+        let lowThreshold = appState.surfacePrefs.lowSocThreshold
+        let v = liveBms?.voltageV ?? appState.batteryStatus?.voltage ?? vehicle.voltage
+        let a = liveBms?.currentA ?? appState.batteryStatus?.current ?? vehicle.current
+        let w = liveBms.map { Double(abs($0.powerW)) } ?? appState.batteryStatus?.powerW.map(abs) ?? vehicle.powerW.map(abs)
+        let temp = liveBms?.maxTempC ?? appState.batteryStatus?.tempC ?? vehicle.batteryTempC
+        let eta = appState.currentChargeEta
+        let health = liveBms?.sohPercent ?? appState.batteryStatus?.healthPercent ?? vehicle.healthPercent
+        let iconTint: Color = isCharging ? .green : (soc <= lowThreshold ? .red : .blue)
+        let batteryIconName: String = {
+            if isCharging { return "bolt.batteryblock.fill" }
+            if soc < 13 { return "battery.0" }
+            if soc < 38 { return "battery.25" }
+            if soc < 63 { return "battery.50" }
+            if soc < 88 { return "battery.75" }
+            return "battery.100"
+        }()
 
-            Button {
-                path.append(.batteryParameters)
-            } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "bolt.batteryblock.fill")
-                        .font(.title2)
-                        .foregroundStyle(.green)
-                        .frame(width: 44, height: 44)
-                        .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // 常驻首页电池状态栏：充电中显示充电功率与预计充满时间，未充电常驻显示电压/温度/健康度，点击进入 Z-Link 风格电池详情页
+        Button {
+            AppleHaptics.light()
+            path.append(.batteryOverview)
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: batteryIconName)
+                    .font(.title2)
+                    .foregroundStyle(iconTint)
+                    .frame(width: 44, height: 44)
+                    .background(iconTint.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if isCharging {
                         HStack(spacing: 6) {
                             Text("正在充电")
                                 .font(.subheadline.weight(.bold))
@@ -829,6 +844,7 @@ private struct HomeLiveChargingBannerView: View {
                                 Text("约 \(eta.formattedRemaining) 充满（\(eta.formattedFinishClock)）")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
                             }
                         }
                         HStack(spacing: 12) {
@@ -836,19 +852,39 @@ private struct HomeLiveChargingBannerView: View {
                             if let v { Text(String(format: "%.1f V", v)) }
                             if let a { Text(String(format: "%.1f A", abs(a))) }
                         }
-                        .font(.caption)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("电池状态")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.primary)
+                            Text(soc <= lowThreshold ? "电量偏低 · 建议充电" : (liveBms != nil ? "BMS 实时在线" : "状态良好"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(soc <= lowThreshold ? .red : .secondary)
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 12) {
+                            if let v { Text(String(format: "%.1f V", v)) }
+                            if let temp { Text(String(format: "%.0f °C", temp)) }
+                            if let health { Text("健康度 \(health)%") }
+                            if v == nil && temp == nil {
+                                Text(String(format: "剩余续航 %.1f km", appState.displayRangeKm))
+                            }
+                        }
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(Color.secondary)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
                 }
-                .padding(14)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
             }
-            .buttonStyle(.plain)
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
+        .buttonStyle(.plain)
     }
 }
 

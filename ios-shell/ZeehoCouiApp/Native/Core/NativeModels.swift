@@ -103,6 +103,10 @@ struct Vehicle: Identifiable, Equatable, Sendable {
     var isShared: Bool = false
     var greenContribution: String?
     var mmiWifiIp: String?
+    /// 4G 信号格数（0–4）、中控小电池电量（%）、电池健康度（%）
+    var signalLevel: Int?
+    var centralBatterySoc: Int?
+    var healthPercent: Int?
 
     var id: String { "\(ownerAccountId):\(vinNo)" }
     var vinSuffix: String { String(vinNo.suffix(6)) }
@@ -240,6 +244,73 @@ struct Vehicle: Identifiable, Equatable, Sendable {
             || (JSONValue.int(json["bindType"]) == 2)
         self.greenContribution = JSONValue.string(json["greenContribution"] ?? json["green"])
         self.mmiWifiIp = JSONValue.string(json["mmiWifiIp"])
+
+        // 解析 iotProperties 方便读取 4G 信号格数、中控小电池电量与健康度
+        let iotMap = Self.parseIotProperties(json["iotProperties"])
+        self.signalLevel = Self.parseSignalBars(json: json, iot: iotMap)
+        self.centralBatterySoc = Self.parseCentralBatterySoc(json: json, iot: iotMap)
+        self.healthPercent = Self.parseHealthPercent(json: json, iot: iotMap)
+    }
+
+    private static func parseIotProperties(_ raw: Any?) -> [String: Any] {
+        var map: [String: Any] = [:]
+        if let list = raw as? [[String: Any]] {
+            for item in list {
+                if let key = JSONValue.string(item["identify"] ?? item["key"] ?? item["code"]) {
+                    map[key.lowercased()] = item["value"] ?? item["val"]
+                }
+            }
+        } else if let dict = raw as? [String: Any] {
+            for (k, v) in dict {
+                if let sub = v as? [String: Any] {
+                    map[k.lowercased()] = sub["value"] ?? sub["val"] ?? v
+                } else {
+                    map[k.lowercased()] = v
+                }
+            }
+        }
+        return map
+    }
+
+    private static func parseSignalBars(json: [String: Any], iot: [String: Any]) -> Int? {
+        func normalize(_ d: Double) -> Int? {
+            guard d.isFinite else { return nil }
+            let iv = Int(d.rounded())
+            if (0...4).contains(iv) { return iv }
+            if iv == 5 { return 4 }
+            if (6...31).contains(iv) { return max(1, min(4, (iv + 6) / 7)) }
+            if (32...100).contains(iv) { return max(1, min(4, (iv + 24) / 25)) }
+            return nil
+        }
+        let keys = ["gsmRxLevel", "GSMRxLevel", "signalLevel", "signal", "gsmRxLevValue"]
+        for k in keys {
+            if let d = JSONValue.double(json[k] ?? iot[k.lowercased()]), let bars = normalize(d) {
+                return bars
+            }
+        }
+        return nil
+    }
+
+    private static func parseCentralBatterySoc(json: [String: Any], iot: [String: Any]) -> Int? {
+        let keys = ["smallBatterySoc", "centralBatterySoc", "ecuBatterySoc", "tboxBatterySoc",
+                    "controlBatterySoc", "backupBatterySoc", "centerBattery", "smallBattery",
+                    "tboxBattery", "ecuBattery", "centralControlBattery"]
+        for k in keys {
+            if let d = JSONValue.double(json[k] ?? iot[k.lowercased()]), (0...100).contains(d) {
+                return Int(d.rounded())
+            }
+        }
+        return nil
+    }
+
+    private static func parseHealthPercent(json: [String: Any], iot: [String: Any]) -> Int? {
+        let keys = ["soh", "batterySoh", "health", "batteryHealth"]
+        for k in keys {
+            if let d = JSONValue.double(json[k] ?? iot[k.lowercased()]), d > 0 && d <= 100 {
+                return Int(d.rounded())
+            }
+        }
+        return nil
     }
 
     func merged(with detail: Vehicle) -> Vehicle {
@@ -285,6 +356,9 @@ struct Vehicle: Identifiable, Equatable, Sendable {
         copy.isShared = detail.isShared || copy.isShared
         copy.greenContribution = detail.greenContribution ?? copy.greenContribution
         copy.mmiWifiIp = detail.mmiWifiIp ?? copy.mmiWifiIp
+        copy.signalLevel = detail.signalLevel ?? copy.signalLevel
+        copy.centralBatterySoc = detail.centralBatterySoc ?? copy.centralBatterySoc
+        copy.healthPercent = detail.healthPercent ?? copy.healthPercent
         return copy
     }
 
@@ -345,6 +419,8 @@ struct BatteryStatus: Equatable, Sendable {
     var chargeStateCode: Int?
     var rangeKm: Double?
     var totalKwh: Double?
+    var centralBatterySoc: Int?
+    var healthPercent: Int?
 
     static func parse(_ data: [String: Any]) -> BatteryStatus {
         let pack = (data["batteryInfoList"] as? [[String: Any]])?.first
@@ -374,6 +450,18 @@ struct BatteryStatus: Equatable, Sendable {
         let temp = JSONValue.double(field("batteryTemp") ?? field("bmsTemp") ?? field("temp") ?? field("temperature"))
         let range = JSONValue.double(field("hmiRidableMile") ?? field("vehicleRidableMile") ?? field("ridableMileage"))
         let totalKwh = JSONValue.double(field("totalPowerConsumption") ?? field("totalKwh"))
+        let centralSoc: Int? = {
+            for k in ["smallBatterySoc", "centralBatterySoc", "ecuBatterySoc", "tboxBatterySoc", "controlBatterySoc", "backupBatterySoc", "smallBattery", "tboxBattery"] {
+                if let d = JSONValue.double(field(k)), (0...100).contains(d) { return Int(d.rounded()) }
+            }
+            return nil
+        }()
+        let healthPct: Int? = {
+            for k in ["soh", "batterySoh", "health", "batteryHealth"] {
+                if let d = JSONValue.double(field(k)), d > 0 && d <= 100 { return Int(d.rounded()) }
+            }
+            return nil
+        }()
 
         return BatteryStatus(
             soc: soc,
@@ -384,7 +472,9 @@ struct BatteryStatus: Equatable, Sendable {
             isCharging: isCharging,
             chargeStateCode: chargeCode,
             rangeKm: range,
-            totalKwh: totalKwh
+            totalKwh: totalKwh,
+            centralBatterySoc: centralSoc,
+            healthPercent: healthPct
         )
     }
 }

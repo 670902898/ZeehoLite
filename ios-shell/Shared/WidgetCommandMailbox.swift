@@ -36,7 +36,7 @@ public enum ZeehoWidgetCommandMailbox {
     }
 
     // Only actions backed by the shared confirmation and repository path are accepted.
-    private static let actions: Set<String> = ["horn", "seat", "loud"]
+    private static let actions: Set<String> = ["unlock", "lock", "horn", "seat", "loud"]
 
     @discardableResult
     public static func post(_ action: String, ownerID: String) -> Bool {

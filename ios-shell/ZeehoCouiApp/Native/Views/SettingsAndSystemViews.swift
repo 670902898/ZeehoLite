@@ -189,7 +189,21 @@ struct SystemSurfacesSettingsView: View {
                     .disabled(!appState.surfacePrefs.enabled)
                 Toggle("允许小组件后台独立刷新车况", isOn: $appState.surfacePrefs.independentRefreshEnabled)
                     .disabled(!appState.surfacePrefs.enabled)
-                Text("灵动岛采用单实例串行门闩去重队列，彻底杜绝并发跳出多个重复实时活动，并自动同步主页面「软件估算续航」口径。")
+                Stepper(
+                    "低电量红字提醒值：\(appState.surfacePrefs.lowSocThreshold)%",
+                    value: Binding(
+                        get: { appState.surfacePrefs.lowSocThreshold },
+                        set: { newVal in
+                            AppleHaptics.selection()
+                            UserDefaults.standard.set(true, forKey: "zeehocoui.native.user_low_soc_override.v1")
+                            appState.surfacePrefs.lowSocThreshold = newVal
+                        }
+                    ),
+                    in: 5...50,
+                    step: 5
+                )
+                .disabled(!appState.surfacePrefs.enabled)
+                Text("未充电时灵动岛左侧电量默认为绿色，低于该提醒值（同步读取车机「低电量告警阈值」）时自动切换红色；右侧续航固定蓝色。充电时左侧绿色电量、右侧蓝色功率 W。")
                     .font(.caption2)
                     .foregroundStyle(Color.secondary)
             }

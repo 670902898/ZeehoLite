@@ -18,18 +18,25 @@ enum ZeehoWidgetKind {
     static var all: [String] { [vehicle] }
 }
 
-/// 车控动作必须与 common SystemSurfacesController 的 allowlist 保持一致。
+/// 车控动作必须与宿主确认 allowlist 保持一致。
 /// Widget commands only enqueue owner-bound confirmation requests; the host performs them.
 enum ZeehoWidgetCommand: String, CaseIterable, Hashable, Sendable {
-    case horn, seat, loud
+    case unlock, lock, horn, seat, loud
 
     var title: String {
         switch self {
+        case .unlock: return WidgetStrings.controlUnlock
+        case .lock: return WidgetStrings.controlLock
         case .horn: return WidgetStrings.controlHorn
         case .seat: return WidgetStrings.controlSeat
-        case .loud:
-            return Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "大声鸣笛" : "Loud horn"
+        case .loud: return WidgetStrings.controlLoud
         }
+    }
+
+    /// 桌面小组件三键排版：左「开锁/关锁」（随锁态自动切换）、中「鸣笛」、右「座垫」。
+    static func barCommands(lockState: Int?) -> [ZeehoWidgetCommand] {
+        let primaryLockAction: ZeehoWidgetCommand = (lockState == 0) ? .lock : .unlock
+        return [primaryLockAction, .horn, .seat]
     }
 
     /// All currently exposed actions use the soft button style.
