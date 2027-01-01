@@ -80,14 +80,15 @@ final class SameDeviceProbe {
     deinit { transport.stop() }
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
-        let launch = { [weak self] in
-            self?.startOnMain(configuration: configuration, identity: identity, expectsLocalControl: expectsLocalControl)
+        let launch: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.startOnMain(configuration: configuration, identity: identity, expectsLocalControl: expectsLocalControl)
         }
         if Thread.isMainThread { launch() } else { DispatchQueue.main.async(execute: launch) }
     }
 
     func stop() {
-        let halt = { [weak self] in
+        let halt: () -> Void = { [weak self] in
             guard let self else { return }
             guard self.active, self.linked || self.requested || self.controlVerified else {
                 self.stopOnMain()
