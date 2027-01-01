@@ -784,15 +784,15 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         var shortTitle: String {
             switch self {
-            case .auto: return "实景·锁屏切矢量"
-            case .vector: return "纯黑 OLED 矢量"
+            case .auto: return "实景·锁屏高清街图"
+            case .vector: return "全天候高清街图"
             }
         }
 
         var detailTitle: String {
             switch self {
-            case .auto: return "智能双模（亮屏实景地图 · 锁屏自动切纯 CPU 矢量）"
-            case .vector: return "纯黑 OLED 矢量仪表（全天候纯 CPU 省电高对比）"
+            case .auto: return "智能双模（亮屏原生地图 · 锁屏自动切全屏高清街图）"
+            case .vector: return "全天候全屏高清街图（纯 CPU 省电 · 亮/锁屏样式一致）"
             }
         }
     }
