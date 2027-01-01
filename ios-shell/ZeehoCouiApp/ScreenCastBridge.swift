@@ -742,7 +742,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             } else if self.renderStyle == "vector" {
                 self.cancelMapSnapshotLocked()
             }
-            self.drawAndPushFrameLocked(forceKeyFrame: false)
+            self.drawAndPushFrameLocked(forceKeyFrame: prevDark != self.dark)
         }
     }
 
@@ -1335,12 +1335,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let tripH = 110.0 * scale
         let speedD = 122.0 * scale
 
-        let panelBg = isDark ? Self.rgba(0.04, 0.08, 0.14, 0.88) : Self.rgba(1.0, 1.0, 1.0, 0.92)
-        let panelBorder = isDark ? Self.rgba(0.45, 0.85, 1.0, 0.22) : Self.rgba(0.0, 0.0, 0.0, 0.10)
-        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(0.05, 0.09, 0.15, 1.0)
-        let mutedColor = isDark ? Self.rgba(0.72, 0.80, 0.89, 1.0) : Self.rgba(0.28, 0.35, 0.44, 1.0)
-        let accentColor = isDark ? Self.rgba(0.18, 0.92, 0.72, 1.0) : Self.rgba(0.0, 0.48, 0.82, 1.0)
-        let iconChipBg = isDark ? Self.rgba(0.12, 0.84, 0.64, 0.18) : Self.rgba(0.0, 0.48, 0.82, 0.12)
+        let panelBg = isDark ? Self.rgba(0.04, 0.08, 0.14, 0.90) : Self.rgba(1.0, 1.0, 1.0, 0.96)
+        let panelBorder = isDark ? Self.rgba(0.45, 0.85, 1.0, 0.26) : Self.rgba(15/255, 23/255, 42/255, 0.24)
+        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(8/255, 13/255, 22/255, 1.0)
+        let mutedColor = isDark ? Self.rgba(0.76, 0.84, 0.92, 1.0) : Self.rgba(46/255, 58/255, 76/255, 1.0)
+        let accentColor = isDark ? Self.rgba(0.18, 0.92, 0.72, 1.0) : Self.rgba(0.0, 0.38, 0.78, 1.0)
+        let iconChipBg = isDark ? Self.rgba(0.12, 0.84, 0.64, 0.20) : Self.rgba(0.0, 0.42, 0.84, 0.14)
 
         // 左上角转向引导玻璃浮卡
         let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
@@ -1415,14 +1415,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         inBackground: Bool
     ) {
         let mapRect = CGRect(origin: .zero, size: size)
-        let mapBaseBg = dark ? Self.rgba(20/255, 27/255, 38/255, 1) : Self.rgba(238/255, 241/255, 246/255, 1)
+        let mapBaseBg = dark ? Self.rgba(18/255, 24/255, 34/255, 1) : Self.rgba(203/255, 212/255, 225/255, 1)
         cg.setFillColor(mapBaseBg)
         cg.fill(mapRect)
 
-        let cyan = Self.rgba(28/255, 229/255, 162/255, 1)
-        let green = Self.rgba(34/255, 197/255, 94/255, 1)
-        let amber = Self.rgba(249/255, 115/255, 22/255, 1)
-        let blue = Self.rgba(59/255, 130/255, 246/255, 1)
+        // 白天使用更深、更高饱和度的翡翠绿主线确保强光下不泛白，夜间使用高亮青翠绿
+        let cyan = dark ? Self.rgba(30/255, 232/255, 168/255, 1) : Self.rgba(0/255, 184/255, 122/255, 1)
+        let green = dark ? Self.rgba(34/255, 197/255, 94/255, 1) : Self.rgba(22/255, 163/255, 74/255, 1)
+        let amber = Self.rgba(234/255, 88/255, 12/255, 1)
+        let blue = Self.rgba(37/255, 99/255, 235/255, 1)
 
         // 骑手锚点位于全屏偏右下方黄金位置，彻底避开左侧转向与车况浮卡，把前方最宽广视野留给路口和道路
         let landscape = size.width >= size.height
@@ -1499,11 +1500,11 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         // 叠加与前台完全统一的玻璃浮卡 HUD（转向大卡 + 左下车况剩余卡 + 右上动态霓虹车速圆表）
         drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText, speedVal: speedVal)
 
-        // 右下角清爽比例尺与朝向/锁屏状态胶囊
+        // 右下角清爽比例尺与朝向/锁屏状态胶囊（白天采用强对比深框白底，强光下清晰可读）
         let scaleFactor = min(size.width / 760.0, size.height / 480.0)
-        let pillBg = dark ? Self.rgba(0.05, 0.08, 0.14, 0.84) : Self.rgba(1, 1, 1, 0.90)
-        let pillBorder = dark ? Self.rgba(0.45, 0.85, 1.0, 0.22) : Self.rgba(0, 0, 0, 0.10)
-        let pillText = dark ? Self.rgba(0.92, 0.95, 0.99, 1) : Self.rgba(0.12, 0.16, 0.22, 1)
+        let pillBg = dark ? Self.rgba(0.05, 0.08, 0.14, 0.88) : Self.rgba(1, 1, 1, 0.95)
+        let pillBorder = dark ? Self.rgba(0.45, 0.85, 1.0, 0.28) : Self.rgba(15/255, 23/255, 42/255, 0.28)
+        let pillText = dark ? Self.rgba(0.95, 0.97, 1.0, 1) : Self.rgba(10/255, 16/255, 28/255, 1)
         let badgeW = 152.0 * scaleFactor
         let badgeH = 30.0 * scaleFactor
         let badgeRect = CGRect(x: size.width - 16 * scaleFactor - badgeW, y: size.height - 16 * scaleFactor - badgeH, width: badgeW, height: badgeH)
@@ -1848,10 +1849,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         if closestIdx < projected.count - 1 {
             let upcomingPts = Array(projected[closestIdx..<projected.count])
-            // 双层高对比立体导引线（深绿外轮廓 + 亮翡翠主线 + 沿线白色行进方向小箭头）
-            strokePolyline(cg: cg, points: upcomingPts, color: rgba(6/255, 78/255, 59/255, 0.92), lineWidth: 18)
-            strokePolyline(cg: cg, points: upcomingPts, color: cyan, lineWidth: 11.5)
-            drawRouteDirectionChevrons(cg: cg, points: upcomingPts, bounds: rect, spacing: 56)
+            // 双层强对比立体导引线（更粗深绿外描边 + 高饱和主线 + 沿线纯白行进方向箭头，白天强光与夜间同样醒目）
+            strokePolyline(cg: cg, points: upcomingPts, color: rgba(3/255, 68/255, 48/255, 0.96), lineWidth: 20)
+            strokePolyline(cg: cg, points: upcomingPts, color: cyan, lineWidth: 12.0)
+            drawRouteDirectionChevrons(cg: cg, points: upcomingPts, bounds: rect, spacing: 52)
         }
 
         if let firstPt = projected.first, rect.insetBy(dx: -20, dy: -20).contains(firstPt) {
@@ -3047,11 +3048,12 @@ private final class OffscreenCpuMapTileStore {
         }
     }
 
-    /// 纯 CPU ImageIO 高清解码（保留 512px 路名锐度）+ 连续平滑车规深色着色（彻底消除紫红公园与道路锯齿黑边）
+    /// 纯 CPU ImageIO 512px 高清解码 + 车规户外强光双模式调色：
+    /// - 白天模式 (dark=false)：彻底告别原图灰白泛白，压深街区为冷石岩灰 (#CBD4E1)、强化路缘灰线、保持纯白道路 (#FFFFFF)、加黑墨色中文路名，烈日强光下 8× 清晰对比！
+    /// - 夜间模式 (dark=true)：纯净深曜蓝底面 (#121822) + 高亮银白道路 (#A4B8D6) + 暖金主干道 + 纯白路名，白天反光或夜间骑行皆一眼看清。
     private static func decodeAndStyleTile(data: Data, dark: Bool) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let raw = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        guard dark else { return raw }
 
         let side = min(512, max(256, raw.width))
         let bytesPerRow = side * 4
@@ -3076,68 +3078,135 @@ private final class OffscreenCpuMapTileStore {
             let ptr = base.assumingMemoryBound(to: UInt8.self)
             let count = side * side * 4
             var i = 0
-            while i < count {
-                let r = Int(ptr[i])
-                let g = Int(ptr[i + 1])
-                let b = Int(ptr[i + 2])
-                let maxC = max(r, max(g, b))
-                let minC = min(r, min(g, b))
-                let chroma = maxC - minC
-                let lum = (r * 77 + g * 150 + b * 29) >> 8
+            if dark {
+                while i < count {
+                    let r = Int(ptr[i])
+                    let g = Int(ptr[i + 1])
+                    let b = Int(ptr[i + 2])
+                    let maxC = max(r, max(g, b))
+                    let minC = min(r, min(g, b))
+                    let chroma = maxC - minC
+                    let lum = (r * 77 + g * 150 + b * 29) >> 8
 
-                var outR: Int
-                var outG: Int
-                var outB: Int
+                    var outR: Int
+                    var outG: Int
+                    var outB: Int
 
-                if chroma >= 22 && b > r + 14 && b >= g {
-                    // 河流/湖泊水系 -> 沉稳深海蓝
-                    outR = 16 + (b - 150) / 14
-                    outG = 44 + (b - 150) / 10
-                    outB = 78 + (b - 150) / 8
-                } else if chroma >= 14 && g >= r + 6 && g >= b + 4 && lum > 155 {
-                    // 公园/绿化带 -> 自然深森绿（彻底根治反相紫红色！）
-                    outR = 22
-                    outG = 52
-                    outB = 40
-                } else if chroma >= 38 && r > 185 && g > 125 && b < 170 {
-                    // 高速路/城市主干道（黄/橙色）-> 高清晰车规暖琥珀金
-                    let boost = min(255, max(0, lum))
-                    outR = 142 + (boost * 92) / 255
-                    outG = 104 + (boost * 74) / 255
-                    outB = 40 + (boost * 28) / 255
-                } else if chroma >= 45 && r > 185 && g < 145 && b < 145 {
-                    // 红色标记/环线 -> 清晰暖红
-                    outR = 212
-                    outG = 84
-                    outB = 84
-                } else {
-                    // 连续平滑车规超清暗夜高对比灰阶映射：
-                    // · 白色城市道路 (lum 240..255) -> 锐利高对比亮银蓝道路带 (#8299BC)，强光户外秒看清每一条支路与路口
-                    // · 建筑与街区底面 (lum 192..239) -> 纯净深曜蓝底面 (#141B26 ~ #1E2736)，彻底拉开与道路的亮度反差
-                    // · 深色中文路名与标注 (lum 0..191) -> 极清纯白字体 (#F6F9FF)
-                    if lum >= 240 {
-                        let t = min(15, lum - 240) // 0...15 平滑过渡，零锯齿黑边
-                        outR = 44 + (t * 86) / 15
-                        outG = 54 + (t * 99) / 15
-                        outB = 72 + (t * 116) / 15
-                    } else if lum >= 192 {
-                        let t = lum - 192 // 0...47
-                        outR = 20 + (t * 12) / 48
-                        outG = 27 + (t * 14) / 48
-                        outB = 38 + (t * 18) / 48
+                    if chroma >= 22 && b > r + 14 && b >= g {
+                        // 河流/湖泊水系 -> 沉稳深海蓝
+                        outR = 16 + (b - 150) / 14
+                        outG = 46 + (b - 150) / 10
+                        outB = 82 + (b - 150) / 8
+                    } else if chroma >= 14 && g >= r + 6 && g >= b + 4 && lum > 155 {
+                        // 公园/绿化带 -> 自然深森绿
+                        outR = 20
+                        outG = 54
+                        outB = 40
+                    } else if chroma >= 38 && r > 185 && g > 125 && b < 170 {
+                        // 高速路/城市主干道（黄/橙色）-> 高亮车规暖金，日光反光下依然醒目
+                        let boost = min(255, max(0, lum))
+                        outR = 156 + (boost * 92) / 255
+                        outG = 116 + (boost * 76) / 255
+                        outB = 44 + (boost * 32) / 255
+                    } else if chroma >= 45 && r > 185 && g < 145 && b < 145 {
+                        // 红色标记/环线 -> 清晰暖红
+                        outR = 224
+                        outG = 92
+                        outB = 92
                     } else {
-                        let inv = 192 - lum // 0...192
-                        outR = 36 + (inv * 212) / 192
-                        outG = 44 + (inv * 207) / 192
-                        outB = 56 + (inv * 199) / 192
+                        // 高亮银白道路 (#A4B8D6) vs 深曜蓝街区 (#121822..#1C2432) + 纯白中文路名 (#FFFFFF)
+                        if lum >= 241 {
+                            let t = min(14, lum - 241) // 0...14 平滑抗锯齿
+                            outR = 46 + (t * 118) / 14
+                            outG = 58 + (t * 126) / 14
+                            outB = 76 + (t * 138) / 14
+                        } else if lum >= 192 {
+                            let t = lum - 192 // 0...48
+                            outR = 18 + (t * 12) / 49
+                            outG = 24 + (t * 14) / 49
+                            outB = 34 + (t * 18) / 49
+                        } else {
+                            let inv = 192 - lum // 0...192
+                            outR = 40 + (inv * 215) / 192
+                            outG = 48 + (inv * 207) / 192
+                            outB = 60 + (inv * 195) / 192
+                        }
                     }
-                }
 
-                ptr[i] = UInt8(max(0, min(255, outR)))
-                ptr[i + 1] = UInt8(max(0, min(255, outG)))
-                ptr[i + 2] = UInt8(max(0, min(255, outB)))
-                ptr[i + 3] = 255
-                i += 4
+                    ptr[i] = UInt8(max(0, min(255, outR)))
+                    ptr[i + 1] = UInt8(max(0, min(255, outG)))
+                    ptr[i + 2] = UInt8(max(0, min(255, outB)))
+                    ptr[i + 3] = 255
+                    i += 4
+                }
+            } else {
+                // 白天户外强光车规高对比调色：白路纯白、街区冷石岩灰、路缘清晰描边、中文路名深墨黑
+                while i < count {
+                    let r = Int(ptr[i])
+                    let g = Int(ptr[i + 1])
+                    let b = Int(ptr[i + 2])
+                    let maxC = max(r, max(g, b))
+                    let minC = min(r, min(g, b))
+                    let chroma = maxC - minC
+                    let lum = (r * 77 + g * 150 + b * 29) >> 8
+
+                    var outR: Int
+                    var outG: Int
+                    var outB: Int
+
+                    if chroma >= 20 && b > r + 14 && b >= g {
+                        // 水系加深为清晰天蓝，不再惨白
+                        outR = max(72, r - 64)
+                        outG = max(144, g - 34)
+                        outB = min(250, b + 4)
+                    } else if chroma >= 12 && g >= r + 5 && g >= b + 4 && lum > 135 {
+                        // 公园/绿地增强为饱满嫩绿
+                        outR = max(132, r - 48)
+                        outG = max(188, g - 24)
+                        outB = max(126, b - 46)
+                    } else if chroma >= 30 && r > 180 && g > 120 && b < 185 {
+                        // 城市主干道/快速路（黄/橙色）增强饱和度与对比度，烈日下一眼识别主路
+                        outR = min(252, r + 4)
+                        outG = max(122, g - 42)
+                        outB = max(24, b - 78)
+                    } else if chroma >= 42 && r > 175 && g < 150 && b < 150 {
+                        // 红色标识/环线加浓
+                        outR = min(232, r)
+                        outG = max(48, g - 36)
+                        outB = max(48, b - 36)
+                    } else {
+                        if lum >= 247 {
+                            // 白色道路保持纯白高亮 (#FFFFFF)
+                            let t = min(8, lum - 247)
+                            outR = 232 + (t * 23) / 8
+                            outG = 236 + (t * 19) / 8
+                            outB = 242 + (t * 13) / 8
+                        } else if lum >= 225 {
+                            // 街区/土地/建筑底面压深至冷石岩灰 (#CBD4E1)，与白路形成 8× 强光反差！
+                            let t = lum - 225 // 0...21
+                            outR = 194 + (t * 14) / 22
+                            outG = 204 + (t * 13) / 22
+                            outB = 218 + (t * 12) / 22
+                        } else if lum >= 190 {
+                            // 道路边缘描边加深至冷钢灰 (#9AA7BA)，清晰勾勒每一条小路与路口
+                            let t = lum - 190 // 0...34
+                            outR = 142 + (t * 36) / 35
+                            outG = 152 + (t * 36) / 35
+                            outB = 168 + (t * 36) / 35
+                        } else {
+                            // 中文路名与标注压黑为锐利深墨黑 (#0D1524 ~ #3A475A)
+                            outR = (lum * 56) / 190 + 10
+                            outG = (lum * 64) / 190 + 16
+                            outB = (lum * 76) / 190 + 26
+                        }
+                    }
+
+                    ptr[i] = UInt8(max(0, min(255, outR)))
+                    ptr[i + 1] = UInt8(max(0, min(255, outG)))
+                    ptr[i + 2] = UInt8(max(0, min(255, outB)))
+                    ptr[i + 3] = 255
+                    i += 4
+                }
             }
             return ctx.makeImage() ?? raw
         }

@@ -893,17 +893,24 @@ final class NativeNavigationManager: NSObject, ObservableObject {
             pushLiveHudToCastEngine(includeRoute: false)
         }
     }
-    /// 根据导航外观设置（深色 / 浅色 / 跟随系统）实时解析是否使用深色底图
+    /// 根据导航外观设置（跟随系统 / 浅色 / 深色）实时解析深浅底图，保证「智能双模」与「高清矢量」100% 同步一致
     var effectiveDarkMap: Bool {
         switch mapAppearance {
         case .dark: return true
         case .light: return false
         case .system:
-            let style = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .first?.windows.first?.traitCollection.userInterfaceStyle
-                ?? UITraitCollection.current.userInterfaceStyle
-            return style == .dark
+            switch NativeAppState.shared.appearanceMode {
+            case .dark: return true
+            case .light: return false
+            case .system:
+                let sceneStyle = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .first?.traitCollection.userInterfaceStyle
+                if let sceneStyle, sceneStyle != .unspecified {
+                    return sceneStyle == .dark
+                }
+                return UIScreen.main.traitCollection.userInterfaceStyle == .dark
+            }
         }
     }
 
@@ -911,7 +918,12 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         switch mapAppearance {
         case .dark: return true
         case .light: return false
-        case .system: return systemIsDark
+        case .system:
+            switch NativeAppState.shared.appearanceMode {
+            case .dark: return true
+            case .light: return false
+            case .system: return systemIsDark
+            }
         }
     }
     @Published var castHeadingMode: String {
@@ -955,7 +967,7 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     private static let voiceStorage = "zeehocoui.native.nav_voice.v1"
     private static let renderStyleStorage = "zeehocoui.native.cast_render_style.v1"
     private static let darkMapStorage = "zeehocoui.native.cast_dark_map.v1"
-    private static let mapAppearanceStorage = "zeehocoui.native.nav_map_appearance.v1"
+    private static let mapAppearanceStorage = "zeehocoui.native.nav_map_appearance.v2"
     private static let headingModeStorage = "zeehocoui.native.cast_heading_mode.v1"
     private static let resIdStorage = "zeehocoui.native.cast_res_id.v1"
 
@@ -997,9 +1009,8 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         if let savedAppRaw = UserDefaults.standard.string(forKey: Self.mapAppearanceStorage),
            let parsedApp = NavMapAppearance(rawValue: savedAppRaw) {
             self.mapAppearance = parsedApp
-        } else if UserDefaults.standard.object(forKey: Self.darkMapStorage) != nil {
-            self.mapAppearance = UserDefaults.standard.bool(forKey: Self.darkMapStorage) ? .dark : .light
         } else {
+            // 默认跟随系统，与「智能双模」及系统日夜切换完全一致（白天浅色强光高对比 · 夜间深色护眼）
             self.mapAppearance = .system
         }
         self.castHeadingMode = UserDefaults.standard.string(forKey: Self.headingModeStorage) ?? "Route"

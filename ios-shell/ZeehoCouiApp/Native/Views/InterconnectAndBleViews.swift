@@ -83,6 +83,11 @@ struct OffscreenNavCastView: View {
                 navi.pushLiveHudToCastEngine(includeRoute: false)
             }
         }
+        .onChange(of: appState.appearanceMode) { _, _ in
+            if navi.mapAppearance == .system {
+                navi.pushLiveHudToCastEngine(includeRoute: false)
+            }
+        }
         .task {
             if !isMapMounted {
                 try? await Task.sleep(nanoseconds: 220_000_000)
@@ -541,6 +546,25 @@ struct OffscreenNavCastView: View {
                     HStack(spacing: 6) {
                         Button {
                             AppleHaptics.light()
+                            switch navi.mapAppearance {
+                            case .system: navi.mapAppearance = .light
+                            case .light: navi.mapAppearance = .dark
+                            case .dark: navi.mapAppearance = .system
+                            }
+                        } label: {
+                            let iconName: String = navi.mapAppearance == .light
+                                ? "sun.max.fill"
+                                : (navi.mapAppearance == .dark ? "moon.fill" : "circle.lefthalf.filled")
+                            let tintCol: Color = navi.mapAppearance == .light ? Color.orange : Color.accentColor
+                            Label(navi.mapAppearance.title, systemImage: iconName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tintCol)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button {
+                            AppleHaptics.light()
                             navi.castOverviewMode.toggle()
                         } label: {
                             Text(navi.castOverviewMode ? "全览:开" : "全览:关")
@@ -553,7 +577,7 @@ struct OffscreenNavCastView: View {
                             Button {
                                 joinVehicleHotspot(ssid: ssid, password: v.wifiPassword ?? "")
                             } label: {
-                                Label("连热点", systemImage: "wifi")
+                                Label("热点", systemImage: "wifi")
                                     .font(.caption2.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
