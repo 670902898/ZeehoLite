@@ -134,10 +134,12 @@ static NSString *FirstAvailable(id object, NSArray<NSString *> *names, NSUIntege
         void (^handler)(NSString *, NSString *, NSData *) = ^(NSString *a, NSString *b, NSData *data) {
             if (![data isKindOfClass:NSData.class] || data.length > 65536) return;
             NSData *copy = [data copy];
-            DirectAccessoryTransport *strongSelf = weakSelf;
-            if ([strongSelf.generation isEqual:generation] && strongSelf.onData) {
-                strongSelf.onData(copy);
-            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DirectAccessoryTransport *strongSelf = weakSelf;
+                if ([strongSelf.generation isEqual:generation] && strongSelf.onData) {
+                    strongSelf.onData(copy);
+                }
+            });
         };
         id result = nil;
         if (HasMethod(self.client, self.endpointSelector, 6)) {

@@ -252,9 +252,12 @@ private final class ReplayCastServer {
     private let phoneUUID = UUID().uuidString
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
-    private var keepaliveTimers: [DispatchSourceTimer] = []
+    private var controlConnection: NWConnection?
+    private var mediaConnection: NWConnection?
+    private var keepaliveTimer: DispatchSourceTimer?
+    private var nextKeepaliveCode: Int32 = 10
     private var announcementTimer: DispatchSourceTimer?
-    private var staticFrameTimer: DispatchSourceTimer?
+    private var pullIdleTimer: DispatchSourceTimer?
     private var reverseStarted = false
     private var isIosMediaMode = false
     private var config: CastWire.CaptureConfig?
@@ -268,7 +271,8 @@ private final class ReplayCastServer {
     private var lastOrientation: CGImagePropertyOrientation = .up
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
-    /// 严格 IDR 门控的 FIFO 编码帧队列（默认 12 帧缓冲，避免车机 Wi-Fi 抖动触发频繁清队与拖影）
+    private var inFlightEncodes = 0
+    /// 4 帧超低延迟且严格 IDR 门控的 FIFO 队列 + AUD NAL 边界（彻底根治 400ms 延迟拖影与花屏）
     private var frameQueue: [(data: Data, isKey: Bool)] = []
     private var waitingForIDR = true
     private var forceNextKeyFrame = true
@@ -281,12 +285,23 @@ private final class ReplayCastServer {
     private var lastAcceptedSampleAt: CFAbsoluteTime = 0
     private var targetFps: Int = 30
     private var targetBitrateBps: Int = 1_750_000
-    private var maxQueueDepth: Int = 12
+    private var maxQueueDepth: Int = 4
     private var frameIndex: Int32 = 0
     private var paused = false
     private var started = false
     private var startReported = false
     private var listenersReady = 0
+    private static let audNAL = Data([0, 0, 0, 1, 9, 0x10])
+
+    private static func makeVehicleWifiTCPParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterfaceType = .wifi
+        params.prohibitedInterfaceTypes = [.cellular]
+        params.allowLocalEndpointReuse = true
+        return params
+    }
 
     func start(completion: @escaping (Error?) -> Void) {
         queue.async {
@@ -294,8 +309,7 @@ private final class ReplayCastServer {
             do {
                 let requiredEndpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
                 let iosExtraEndpoints = [(CastWire.portIosMedia, "media-ios"), (CastWire.portIosData, "data-ios")]
-                let params = NWParameters.tcp
-                params.allowLocalEndpointReuse = true
+                let params = Self.makeVehicleWifiTCPParameters()
                 for (port, name) in requiredEndpoints {
                     let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: UInt16(port))!)
                     listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, channel: name) }
@@ -369,12 +383,22 @@ private final class ReplayCastServer {
 
     private func encodeBuffer(_ image: CVPixelBuffer, orientation: CGImagePropertyOrientation, pts: CMTime, forceKeyFrame: Bool) {
         guard let encoder = self.encoder, let config = self.config else { return }
+        // 硬件编码背压闸门（最多 2 帧在飞），杜绝 VideoToolbox 内部积压造成运动拖影
+        guard self.inFlightEncodes < 2 else {
+            if forceKeyFrame { self.forceNextKeyFrame = true }
+            return
+        }
         guard let target = self.scaledPixelBuffer(from: image, orientation: orientation, width: config.width, height: config.height) else {
             self.logger.error("Failed to scale ReplayKit frame to negotiated encoder dimensions")
             return
         }
         let props: CFDictionary? = forceKeyFrame ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
-        VTCompressionSessionEncodeFrame(encoder, imageBuffer: target, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        self.inFlightEncodes += 1
+        let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: target, presentationTimeStamp: pts, duration: CMTime(value: 1, timescale: Int32(max(15, self.targetFps))), frameProperties: props, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        if status != noErr {
+            self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
+            self.forceNextKeyFrame = true
+        }
     }
 
     private func publishPreviewIfNeeded(_ image: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
@@ -468,9 +492,10 @@ private final class ReplayCastServer {
         let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
         self.targetFps = fps
         self.targetBitrateBps = bitrateBps
-        self.maxQueueDepth = quality.bufferDepth
-        // 收紧 1.25× 峰值上限 + 2 秒关键帧间隔 + 零编码帧延迟，根治车机解码拥塞与运动拖影
-        let bytesPerSecLimit = max(150_000, (bitrateBps / 8) * 5 / 4)
+        self.maxQueueDepth = 4
+        self.inFlightEncodes = 0
+        // 严格对齐车机稳态流参数：1 秒 GOP 关键帧 + 1× 瞬时码率上限 + 零编码帧延迟 + 4 帧超低延迟队列，彻底消除运动拖影
+        let bytesPerSecLimit = max(120_000, bitrateBps / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
@@ -478,8 +503,8 @@ private final class ReplayCastServer {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -497,7 +522,7 @@ private final class ReplayCastServer {
         guard rsaPrivateKey == nil else { return }
         let attrs: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits: 1024,
+            kSecAttrKeySizeInBits: 2048,
         ]
         var error: Unmanaged<CFError>?
         guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
@@ -537,15 +562,9 @@ private final class ReplayCastServer {
         ensureSessionKeyPair()
         guard let priv = rsaPrivateKey else { return nil }
         let payload = Data(huid.utf8)
-        let blockSize = SecKeyGetBlockSize(priv)
-        guard payload.count <= blockSize - 11 else { return nil }
-        // PKCS#1 v1.5 block type 1 padding matching Java RSA/ECB/PKCS1Padding private-key encrypt.
-        var padded = Data([0x00, 0x01])
-        padded.append(Data(repeating: 0xff, count: blockSize - 3 - payload.count))
-        padded.append(0x00)
-        padded.append(payload)
+        guard !payload.isEmpty, payload.count <= SecKeyGetBlockSize(priv) - 11 else { return nil }
         var error: Unmanaged<CFError>?
-        return SecKeyCreateSignature(priv, .rsaSignatureRaw, padded as CFData, &error) as Data?
+        return SecKeyCreateSignature(priv, .rsaSignatureDigestPKCS1v15Raw, payload as CFData, &error) as Data?
     }
 
     private func phoneInfoReply(for body: Data) -> Data? {
@@ -577,21 +596,71 @@ private final class ReplayCastServer {
     }
 
     private func startKeepalive(on connection: NWConnection) {
+        keepaliveTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, let connection else { return }
-            try? self.send(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
+            guard let self, let connection, self.controlConnection === connection else { return }
+            let seq = self.nextKeepaliveCode
+            self.nextKeepaliveCode &+= 1
+            try? self.send(CastWire.ControlFrame(type: CastWire.msgPing, code: seq), on: connection)
         }
         timer.resume()
-        keepaliveTimers.append(timer)
+        keepaliveTimer = timer
     }
 
     private func accept(_ connection: NWConnection, channel: String) {
         ScreenCastShared.log("\(channel)-connected")
+        if channel == "media" || channel == "media-ios" {
+            if let old = mediaConnection, old !== connection {
+                detachConnection(old, channel: channel)
+            }
+            mediaConnection = connection
+        } else if channel == "data" || channel == "data-ios" {
+            if let old = pendingDataConnection, old !== connection {
+                detachConnection(old, channel: channel)
+            }
+            pendingDataConnection = connection
+            pendingDataPulls = 0
+            sentFirstFrame = false
+        }
         connections.append(connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection else { return }
+            if case .failed = state {
+                self.detachConnection(connection, channel: channel)
+            } else if case .cancelled = state {
+                self.detachConnection(connection, channel: channel)
+            }
+        }
         connection.start(queue: queue)
         receive(connection, channel: channel, buffer: Data())
+    }
+
+    private func detachConnection(_ connection: NWConnection, channel: String) {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        connections.removeAll { $0 === connection }
+        if controlConnection === connection {
+            controlConnection = nil
+            reverseStarted = false
+            keepaliveTimer?.cancel()
+            keepaliveTimer = nil
+        }
+        if mediaConnection === connection {
+            mediaConnection = nil
+        }
+        if pendingDataConnection === connection {
+            pendingDataConnection = nil
+            pendingDataPulls = 0
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            sentFirstFrame = false
+        }
+        if connections.isEmpty {
+            started = false
+            ScreenCastShared.log("vehicle-disconnected")
+        }
     }
 
     private func receive(_ connection: NWConnection, channel: String, buffer: Data) {
@@ -602,7 +671,7 @@ private final class ReplayCastServer {
             if error != nil {
                 ScreenCastShared.log("connection-failed")
                 self.logger.error("broadcast client connection failed")
-                connection.cancel()
+                self.detachConnection(connection, channel: channel)
                 return
             }
             do {
@@ -612,12 +681,15 @@ private final class ReplayCastServer {
                     // 重新归零 Data.startIndex，杜绝切片下标越界崩溃
                     bytes = Data(bytes.dropFirst(consumed))
                 }
-                if complete { connection.cancel(); return }
+                if complete {
+                    self.detachConnection(connection, channel: channel)
+                    return
+                }
                 self.receive(connection, channel: channel, buffer: bytes)
             } catch {
                 ScreenCastShared.log("protocol-failed")
                 self.logger.error("broadcast client sent an invalid protocol frame")
-                connection.cancel()
+                self.detachConnection(connection, channel: channel)
             }
         }
     }
@@ -630,9 +702,10 @@ private final class ReplayCastServer {
             guard bytes.count >= count else { return 0 }
             guard let request = try CastWire.decodeControlFrame(bytes) else { return count }
             switch request.type {
-            case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, 0x00010740, 0x00010040:
+            case CastWire.msgPing, CastWire.msgAck, CastWire.msgInfoA, CastWire.msgInfoB, CastWire.msgQuerySpeed, CastWire.msgRunningLog, CastWire.msgButtonEvent, CastWire.msgSwitchFront, 0x00010740, 0x00010040:
                 try send(CastWire.ControlFrame(type: request.type + 1, code: request.code), on: connection)
                 if request.type == CastWire.msgInfoB {
+                    controlConnection = connection
                     if !reverseStarted {
                         reverseStarted = true
                         let stateBody = (try? JSONSerialization.data(withJSONObject: ["state": 0, "msg": ""])) ?? Data()
@@ -649,9 +722,9 @@ private final class ReplayCastServer {
                         if let d = try? JSONSerialization.data(withJSONObject: ["isMaskVisible": false]) {
                             try send(CastWire.ControlFrame(type: CastWire.msgDisplayMask, code: 5, body: d), on: connection)
                         }
+                        try send(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: 6, body: Data("{\"control\":1}".utf8)), on: connection)
+                        startKeepalive(on: connection)
                     }
-                    try send(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: 6, body: Data("{\"control\":1}".utf8)), on: connection)
-                    startKeepalive(on: connection)
                 }
             case CastWire.msgClientInfoRequest:
                 if let reply = phoneInfoReply(for: request.body) {
@@ -740,42 +813,48 @@ private final class ReplayCastServer {
             ScreenCastShared.log("media-start")
             logger.info("media start accepted; frame pull is active")
             try send(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
-            startStaticFramePumpLocked()
             if let last = lastVideoBuffer {
                 let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
                 forceNextKeyFrame = false
                 encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
             }
             flushPendingDataPull()
-        default: break
+        case CastWire.cmdScreenEvent:
+            break
+        default:
+            try send(CastWire.MediaFrame(command: 0x7F02, serial: request.serial).encoded(), on: connection)
         }
     }
 
-    /// 静止画面保活泵：严格只补发完整 IDR 关键帧（SPS+PPS+IDR），严禁重复发送 P 帧破坏车机 H.264 参考帧队列
-    private func startStaticFramePumpLocked() {
-        staticFrameTimer?.cancel()
+    /// 0x72 拉帧 250ms 超时保活：画面静止无新帧时立即回复 4 字节空帧（0 长度），彻底杜绝车机 10710 读超时断连，且绝不乱插旧关键帧产生重影
+    private func schedulePullIdleKeepaliveIfNeeded() {
+        guard started, pendingDataPulls > 0, frameQueue.isEmpty, pendingDataConnection != nil else {
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            return
+        }
+        guard pullIdleTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(800), repeating: .milliseconds(800))
+        timer.schedule(deadline: .now() + .milliseconds(250))
         timer.setEventHandler { [weak self] in
-            guard let self, self.started, !self.paused else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            if self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
-                if let key = self.lastKeyframe {
-                    self.frameQueue.append((data: key, isKey: true))
-                    self.flushPendingDataPull()
-                } else if let last = self.lastVideoBuffer {
-                    let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
-                    self.forceNextKeyFrame = false
-                    self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
-                }
-            } else if now - self.lastEncodedAt >= 1.2, let last = self.lastVideoBuffer {
-                let nowPts = CMTime(seconds: now, preferredTimescale: 90_000)
+            guard let self else { return }
+            self.pullIdleTimer?.cancel()
+            self.pullIdleTimer = nil
+            guard self.started, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
+            if !self.sentFirstFrame, let last = self.lastVideoBuffer {
+                let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
                 self.forceNextKeyFrame = false
                 self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
             }
+            self.pendingDataPulls -= 1
+            let empty = Data([0, 0, 0, 0])
+            conn.send(content: empty, completion: .contentProcessed { _ in })
+            if self.pendingDataPulls > 0 {
+                self.schedulePullIdleKeepaliveIfNeeded()
+            }
         }
         timer.resume()
-        staticFrameTimer = timer
+        pullIdleTimer = timer
     }
 
     private func send(_ frame: CastWire.ControlFrame, on connection: NWConnection) throws { try send(frame.encoded(), on: connection) }
@@ -783,7 +862,9 @@ private final class ReplayCastServer {
 
     fileprivate func encodedFrame(_ sample: CMSampleBuffer) {
         queue.async { [weak self] in
-            guard let self, self.started else { return }
+            guard let self else { return }
+            self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
+            guard self.started else { return }
             guard CMSampleBufferDataIsReady(sample) else { return }
             guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
             var total = 0
@@ -791,7 +872,8 @@ private final class ReplayCastServer {
             var pointer: UnsafeMutablePointer<Int8>?
             let status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer)
             guard status == noErr, let pointer else { return }
-            var output = Data()
+            var rawAnnexB = Data()
+            var hasAUD = false
             let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
             var offset = 0
             while offset + 4 <= total {
@@ -801,20 +883,27 @@ private final class ReplayCastServer {
                 let b3 = UInt32(bytes[offset + 3])
                 let length = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
                 offset += 4
-                guard offset + length <= total else { return }
-                output.append(contentsOf: [0, 0, 0, 1])
-                output.append(contentsOf: bytes[offset..<(offset + length)])
+                guard length > 0, offset + length <= total else { return }
+                if (bytes[offset] & 0x1F) == 9 { hasAUD = true }
+                rawAnnexB.append(contentsOf: [0, 0, 0, 1])
+                rawAnnexB.append(contentsOf: bytes[offset..<(offset + length)])
                 offset += length
             }
-            guard !output.isEmpty else { return }
+            guard !rawAnnexB.isEmpty else { return }
             var isKey = false
+            var paramSets = Data()
             if let description = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(description) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
                     isKey = true
-                    output = self.parameterSetsData(description) + output
+                    paramSets = self.parameterSetsData(description)
                 }
             }
+            // 每帧补齐 AUD NAL (00 00 00 01 09 10) 界定帧边界，杜绝极核车机硬解缓冲错位产生拖影
+            var output = Data()
+            if !hasAUD { output.append(Self.audNAL) }
+            if isKey { output.append(paramSets) }
+            output.append(rawAnnexB)
             self.lastEncodedAt = CFAbsoluteTimeGetCurrent()
             if isKey {
                 self.waitingForIDR = false
@@ -823,7 +912,7 @@ private final class ReplayCastServer {
                 self.forceNextKeyFrame = true
                 return
             }
-            // FIFO 队列积压保护：按共享缓冲深度（默认 12 帧）控制，避免车机热点小抖动就清队产生拖影
+            // 4 帧超低延迟队列：积压即整队清零并等干净 IDR，零 P 帧损坏、零 400ms 拖影
             if self.frameQueue.count >= self.maxQueueDepth {
                 self.frameQueue.removeAll(keepingCapacity: true)
                 if isKey {
@@ -853,6 +942,8 @@ private final class ReplayCastServer {
                 forceNextKeyFrame = true
                 continue
             }
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
             pendingDataPulls -= 1
             let useExtended = !isIosMediaMode && (config?.extended == true)
             var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtended)
@@ -869,6 +960,9 @@ private final class ReplayCastServer {
             } else {
                 connection.send(content: payload, completion: .contentProcessed { _ in })
             }
+        }
+        if pendingDataPulls > 0 && frameQueue.isEmpty {
+            schedulePullIdleKeepaliveIfNeeded()
         }
     }
 
@@ -903,8 +997,9 @@ private final class ReplayCastServer {
         let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        let params = Self.makeVehicleWifiTCPParameters()
         for host in targets {
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
             conn.stateUpdateHandler = { [weak conn] state in
                 switch state {
                 case .ready:
@@ -955,14 +1050,16 @@ private final class ReplayCastServer {
     }
 
     private func stopLocked() {
-        staticFrameTimer?.cancel()
-        staticFrameTimer = nil
+        pullIdleTimer?.cancel()
+        pullIdleTimer = nil
         announcementTimer?.cancel()
         announcementTimer = nil
+        keepaliveTimer?.cancel()
+        keepaliveTimer = nil
         reverseStarted = false
         isIosMediaMode = false
-        keepaliveTimers.forEach { $0.cancel() }
-        keepaliveTimers.removeAll()
+        controlConnection = nil
+        mediaConnection = nil
         listeners.forEach { $0.cancel() }
         listeners.removeAll()
         connections.forEach { $0.cancel() }
@@ -975,6 +1072,7 @@ private final class ReplayCastServer {
         lastVideoBuffer = nil
         pendingDataConnection = nil
         pendingDataPulls = 0
+        inFlightEncodes = 0
         frameQueue.removeAll(keepingCapacity: false)
         waitingForIDR = true
         forceNextKeyFrame = true
@@ -991,8 +1089,23 @@ private final class ReplayCastServer {
 }
 
 private let replayCastOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-    guard status == noErr, let sampleBuffer, let refcon else { return }
-    Unmanaged<ReplayCastServer>.fromOpaque(refcon).takeUnretainedValue().encodedFrame(sampleBuffer)
+    guard let refcon else { return }
+    let server = Unmanaged<ReplayCastServer>.fromOpaque(refcon).takeUnretainedValue()
+    guard status == noErr, let sampleBuffer else {
+        server.handleEncoderDroppedOrError()
+        return
+    }
+    server.encodedFrame(sampleBuffer)
+}
+
+extension ReplayCastServer {
+    fileprivate func handleEncoderDroppedOrError() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
+            self.forceNextKeyFrame = true
+        }
+    }
 }
 
 private extension Data {

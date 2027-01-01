@@ -1,75 +1,49 @@
 import Foundation
 
-/// 跨启动 CarPlay 会话恢复台账（对齐 ZEENO-1.0.33 v2.1.34）：
-/// 避免上次异常断开/未收 0x4304 导致 iOS 把原端点锁成僵尸会话、后续启动永远连不上 7000 端口。
+/// 跨启动 CarPlay 会话恢复台账：仅在真正建立过 CarPlay 控制会话（didVerifyControl）后才记录，
+/// 避免单次启动失败把后续首连锁在无意义的清场循环里。
 private struct CarPlayRecoveryLedger {
     private static let prefix = "zeeho.carplay.recovery."
 
     var wasLive: Bool
-    var deviceSeed: Int
     var lastDeviceID: String
-    var lastName: String
-    var lastRotation: Int
 
     static func load() -> CarPlayRecoveryLedger {
         let d = UserDefaults.standard
         return CarPlayRecoveryLedger(
             wasLive: d.bool(forKey: prefix + "wasLive"),
-            deviceSeed: d.integer(forKey: prefix + "deviceSeed"),
-            lastDeviceID: d.string(forKey: prefix + "lastDeviceID") ?? "",
-            lastName: d.string(forKey: prefix + "lastName") ?? "",
-            lastRotation: d.integer(forKey: prefix + "lastRotation")
+            lastDeviceID: d.string(forKey: prefix + "lastDeviceID") ?? ""
         )
     }
 
     func save() {
         let d = UserDefaults.standard
         d.set(wasLive, forKey: Self.prefix + "wasLive")
-        d.set(deviceSeed, forKey: Self.prefix + "deviceSeed")
         d.set(lastDeviceID, forKey: Self.prefix + "lastDeviceID")
-        d.set(lastName, forKey: Self.prefix + "lastName")
-        d.set(lastRotation, forKey: Self.prefix + "lastRotation")
     }
 
-    static func markAttached(deviceID: String, name: String, rotation: Int) {
-        var l = load()
-        l.lastDeviceID = deviceID
-        l.lastName = name
-        l.lastRotation = rotation
-        l.save()
+    static func markHealthy(deviceID: String) {
+        CarPlayRecoveryLedger(wasLive: true, lastDeviceID: deviceID).save()
     }
 
-    static func markHealthy() {
-        var l = load()
-        l.wasLive = true
-        l.deviceSeed = 0
-        l.save()
-    }
-
-    static func markStopAcked() {
-        var l = load()
-        l.wasLive = false
-        l.deviceSeed = 0
-        l.lastDeviceID = ""
-        l.lastName = ""
-        l.lastRotation = 0
-        l.save()
-    }
-
-    static func markFailure() {
-        var l = load()
-        l.wasLive = true
-        l.deviceSeed = (l.deviceSeed + 1) % 16
-        l.save()
+    static func markCleanStop() {
+        CarPlayRecoveryLedger(wasLive: false, lastDeviceID: "").save()
     }
 }
 
-/// 后台队列运行的本机 iAP2 配件探针（对齐 ZEENO-1.0.33）：
-/// 1) 优先走本机回环 127.0.0.1 启动 CarPlay，不依赖车机热点，并自动与局域网 IP 交替重试；
-/// 2) 当 Wi-Fi SSID 为空或密码格式不完整时自动跳过 Wi-Fi 组（不再抛 malformed 报错中断）；
-/// 3) 支持 0x4303/0x4304 干净清场与多轮端点 MAC 轮换恢复。
+/// 主线程运行的本机 iAP2 虚拟配件探针（严格对齐原版 CarWithin 主队列 RunLoop 调度）：
+/// - CoreAccessories (`ACCTransportClient`) 必须在主线程创建端点并回调，避免后台队列 XPC 静默丢弃；
+/// - 优先按「真实局域网 IP + Wi-Fi 组 → 真实局域网 IP（无 Wi-Fi 组）→ 127.0.0.1 回环(T2) → 127.0.0.1 虚拟(T8)」顺序自动尝试；
+/// - 每轮给予充足系统协商窗口（20~24s），兼容首次弹出系统 CarPlay 权限确认框。
 final class SameDeviceProbe {
-    private let queue = DispatchQueue(label: "io.github.Tam.zeehocoui.samedevice", qos: .userInitiated)
+    private struct AttemptPlan {
+        let transportType: UInt
+        let address: String
+        let includeWifiTLV: Bool
+        let label: String
+        let timeoutSeconds: TimeInterval
+    }
+
     private let transport = DirectAccessoryTransport()
     private var parser = IAP2Parser()
     private var generation = UUID()
@@ -91,18 +65,11 @@ final class SameDeviceProbe {
     private var receivedVideo = false
     private var expectsLocalControl = true
 
-    private let maxAttempts = 4
+    private var plans: [AttemptPlan] = []
     private var attemptIndex = 0
-    private var rotationBase = 0
-    private var identityRotation = 0
-    private var baseDeviceID = ""
     private var activeDeviceID = ""
-    private var baseName = ""
     private var activeName = ""
-    private var reuseDeviceID = ""
-    private var reuseName = ""
-    private var reuseRotation = 0
-    private var reusingPreviousIdentity = false
+    private var needsStaleCleanup = false
     private var stopToken: UUID?
     private var stopAckHandler: (() -> Void)?
 
@@ -113,31 +80,33 @@ final class SameDeviceProbe {
     deinit { transport.stop() }
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
-        queue.async { [weak self] in
-            self?.startOnQueue(configuration: configuration, identity: identity, expectsLocalControl: expectsLocalControl)
+        let launch = { [weak self] in
+            self?.startOnMain(configuration: configuration, identity: identity, expectsLocalControl: expectsLocalControl)
         }
+        if Thread.isMainThread { launch() } else { DispatchQueue.main.async(execute: launch) }
     }
 
     func stop() {
-        queue.async { [weak self] in
+        let halt = { [weak self] in
             guard let self else { return }
             guard self.active, self.linked || self.requested || self.controlVerified else {
-                self.stopOnQueue()
+                self.stopOnMain()
                 return
             }
-            self.requestSessionStop(timeout: 2.0) { [weak self] acked in
+            self.requestSessionStop(timeout: 1.8) { [weak self] acked in
                 guard let self else { return }
                 if acked {
-                    CarPlayRecoveryLedger.markStopAcked()
+                    CarPlayRecoveryLedger.markCleanStop()
                     self.emitLog("系统已确认 CarPlay 会话结束（0x4304）")
                 }
-                self.stopOnQueue()
+                self.stopOnMain()
             }
         }
+        if Thread.isMainThread { halt() } else { DispatchQueue.main.async(execute: halt) }
     }
 
     func noteStartupMilestone(_ next: CarPlayMediaSession.StartupMilestone) {
-        queue.async { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.active, self.expectsLocalControl, !self.receivedVideo,
                   next.rawValue > (self.milestone?.rawValue ?? -1) else { return }
             self.milestone = next
@@ -145,43 +114,104 @@ final class SameDeviceProbe {
     }
 
     func didVerifyControl() {
-        queue.async { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.active, !self.controlVerified else { return }
             self.controlVerified = true
-            CarPlayRecoveryLedger.markHealthy()
-            self.stage("CarPlay 控制连接已验证（第 \(self.attemptIndex + 1) 轮），等待视频画面")
+            CarPlayRecoveryLedger.markHealthy(deviceID: self.activeDeviceID)
+            self.stage("CarPlay 控制连接已通过验证（第 \(self.attemptIndex + 1) 轮），等待视频画面")
         }
     }
 
     func didReceiveVideo() {
-        queue.async { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.receivedVideo = true
         }
     }
 
-    private func startOnQueue(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool) {
-        stopOnQueue()
+    private func startOnMain(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool) {
+        stopOnMain()
         active = true
         self.identity = identity
         self.configuration = configuration
         self.expectsLocalControl = expectsLocalControl
-        self.baseDeviceID = configuration.deviceID
-        self.baseName = configuration.name
+        self.activeName = configuration.name
         self.attemptIndex = 0
 
         let ledger = CarPlayRecoveryLedger.load()
-        rotationBase = ledger.wasLive ? max(ledger.deviceSeed, 0) + 1 : 0
-        reuseDeviceID = ledger.wasLive ? ledger.lastDeviceID : ""
-        reuseName = ledger.lastName
-        reuseRotation = ledger.lastRotation
+        self.needsStaleCleanup = ledger.wasLive && ledger.lastDeviceID == configuration.deviceID
 
+        self.plans = Self.buildPlans(configuration: configuration, expectsLocalControl: expectsLocalControl)
         emitLog("本机 CoreAccessories 环境：\(DirectAccessoryTransport.environmentSummary())")
+        emitLog("CarPlay 握手计划共 \(plans.count) 轮，优先路径：\(plans.first?.label ?? "默认")")
         beginAttempt()
     }
 
+    private static func buildPlans(configuration: ReceiverConfiguration, expectsLocalControl: Bool) -> [AttemptPlan] {
+        let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
+        let cleanSsid = configuration.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPwd = configuration.password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidWifi = !cleanSsid.isEmpty && (1...32).contains(cleanSsid.utf8.count)
+            && (cleanPwd.isEmpty || (8...63).contains(cleanPwd.utf8.count))
+
+        if !expectsLocalControl {
+            return [AttemptPlan(
+                transportType: 2,
+                address: configuration.address,
+                includeWifiTLV: hasValidWifi,
+                label: "T2·\(configuration.address)",
+                timeoutSeconds: 30.0
+            )]
+        }
+
+        var list: [AttemptPlan] = []
+        if hasRealWifi && hasValidWifi {
+            // 第 1 轮：严格对齐原版 CarWithin 实测成功路径（T2 + 真实 Wi-Fi IP + Wi-Fi 凭证组）
+            list.append(AttemptPlan(
+                transportType: 2,
+                address: configuration.address,
+                includeWifiTLV: true,
+                label: "T2·\(configuration.address)+WiFi(\(cleanSsid))",
+                timeoutSeconds: 22.0
+            ))
+            // 第 2 轮：真实 Wi-Fi IP 但省略 Wi-Fi 组（防止 2.4G 车机热点被 5GHz 信道字段干扰）
+            list.append(AttemptPlan(
+                transportType: 2,
+                address: configuration.address,
+                includeWifiTLV: false,
+                label: "T2·\(configuration.address)·无WiFi组",
+                timeoutSeconds: 18.0
+            ))
+        } else if hasRealWifi {
+            list.append(AttemptPlan(
+                transportType: 2,
+                address: configuration.address,
+                includeWifiTLV: false,
+                label: "T2·\(configuration.address)",
+                timeoutSeconds: 22.0
+            ))
+        }
+        // 回环路径：不依赖外部 Wi-Fi 热点也可在本机拉起 CarPlay 预览与触控
+        list.append(AttemptPlan(
+            transportType: 2,
+            address: "127.0.0.1",
+            includeWifiTLV: false,
+            label: "T2·127.0.0.1回环",
+            timeoutSeconds: 16.0
+        ))
+        list.append(AttemptPlan(
+            transportType: 8,
+            address: "127.0.0.1",
+            includeWifiTLV: false,
+            label: "T8·127.0.0.1虚拟通道",
+            timeoutSeconds: 14.0
+        ))
+        return list
+    }
+
     private func beginAttempt() {
-        guard active, let configuration, identity != nil else { return }
+        guard active, let configuration, identity != nil, attemptIndex < plans.count else { return }
+        let plan = plans[attemptIndex]
         let run = UUID()
         generation = run
         transport.onData = nil
@@ -203,38 +233,17 @@ final class SameDeviceProbe {
         stopToken = nil
         stopAckHandler = nil
 
-        if attemptIndex == 0, !reuseDeviceID.isEmpty {
-            reusingPreviousIdentity = true
-            identityRotation = reuseRotation
-            activeDeviceID = reuseDeviceID
-            activeName = reuseName.isEmpty ? baseName : reuseName
-        } else {
-            reusingPreviousIdentity = false
-            identityRotation = rotationBase + attemptIndex
-            activeDeviceID = Self.rotatedDeviceID(baseDeviceID, rotation: identityRotation)
-            activeName = baseName
-        }
-        CarPlayRecoveryLedger.markAttached(deviceID: activeDeviceID, name: activeName, rotation: identityRotation)
+        // 第 1 轮沿用稳定 deviceID（避免每次都弹出新 CarPlay 配件授权），失败重试再轮换尾字节清场
+        activeDeviceID = Self.rotatedDeviceID(configuration.deviceID, rotation: attemptIndex)
 
-        let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
-        // 四通道智能握手矩阵（优先 127.0.0.1 纯回环，绝不先发 Wi-Fi channel 36 干扰车机 2.4G 热点！）：
-        // 第 1 轮：Wi-Fi WirelessCarPlay(type=2) + 127.0.0.1 本机回环（免 Wi-Fi TLV，首连最快）
-        // 第 2 轮：虚拟直连通道(type=8) + 127.0.0.1 本机回环
-        // 第 3 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP（免 Wi-Fi TLV，不触发系统重切信道）
-        // 第 4 轮：Wi-Fi WirelessCarPlay(type=2) + 真实局域网 IP + Wi-Fi TLV（兜底旧系统路径）
-        let transportType: UInt = (attemptIndex == 1) ? 8 : 2
-        let targetAddr = sessionAddress(configuration)
-        let modeDesc = "T\(transportType)·\(targetAddr == "127.0.0.1" ? "127.0.0.1 回环" : targetAddr)"
         transport.onData = { [weak self] data in
-            self?.queue.async { [weak self] in
-                self?.receive(data)
-            }
+            self?.receive(data)
         }
         do {
-            try transport.start(withIdentifier: activeDeviceID, transportType: transportType)
-            stage("已创建本机配件端点（第 \(attemptIndex + 1)/\(maxAttempts) 轮 · \(modeDesc)），等待 iOS 响应 iAP2")
+            try transport.start(withIdentifier: activeDeviceID, transportType: plan.transportType)
+            stage("已创建本机配件端点（第 \(attemptIndex + 1)/\(plans.count) 轮 · \(plan.label)），等待 iOS 响应 iAP2")
             try transport.send(IAP2Packet.presence)
-            queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self, self.active, self.generation == run else { return }
                 do {
                     let syn = IAP2Packet(control: 0x80, sequence: self.sequence, acknowledgement: 0, session: 0,
@@ -244,18 +253,16 @@ final class SameDeviceProbe {
                     self.finish("本机传输写入失败：\(error.localizedDescription)")
                 }
             }
-            // 快速无响应检测：若 5 秒内系统连 iAP2 链路(SYN) 都未回应，立刻切换下一通道，避免卡死 50 秒假握手
-            queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            // 若 6 秒内连最基础的 iAP2 SYN 都没回应，说明当前传输通道未被系统响应，快速切换下一轮
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.linked, !self.controlVerified else { return }
-                self.emitLog("第 \(self.attemptIndex + 1) 轮（\(modeDesc)）5 秒未收到 iOS iAP2 链路应答，快速切换通道")
+                self.emitLog("第 \(self.attemptIndex + 1) 轮（\(plan.label)）6 秒无 iAP2 链路应答，切换通道重试")
                 self.handleControlTimeout(run)
             }
-            let controlTimeout: TimeInterval = (attemptIndex < 2) ? 11.0 : 12.0
-            queue.asyncAfter(deadline: .now() + controlTimeout) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + plan.timeoutSeconds) { [weak self] in
                 guard let self, self.active, self.generation == run, self.expectsLocalControl, !self.controlVerified else { return }
                 self.handleControlTimeout(run)
             }
-            _ = hasRealWifi
         } catch {
             finish("本机配件传输失败：\(error.localizedDescription)")
         }
@@ -263,18 +270,18 @@ final class SameDeviceProbe {
 
     private func handleControlTimeout(_ run: UUID) {
         guard active, generation == run, expectsLocalControl, !controlVerified else { return }
-        emitLog("第 \(attemptIndex + 1)/\(maxAttempts) 轮超时（链路=\(linked ? "通" : "无")，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）")
-        guard attemptIndex + 1 < maxAttempts else {
+        emitLog("第 \(attemptIndex + 1)/\(plans.count) 轮超时（链路=\(linked ? "通" : "无")，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）")
+        guard attemptIndex + 1 < plans.count else {
             if !linked {
-                finish("iOS 未响应本机 iAP2 虚拟配件（4 轮均无链路应答）。这通常是因为全能签/个人签名证书缺少 CoreAccessories 私有权限（仅巨魔或特权签名可拉起本机 CarPlay）；极核仪表投屏导航与屏幕镜像不受影响。")
+                finish("iOS 未响应本机 iAP2 虚拟配件（\(plans.count) 轮均无链路应答）。请在系统设置确认「通用 → CarPlay 车载」与「屏幕使用时间 → 内容和隐私访问限制」未禁用 CarPlay；若当前签名限制了私有 CoreAccessories XPC，可切用「手机镜像」或「投屏导航」。")
             } else {
-                finish("CarPlay 控制连接未建立（链路=通，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）。请检查车机 Wi-Fi 名称与密码后重试。")
+                finish("CarPlay 控制连接未建立（链路=通，认证=\(authenticated ? "通" : "无")，识别=\(identified ? "通" : "无")，0x4301=\(requested ? "已发" : "未发")）。请确认已连接 Wi-Fi 且未禁用本地网络权限后重试。")
             }
             return
         }
         attemptIndex += 1
-        stage("正在清场并切换通道重试 CarPlay（第 \(attemptIndex + 1)/\(maxAttempts) 轮）…")
-        requestSessionStop(timeout: 1.5) { [weak self] _ in
+        stage("正在切换通道重试 CarPlay（第 \(attemptIndex + 1)/\(plans.count) 轮）…")
+        requestSessionStop(timeout: 1.2) { [weak self] _ in
             guard let self, self.active else { return }
             self.beginAttempt()
         }
@@ -297,7 +304,7 @@ final class SameDeviceProbe {
             self.stopAckHandler = nil
             completion(true)
         }
-        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self, self.stopToken == token else { return }
             self.stopToken = nil
             self.stopAckHandler = nil
@@ -305,7 +312,7 @@ final class SameDeviceProbe {
         }
     }
 
-    private func stopOnQueue() {
+    private func stopOnMain() {
         active = false
         generation = UUID()
         transport.onData = nil
@@ -330,35 +337,24 @@ final class SameDeviceProbe {
         stopAckHandler = nil
     }
 
-    private func sessionAddress(_ configuration: ReceiverConfiguration) -> String {
-        guard expectsLocalControl else { return configuration.address }
-        let hasRealWifi = !configuration.address.isEmpty && configuration.address != "127.0.0.1"
-        // 第 1/2 轮 (0, 1) 优先走 127.0.0.1 本机回环；第 3/4 轮 (2, 3) 再尝试真实 Wi-Fi IPv4
-        if attemptIndex >= 2 && hasRealWifi {
-            return configuration.address
-        }
-        return "127.0.0.1"
-    }
-
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
-        let address = sessionAddress(configuration)
+        guard attemptIndex < plans.count else { return }
+        let plan = plans[attemptIndex]
         let cleanSsid = configuration.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPwd = configuration.password.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 仅在第 4 轮兜底才携带 Wi-Fi TLV，前 3 轮省略 Wi-Fi 组以防 iOS 尝试按信道 36 重新关联车机 2.4G 热点导致断连
-        let validPwd = cleanPwd.isEmpty || (8...63).contains(cleanPwd.utf8.count)
         let wifi: AccessoryMessages.WiFi?
-        if attemptIndex == 3 && !cleanSsid.isEmpty && (1...32).contains(cleanSsid.utf8.count) && validPwd && address != "127.0.0.1" {
+        if plan.includeWifiTLV && !cleanSsid.isEmpty {
             wifi = try? AccessoryMessages.WiFi(ssid: cleanSsid, password: cleanPwd, channel: configuration.wifiChannel)
         } else {
             wifi = nil
         }
         try send(AccessoryMessages.startSession(
-            address: address,
+            address: plan.address,
             port: configuration.port,
             deviceID: activeDeviceID,
             wifi: wifi
         ))
-        emitLog("已发送 0x4301 启动 CarPlay：\(address):\(configuration.port)（Wi-Fi 组=\(wifi != nil ? cleanSsid : "省略/回环模式")）")
+        emitLog("已发送 0x4301 启动 CarPlay：\(plan.address):\(configuration.port)（Wi-Fi 组=\(wifi != nil ? cleanSsid : "省略")）")
     }
 
     private static func rotatedDeviceID(_ base: String, rotation: Int) -> String {
@@ -371,25 +367,18 @@ final class SameDeviceProbe {
     }
 
     private func emitLog(_ message: String) {
-        DispatchQueue.main.async { [weak self] in self?.onLog?(message) }
+        onLog?(message)
     }
 
     private func stage(_ message: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.onLog?(message)
-            self?.onStage?(message)
-        }
+        onLog?(message)
+        onStage?(message)
     }
 
     private func finish(_ message: String) {
-        if linked || requested || controlVerified {
-            CarPlayRecoveryLedger.markFailure()
-        }
-        stopOnQueue()
-        DispatchQueue.main.async { [weak self] in
-            self?.onLog?(message)
-            self?.onFinished?(message)
-        }
+        stopOnMain()
+        onLog?(message)
+        onFinished?(message)
     }
 
     private func ack() throws {
@@ -480,11 +469,12 @@ final class SameDeviceProbe {
             guard authenticated, identified else { throw ProtocolError.malformed("认证或识别完成前收到 CarPlay 可用通知") }
             if controlVerified || carPlayRequestStarted { return }
             carPlayRequestStarted = true
-            if reusingPreviousIdentity {
-                emitLog("沿用上次端点：先发 0x4303 清场旧会话…")
-                requestSessionStop(timeout: 2.0) { [weak self] acked in
+            if needsStaleCleanup && attemptIndex == 0 {
+                needsStaleCleanup = false
+                emitLog("检测到上次异常退出，先发 0x4303 清场旧会话…")
+                requestSessionStop(timeout: 1.5) { [weak self] acked in
                     guard let self, self.active else { return }
-                    if acked { CarPlayRecoveryLedger.markStopAcked() }
+                    if acked { CarPlayRecoveryLedger.markCleanStop() }
                     do { try self.sendStartRequests(configuration) }
                     catch { self.finish("CarPlay 启动请求失败：\(error.localizedDescription)") }
                 }
@@ -497,13 +487,13 @@ final class SameDeviceProbe {
     }
 
     private func sendStartRequests(_ configuration: ReceiverConfiguration) throws {
-        guard !requested else { return }
-        reusingPreviousIdentity = false
+        guard !requested, attemptIndex < plans.count else { return }
+        let plan = plans[attemptIndex]
         try requestSession(configuration)
         if expectsLocalControl {
             let run = generation
-            for delay in [2.2, 4.8] {
-                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            for delay in [2.5, 5.5, 9.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.active, self.generation == run, !self.controlVerified else { return }
                     do { try self.requestSession(configuration) }
                     catch { self.finish("会话重试失败：\(error.localizedDescription)") }
@@ -511,7 +501,6 @@ final class SameDeviceProbe {
             }
         }
         requested = true
-        let addr = sessionAddress(configuration)
-        stage("已请求在 \(addr):\(configuration.port) 启动 CarPlay，等待 iPhone 控制连接")
+        stage("已请求在 \(plan.address):\(configuration.port) 启动 CarPlay，等待 iPhone 控制连接")
     }
 }

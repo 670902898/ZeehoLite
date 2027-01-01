@@ -66,33 +66,55 @@ enum WiFiCredentials {
 }
 
 /// Persistent receiver key, independent of the accessory certificate identity.
+/// 自动兼容侧载/全能签环境：若 Keychain 返回 -34018 或不可写，自动无感降级到 UserDefaults 持久化，绝不阻断 CarPlay 启动。
 final class AirPlayCredentials {
     let signingKey: Curve25519.Signing.PrivateKey
     let identifier: String
+    private static let fallbackIdentityKey = "zeeho.carplay.airplay_identity_fallback.v1"
+    private static let fallbackControllersKey = "zeeho.carplay.controllers_fallback.v1"
+    private static let fallbackLock = NSLock()
+
+    private func pairingAccount(_ identifier: String) -> String {
+        SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
     private func pairingQuery(_ identifier: String) -> [String: Any] {
-        let account = SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
         return [kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: "local.tds.carkit.controllers", kSecAttrAccount as String: account]
+                kSecAttrService as String: "local.tds.carkit.controllers", kSecAttrAccount as String: pairingAccount(identifier)]
     }
     func controller(_ identifier: String) throws -> Curve25519.Signing.PublicKey? {
         var query = pairingQuery(identifier); query[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        if status == errSecSuccess, let data = result as? Data {
+            return try Curve25519.Signing.PublicKey(rawRepresentation: data)
         }
-        return try Curve25519.Signing.PublicKey(rawRepresentation: data)
+        let account = pairingAccount(identifier)
+        Self.fallbackLock.lock()
+        let dict = UserDefaults.standard.dictionary(forKey: Self.fallbackControllersKey) as? [String: Data]
+        let fallbackData = dict?[account]
+        Self.fallbackLock.unlock()
+        if let fallbackData {
+            return try Curve25519.Signing.PublicKey(rawRepresentation: fallbackData)
+        }
+        return nil
     }
     func saveController(_ identifier: String, key: Data) throws {
         if let existing = try controller(identifier) {
-            guard existing.rawRepresentation == key else { throw ProtocolError.malformed(CWL("已配对控制端的密钥发生变化")) }
-            return
+            if existing.rawRepresentation == key { return }
+            // 允许配对控制端密钥平滑更新，避免重装/清缓存后卡死 Pair-Setup
+            SecItemDelete(pairingQuery(identifier) as CFDictionary)
         }
         var item = pairingQuery(identifier); item[kSecValueData as String] = key
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        if status != errSecSuccess {
+            let account = pairingAccount(identifier)
+            Self.fallbackLock.lock()
+            var dict = (UserDefaults.standard.dictionary(forKey: Self.fallbackControllersKey) as? [String: Data]) ?? [:]
+            dict[account] = key
+            UserDefaults.standard.set(dict, forKey: Self.fallbackControllersKey)
+            Self.fallbackLock.unlock()
+        }
     }
     init() throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
@@ -100,17 +122,38 @@ final class AirPlayCredentials {
         var lookup = query; lookup[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &result)
-        if status == errSecSuccess, let data = result as? Data {
-            let values = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-            guard let key = values?["key"] as? Data, let id = values?["id"] as? String else { throw ProtocolError.malformed(CWL("已存储的 AirPlay 身份无效")) }
-            signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: key); identifier = id
-        } else if status == errSecItemNotFound {
-            signingKey = Curve25519.Signing.PrivateKey(); identifier = UUID().uuidString
-            let data = try PropertyListSerialization.data(fromPropertyList: ["key": signingKey.rawRepresentation, "id": identifier], format: .binary, options: 0)
-            var item = query; item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let stored = SecItemAdd(item as CFDictionary, nil)
-            guard stored == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(stored)) }
-        } else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        if status == errSecSuccess, let data = result as? Data,
+           let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let key = values["key"] as? Data, let id = values["id"] as? String,
+           let parsedKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: key) {
+            signingKey = parsedKey
+            identifier = id
+            return
+        }
+
+        // Keychain 缺失或返回 -34018 时，优先从 UserDefaults 恢复，确保同一台手机重连无需重新配对
+        Self.fallbackLock.lock()
+        let savedData = UserDefaults.standard.data(forKey: Self.fallbackIdentityKey)
+        Self.fallbackLock.unlock()
+        if let savedData,
+           let values = try? PropertyListSerialization.propertyList(from: savedData, format: nil) as? [String: Any],
+           let key = values["key"] as? Data, let id = values["id"] as? String,
+           let parsedKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: key) {
+            signingKey = parsedKey
+            identifier = id
+            return
+        }
+
+        signingKey = Curve25519.Signing.PrivateKey()
+        identifier = UUID().uuidString
+        let data = try PropertyListSerialization.data(fromPropertyList: ["key": signingKey.rawRepresentation, "id": identifier], format: .binary, options: 0)
+        var item = query; item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let stored = SecItemAdd(item as CFDictionary, nil)
+        if stored != errSecSuccess {
+            Self.fallbackLock.lock()
+            UserDefaults.standard.set(data, forKey: Self.fallbackIdentityKey)
+            Self.fallbackLock.unlock()
+        }
     }
 }

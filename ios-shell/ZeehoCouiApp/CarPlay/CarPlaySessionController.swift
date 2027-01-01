@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import CryptoKit
@@ -149,6 +150,7 @@ final class CarPlaySessionController {
             ZeehoCarPlayInstrumentBridge.shared.stop()
             onDashboardState?(false, "仅本机预览（未开启极核仪表投屏）")
         }
+        log("准备启动 CarPlay：IP=\(address)，SSID=\(ssid.isEmpty ? "空" : ssid)，仪表投屏=\(castToDashboard ? "开" : "仅本机预览")，FPS=\(cfgFps)")
         queue.async { [weak self] in self?.begin(configuration: config, identity: identity) }
         return true
     }
@@ -178,9 +180,9 @@ final class CarPlaySessionController {
                 guard let self, let probe, self.isCurrent(run) else { return }
                 probe.start(configuration: live, identity: identity, expectsLocalControl: true)
             }
-            self.queue.asyncAfter(deadline: .now() + 60) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + 90) { [weak self] in
                 guard let self, self.isCurrent(run), !self.previewReady else { return }
-                self.fail("CarPlay 60 秒内视频预览未就绪", generation: run)
+                self.fail("CarPlay 90 秒内视频预览未就绪", generation: run)
             }
         }
     }
@@ -278,10 +280,33 @@ final class CarPlaySessionController {
 
     private func requestKeyFrame() { queue.async { [weak self] in self?.sessions.values.forEach { _ = $0.media?.requestKeyFrame() } } }
 
+    private static func normalizeIPv4Peer(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pct = s.firstIndex(of: "%") {
+            s = String(s[..<pct])
+        }
+        if s.hasPrefix("::ffff:") || s.hasPrefix("::FFFF:") {
+            s = String(s.dropFirst(7))
+        }
+        if s == "::1" || s.isEmpty {
+            return "127.0.0.1"
+        }
+        var addr = in_addr()
+        if inet_pton(AF_INET, s, &addr) == 1 {
+            return s
+        }
+        return ReceiverConfiguration.wifiIPv4Address() ?? "127.0.0.1"
+    }
+
     private func startListener(configuration: ReceiverConfiguration, identity: AccessoryIdentity, generation: UUID, usesAutomaticPort: Bool = false, onReady: @escaping (UInt16) -> Void) {
         do {
-            let params = NWParameters.tcp
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcp)
             params.allowLocalEndpointReuse = true
+            if let ipOpts = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                ipOpts.version = .v4
+            }
             let port: NWEndpoint.Port = usesAutomaticPort ? .any : (NWEndpoint.Port(rawValue: configuration.port) ?? .any)
             let listener = try NWListener(using: params, on: port)
             self.listener = listener
@@ -305,7 +330,11 @@ final class CarPlaySessionController {
                 self.connections[id] = connection
                 let session = Session(credentials: self.airPlayCredentials)
                 self.sessions[id] = session
-                if case let .hostPort(host, _) = connection.endpoint { session.peerAddress = "\(host)" }
+                if case let .hostPort(host, _) = connection.endpoint {
+                    let normalized = Self.normalizeIPv4Peer("\(host)")
+                    session.peerAddress = normalized
+                    self.log("收到 CarPlay RTSP 连接：\(host)（归一化 IPv4=\(normalized)）")
+                }
                 connection.stateUpdateHandler = { [weak self, weak connection] state in
                     guard let self, let connection, self.isCurrent(generation), self.connections[id] === connection, self.sessions[id] === session else { return }
                     switch state {

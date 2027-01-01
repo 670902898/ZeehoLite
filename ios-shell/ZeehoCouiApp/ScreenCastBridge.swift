@@ -541,7 +541,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
     private var controlConnection: NWConnection?
+    private var mediaConnection: NWConnection?
     private var keepaliveTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    private var nextKeepaliveCode: Int32 = 10
+    private var pullIdleTimer: DispatchSourceTimer?
     private var announcementTimer: DispatchSourceTimer?
     private var reverseStarted = false
     private var isIosMediaMode = false
@@ -551,13 +554,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var rsaPublicKeySPKI: Data?
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
-    /// 严格 IDR 门控的 FIFO 帧队列（杜绝丢 P 帧或重发 P 帧导致极核仪表出现马赛克）
+    /// 4 帧超低延迟且严格 IDR 门控的 FIFO 帧队列 + AUD NAL 边界
     private var frameQueue: [(data: Data, isKey: Bool)] = []
     private var waitingForIDR = true
     private var forceNextKeyFrame = true
     private var lastKeyframe: Data?
     private var loggedFirstFrame = false
     private var sentFirstFrame = false
+    private static let audNAL = Data([0, 0, 0, 1, 9, 0x10])
     private var frameIndex: Int32 = 0
     private var mediaStarted = false
 
@@ -2189,8 +2193,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private func startFramePumpLocked() {
         framePumpTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        // 125ms (8 Hz) 顺滑刷新节拍：移动与 HUD 变动即时重绘推流，静止时 500ms 保活，彻底消除 1 秒一跳的卡顿感
-        timer.schedule(deadline: .now() + .milliseconds(125), repeating: .milliseconds(125))
+        // 150ms 顺滑刷新节拍：仅在位置/航向/截图/分钟变动时绘制编码；静止时由 0x72 空帧保活，绝不塞过期关键帧或空转爆队
+        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
             let now = CFAbsoluteTimeGetCurrent()
@@ -2200,16 +2204,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             if self.frameDirty || nowClock != self.lastClockText || self.lastPixelBuffer == nil {
                 self.lastPumpKeepaliveAt = now
                 self.drawAndPushFrameLocked(forceKeyFrame: self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil)
-            } else if now - self.lastPumpKeepaliveAt >= 0.55 {
+            } else if now - self.lastPumpKeepaliveAt >= 0.45 {
                 self.lastPumpKeepaliveAt = now
-                if self.mediaStarted && self.pendingDataPulls > 0 && self.frameQueue.isEmpty {
-                    if let key = self.lastKeyframe {
-                        self.frameQueue.append((data: key, isKey: true))
-                        self.flushPendingDataPullLocked()
-                    } else if let buf = self.lastPixelBuffer {
-                        self.encodePixelBufferLocked(buf, forceKeyFrame: true)
-                    }
-                } else if !self.isAppInBackground && self.renderStyle != "vector" && self.mapEngine == "amap" {
+                if !self.isAppInBackground && self.renderStyle != "vector" && self.mapEngine == "amap" {
                     self.requestMapSnapshotLocked(force: false)
                 }
             }
@@ -2274,8 +2271,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let quality = ProjectionSettingsStore.currentQualitySnapshot()
         let fps = max(15, min(60, quality.fpsCap))
         let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
-        maxQueueDepth = max(6, min(24, quality.bufferDepth))
-        let bytesPerSecLimit = max(150_000, (bitrateBps / 8) * 5 / 4)
+        maxQueueDepth = 4
+        let bytesPerSecLimit = max(120_000, bitrateBps / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
@@ -2283,8 +2280,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -2338,7 +2335,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             var lengthAtOffset = 0
             var pointer: UnsafeMutablePointer<Int8>?
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else { return }
-            var output = Data()
+            var rawAnnexB = Data()
+            var hasAUD = false
             let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
             var offset = 0
             while offset + 4 <= total {
@@ -2350,19 +2348,25 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 offset += 4
                 guard uLen > 0, uLen <= UInt32(total - offset) else { return }
                 let length = Int(uLen)
-                output.append(contentsOf: [0, 0, 0, 1])
-                output.append(contentsOf: bytes[offset..<(offset + length)])
+                if (bytes[offset] & 0x1F) == 9 { hasAUD = true }
+                rawAnnexB.append(contentsOf: [0, 0, 0, 1])
+                rawAnnexB.append(contentsOf: bytes[offset..<(offset + length)])
                 offset += length
             }
-            guard !output.isEmpty else { return }
+            guard !rawAnnexB.isEmpty else { return }
             var isKey = false
+            var psData = Data()
             if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
                     isKey = true
-                    output = self.parameterSetsData(desc) + output
+                    psData = self.parameterSetsData(desc)
                 }
             }
+            var output = Data()
+            if !hasAUD { output.append(Self.audNAL) }
+            if isKey { output.append(psData) }
+            output.append(rawAnnexB)
             if isKey {
                 self.waitingForIDR = false
                 self.lastKeyframe = output
@@ -2414,8 +2418,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             (CastWire.portMedia, "media"),
             (CastWire.portData, "data"),
         ]
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
+        let params = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
         for (port, name) in endpoints {
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
                   let listener = try? NWListener(using: params, on: nwPort) else {
@@ -2452,8 +2455,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        let probeParams = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
         for host in targets {
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: probeParams)
             conn.stateUpdateHandler = { [weak self, weak conn] state in
                 switch state {
                 case .ready:
@@ -2478,6 +2482,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func acceptLocked(_ connection: NWConnection, channel: String) {
+        if channel == "media" || channel == "media-ios" {
+            if let old = mediaConnection, old !== connection { detachConnectionLocked(old, channel: channel) }
+            mediaConnection = connection
+        } else if channel == "data" || channel == "data-ios" {
+            if let old = pendingDataConnection, old !== connection { detachConnectionLocked(old, channel: channel) }
+            pendingDataConnection = connection
+            pendingDataPulls = 0
+            sentFirstFrame = false
+        }
         connections.append(connection)
         if channel == "control" { controlConnection = connection }
         stateLock.lock(); _vehicleConnected = true; stateLock.unlock()
@@ -2495,9 +2508,15 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             controlConnection = nil
             reverseStarted = false
         }
+        if mediaConnection === connection {
+            mediaConnection = nil
+        }
         if pendingDataConnection === connection {
             pendingDataConnection = nil
             pendingDataPulls = 0
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            sentFirstFrame = false
         }
         if connections.isEmpty {
             stateLock.lock(); _vehicleConnected = false; stateLock.unlock()
@@ -2657,8 +2676,36 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             flushPendingDataPullLocked()
         case CastWire.cmdScreenEvent:
             break
-        default: break
+        default:
+            try sendLocked(CastWire.MediaFrame(command: 0x7F02, serial: request.serial).encoded(), on: connection)
         }
+    }
+
+    private func scheduleNavPullIdleKeepaliveLocked() {
+        guard mediaStarted, pendingDataPulls > 0, frameQueue.isEmpty, pendingDataConnection != nil else {
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            return
+        }
+        guard pullIdleTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.pullIdleTimer?.cancel()
+            self.pullIdleTimer = nil
+            guard self.mediaStarted, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
+            if !self.sentFirstFrame, let buf = self.lastPixelBuffer {
+                self.encodePixelBufferLocked(buf, forceKeyFrame: true)
+            }
+            self.pendingDataPulls -= 1
+            conn.send(content: Data([0, 0, 0, 0]), completion: .contentProcessed { _ in })
+            if self.pendingDataPulls > 0 {
+                self.scheduleNavPullIdleKeepaliveLocked()
+            }
+        }
+        timer.resume()
+        pullIdleTimer = timer
     }
 
     private func flushPendingDataPullLocked() {
@@ -2670,6 +2717,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 forceNextKeyFrame = true
                 continue
             }
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
             pendingDataPulls -= 1
             let useExtended = !isIosMediaMode && (config?.extended == true)
             var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtended)
@@ -2687,16 +2736,21 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 connection.send(content: payload, completion: .contentProcessed { _ in })
             }
         }
+        if pendingDataPulls > 0 && frameQueue.isEmpty {
+            scheduleNavPullIdleKeepaliveLocked()
+        }
     }
 
     private func startKeepaliveLocked(on connection: NWConnection) {
         let key = ObjectIdentifier(connection)
         keepaliveTimers.removeValue(forKey: key)?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, let connection else { return }
-            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
+            guard let self, let connection, self.controlConnection === connection else { return }
+            let seq = self.nextKeepaliveCode
+            self.nextKeepaliveCode &+= 1
+            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing, code: seq), on: connection)
         }
         timer.resume()
         keepaliveTimers[key] = timer
@@ -2709,7 +2763,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         guard rsaPrivateKey == nil else { return }
         let attrs: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits: 1024,
+            kSecAttrKeySizeInBits: 2048,
         ]
         var error: Unmanaged<CFError>?
         guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
@@ -2748,14 +2802,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         ensureSessionKeyPair()
         guard let priv = rsaPrivateKey else { return nil }
         let payload = Data(huid.utf8)
-        let blockSize = SecKeyGetBlockSize(priv)
-        guard payload.count <= blockSize - 11 else { return nil }
-        var padded = Data([0x00, 0x01])
-        padded.append(Data(repeating: 0xff, count: blockSize - 3 - payload.count))
-        padded.append(0x00)
-        padded.append(payload)
+        guard !payload.isEmpty, payload.count <= SecKeyGetBlockSize(priv) - 11 else { return nil }
         var error: Unmanaged<CFError>?
-        return SecKeyCreateSignature(priv, .rsaSignatureRaw, padded as CFData, &error) as Data?
+        return SecKeyCreateSignature(priv, .rsaSignatureDigestPKCS1v15Raw, payload as CFData, &error) as Data?
     }
 
     private func phoneInfoReplyLocked(for body: Data) -> Data? {
@@ -2786,6 +2835,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func stopLocked() {
+        pullIdleTimer?.cancel()
+        pullIdleTimer = nil
         framePumpTimer?.cancel()
         framePumpTimer = nil
         announcementTimer?.cancel()
@@ -2795,6 +2846,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             try? sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: Int32(bitPattern: UInt32.max), body: Data("{\"control\":0}".utf8)), on: ctrl)
         }
         controlConnection = nil
+        mediaConnection = nil
         reverseStarted = false
         isIosMediaMode = false
         keepaliveTimers.values.forEach { $0.cancel() }
@@ -3057,7 +3109,10 @@ final class ZeehoCarPlayInstrumentBridge {
     private var listeners: [NWListener] = []
     private var connections: [NWConnection] = []
     private var controlConnection: NWConnection?
+    private var mediaConnection: NWConnection?
     private var keepaliveTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
+    private var nextKeepaliveCode: Int32 = 10
+    private var pullIdleTimer: DispatchSourceTimer?
     private var announcementTimer: DispatchSourceTimer?
     private var reverseStarted = false
     private var isIosMediaMode = true
@@ -3079,6 +3134,7 @@ final class ZeehoCarPlayInstrumentBridge {
     private var lastEncodedKeyframe: Data?
     private var sentFirstFrame = false
     private var hasReceivedCarPlayVideo = false
+    private static let audNAL = Data([0, 0, 0, 1, 9, 0x10])
     private var outputWidth = 1024
     private var outputHeight = 600
     private var configuredBitrateBps = 1_750_000
@@ -3396,7 +3452,7 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     private func enqueuePassthroughLocked(pictureUnits: [Data], isKey: Bool) {
-        var packet = Data()
+        var packet = Data(Self.audNAL)
         if isKey {
             guard let sps = cachedSps, let pps = cachedPps else {
                 onKeyframeRequested?()
@@ -3530,7 +3586,7 @@ final class ZeehoCarPlayInstrumentBridge {
             onLog?("极核 CarPlay H.264 编码器初始化失败 (\(status))")
             return
         }
-        let bytesPerSecLimit = max(150_000, (configuredBitrateBps / 8) * 5 / 4)
+        let bytesPerSecLimit = max(120_000, configuredBitrateBps / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
@@ -3538,8 +3594,8 @@ final class ZeehoCarPlayInstrumentBridge {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: configuredFpsCap))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: configuredBitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: configuredFpsCap * 2))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: configuredFpsCap))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -3721,7 +3777,8 @@ final class ZeehoCarPlayInstrumentBridge {
             var lengthAtOffset = 0
             var pointer: UnsafeMutablePointer<Int8>?
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else { return }
-            var output = Data()
+            var rawAnnexB = Data()
+            var hasAUD = false
             let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
             var offset = 0
             while offset + 4 <= total {
@@ -3733,17 +3790,18 @@ final class ZeehoCarPlayInstrumentBridge {
                 offset += 4
                 guard uLen > 0, uLen <= UInt32(total - offset) else { return }
                 let length = Int(uLen)
-                output.append(contentsOf: [0, 0, 0, 1])
-                output.append(contentsOf: bytes[offset..<(offset + length)])
+                if (bytes[offset] & 0x1F) == 9 { hasAUD = true }
+                rawAnnexB.append(contentsOf: [0, 0, 0, 1])
+                rawAnnexB.append(contentsOf: bytes[offset..<(offset + length)])
                 offset += length
             }
-            guard !output.isEmpty else { return }
+            guard !rawAnnexB.isEmpty else { return }
             var isKey = false
+            var ps = Data()
             if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
                     isKey = true
-                    var ps = Data()
                     for idx in 0..<2 {
                         var ptr: UnsafePointer<UInt8>?
                         var sz = 0
@@ -3753,9 +3811,12 @@ final class ZeehoCarPlayInstrumentBridge {
                         ps.append(contentsOf: [0, 0, 0, 1])
                         ps.append(UnsafeBufferPointer(start: ptr, count: sz))
                     }
-                    output = ps + output
                 }
             }
+            var output = Data()
+            if !hasAUD { output.append(Self.audNAL) }
+            if isKey { output.append(ps) }
+            output.append(rawAnnexB)
             self.pushEncodedFrameToQueueLocked(output, isKey: isKey)
         }
     }
@@ -3763,14 +3824,11 @@ final class ZeehoCarPlayInstrumentBridge {
     private func startFramePumpLocked() {
         framePumpTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(500))
+        timer.schedule(deadline: .now() + .milliseconds(450), repeating: .milliseconds(900))
         timer.setEventHandler { [weak self] in
             guard let self, self.mediaStarted else { return }
             if !self.hasReceivedCarPlayVideo, let placeholder = self.waitingPlaceholderBufferLocked() {
                 self.encodePixelBufferLocked(placeholder, forceKeyFrame: true)
-            } else if self.pendingDataPulls > 0 && self.frameQueue.isEmpty, let frozen = self.lastEncodedKeyframe {
-                self.frameQueue.append((data: frozen, isKey: true))
-                self.flushPendingDataPullLocked()
             }
         }
         timer.resume()
@@ -3785,8 +3843,7 @@ final class ZeehoCarPlayInstrumentBridge {
             (CastWire.portMedia, "media"),
             (CastWire.portData, "data"),
         ]
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
+        let params = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
         for (port, name) in endpoints {
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
                   let listener = try? NWListener(using: params, on: nwPort) else {
@@ -3822,8 +3879,9 @@ final class ZeehoCarPlayInstrumentBridge {
         let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
+        let probeParams = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
         for host in targets {
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: probeParams)
             conn.stateUpdateHandler = { [weak self, weak conn] state in
                 switch state {
                 case .ready:
@@ -3848,6 +3906,15 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     private func acceptLocked(_ connection: NWConnection, channel: String) {
+        if channel == "media" || channel == "media-ios" {
+            if let old = mediaConnection, old !== connection { detachConnectionLocked(old, channel: channel) }
+            mediaConnection = connection
+        } else if channel == "data" || channel == "data-ios" {
+            if let old = pendingDataConnection, old !== connection { detachConnectionLocked(old, channel: channel) }
+            pendingDataConnection = connection
+            pendingDataPulls = 0
+            sentFirstFrame = false
+        }
         connections.append(connection)
         if channel == "control" { controlConnection = connection }
         stateLock.lock(); _vehicleConnected = true; stateLock.unlock()
@@ -3866,9 +3933,15 @@ final class ZeehoCarPlayInstrumentBridge {
             controlConnection = nil
             reverseStarted = false
         }
+        if mediaConnection === connection {
+            mediaConnection = nil
+        }
         if pendingDataConnection === connection {
             pendingDataConnection = nil
             pendingDataPulls = 0
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            sentFirstFrame = false
         }
         if connections.isEmpty {
             stateLock.lock(); _vehicleConnected = false; stateLock.unlock()
@@ -4033,8 +4106,33 @@ final class ZeehoCarPlayInstrumentBridge {
                     keyTranslator?.handle(.systemKey(keyValue: keyValue))
                 }
             }
-        default: break
+        default:
+            try sendLocked(CastWire.MediaFrame(command: 0x7F02, serial: request.serial).encoded(), on: connection)
         }
+    }
+
+    private func scheduleCarPlayPullIdleKeepaliveLocked() {
+        guard mediaStarted, pendingDataPulls > 0, frameQueue.isEmpty, pendingDataConnection != nil else {
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
+            return
+        }
+        guard pullIdleTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.pullIdleTimer?.cancel()
+            self.pullIdleTimer = nil
+            guard self.mediaStarted, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
+            self.pendingDataPulls -= 1
+            conn.send(content: Data([0, 0, 0, 0]), completion: .contentProcessed { _ in })
+            if self.pendingDataPulls > 0 {
+                self.scheduleCarPlayPullIdleKeepaliveLocked()
+            }
+        }
+        timer.resume()
+        pullIdleTimer = timer
     }
 
     private func flushPendingDataPullLocked() {
@@ -4047,6 +4145,8 @@ final class ZeehoCarPlayInstrumentBridge {
                 onKeyframeRequested?()
                 continue
             }
+            pullIdleTimer?.cancel()
+            pullIdleTimer = nil
             pendingDataPulls -= 1
             var payload = CastWire.encodeFramePacket(item.data, index: frameIndex, extended: useExtendedFrame)
             if useExtendedFrame { frameIndex &+= 1 }
@@ -4063,16 +4163,21 @@ final class ZeehoCarPlayInstrumentBridge {
                 connection.send(content: payload, completion: .contentProcessed { _ in })
             }
         }
+        if pendingDataPulls > 0 && frameQueue.isEmpty {
+            scheduleCarPlayPullIdleKeepaliveLocked()
+        }
     }
 
     private func startKeepaliveLocked(on connection: NWConnection) {
         let key = ObjectIdentifier(connection)
         keepaliveTimers.removeValue(forKey: key)?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, let connection else { return }
-            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing), on: connection)
+            guard let self, let connection, self.controlConnection === connection else { return }
+            let seq = self.nextKeepaliveCode
+            self.nextKeepaliveCode &+= 1
+            try? self.sendLocked(CastWire.ControlFrame(type: CastWire.msgPing, code: seq), on: connection)
         }
         timer.resume()
         keepaliveTimers[key] = timer
@@ -4085,7 +4190,7 @@ final class ZeehoCarPlayInstrumentBridge {
         guard rsaPrivateKey == nil else { return }
         let attrs: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits: 1024,
+            kSecAttrKeySizeInBits: 2048,
         ]
         var error: Unmanaged<CFError>?
         guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
@@ -4124,14 +4229,9 @@ final class ZeehoCarPlayInstrumentBridge {
         ensureSessionKeyPair()
         guard let priv = rsaPrivateKey else { return nil }
         let payload = Data(huid.utf8)
-        let blockSize = SecKeyGetBlockSize(priv)
-        guard payload.count <= blockSize - 11 else { return nil }
-        var padded = Data([0x00, 0x01])
-        padded.append(Data(repeating: 0xff, count: blockSize - 3 - payload.count))
-        padded.append(0x00)
-        padded.append(payload)
+        guard !payload.isEmpty, payload.count <= SecKeyGetBlockSize(priv) - 11 else { return nil }
         var error: Unmanaged<CFError>?
-        return SecKeyCreateSignature(priv, .rsaSignatureRaw, padded as CFData, &error) as Data?
+        return SecKeyCreateSignature(priv, .rsaSignatureDigestPKCS1v15Raw, payload as CFData, &error) as Data?
     }
 
     private func phoneInfoReplyLocked(for body: Data) -> Data? {
@@ -4186,6 +4286,8 @@ final class ZeehoCarPlayInstrumentBridge {
         DispatchQueue.main.async { [weak self] in
             self?.removeLifecycleObserversOnMain()
         }
+        pullIdleTimer?.cancel()
+        pullIdleTimer = nil
         framePumpTimer?.cancel()
         framePumpTimer = nil
         announcementTimer?.cancel()
@@ -4194,6 +4296,7 @@ final class ZeehoCarPlayInstrumentBridge {
             try? sendLocked(CastWire.ControlFrame(type: CastWire.msgMirrorControl, code: Int32(bitPattern: UInt32.max), body: Data("{\"control\":0}".utf8)), on: ctrl)
         }
         controlConnection = nil
+        mediaConnection = nil
         reverseStarted = false
         keepaliveTimers.values.forEach { $0.cancel() }
         keepaliveTimers.removeAll()
@@ -4507,6 +4610,17 @@ final class ProjectionSettingsStore: ObservableObject {
 }
 
 enum ZeehoCastNetHelper {
+    /// 极核车机专属 Wi-Fi TCP 参数：禁用 Nagle 延迟 + 强绑 Wi-Fi 网卡 + 禁止蜂窝网络并发撕裂连接
+    static func makeVehicleWifiTCPParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterfaceType = .wifi
+        params.prohibitedInterfaceTypes = [.cellular]
+        params.allowLocalEndpointReuse = true
+        return params
+    }
+
     /// 实时探测车机 10930 投屏端口连通状态（给统一投屏页「车机连接 · 重新检测」使用）
     static func probeDashboardPort10930(overrideIP: String?) async -> (reachable: Bool, host: String, detail: String) {
         let candidates = candidateGatewayIPs(override: overrideIP)
@@ -4524,7 +4638,7 @@ enum ZeehoCastNetHelper {
                 lock.unlock()
                 cont.resume(returning: (ok, host, msg))
             }
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: makeVehicleWifiTCPParameters())
             let q = DispatchQueue(label: "io.github.Tam.zeehocoui.probe10930")
             conn.stateUpdateHandler = { state in
                 switch state {

@@ -1222,10 +1222,12 @@ struct UnifiedProjectionHubView: View {
         if settings.mode == .carPlay {
             if carPlayDashboardLinked { return "checkmark.circle.fill" }
             if carPlayRunning { return "dot.radiowaves.left.and.right" }
+            if carPlayPhase == "Failed" { return "exclamationmark.triangle.fill" }
             return "airplayvideo"
         }
         if mirrorState == .active { return "checkmark.circle.fill" }
         if mirrorState == .starting { return "dot.radiowaves.left.and.right" }
+        if mirrorState == .failed { return "exclamationmark.triangle.fill" }
         return "airplayvideo"
     }
 
@@ -1233,10 +1235,12 @@ struct UnifiedProjectionHubView: View {
         if settings.mode == .carPlay {
             if carPlayDashboardLinked { return .green }
             if carPlayRunning { return .blue }
+            if carPlayPhase == "Failed" { return .red }
             return Color.secondary
         }
         if mirrorState == .active { return .green }
         if mirrorState == .starting { return .blue }
+        if mirrorState == .failed { return .red }
         return Color.secondary
     }
 
@@ -1246,6 +1250,7 @@ struct UnifiedProjectionHubView: View {
             if carPlayRunning {
                 return settings.localPreviewOnly ? "本机预览中" : "正在连接 CarPlay…"
             }
+            if carPlayPhase == "Failed" { return "CarPlay 未能启动" }
             return "还没开始"
         }
         switch mirrorState {
@@ -1259,7 +1264,7 @@ struct UnifiedProjectionHubView: View {
 
     private var heroSubtitle: String {
         if settings.mode == .carPlay {
-            if carPlayRunning {
+            if carPlayRunning || carPlayPhase == "Failed" {
                 return carPlayDetail
             }
             return settings.localPreviewOnly
@@ -1467,6 +1472,24 @@ struct UnifiedProjectionHubView: View {
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
+                }
+
+                // 正在握手或失败时直接展示最近 6 条实时诊断日志，不再藏在折叠抽屉里
+                if !carPlayLogs.isEmpty && (carPlayRunning || carPlayPhase == "Failed") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("CarPlay 实时握手诊断")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(carPlayPhase == "Failed" ? Color.red : Color.secondary)
+                        ForEach(Array(carPlayLogs.suffix(6).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Color.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             } else {
                 if mirrorHasFrame {
