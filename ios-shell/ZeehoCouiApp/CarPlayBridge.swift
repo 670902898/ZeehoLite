@@ -9,6 +9,10 @@ final class NativeCarPlayDelegate: NSObject, IosCarPlayDelegate {
     private let controller = CarPlaySessionController.shared
 
     var previewView: UIView { controller.previewView }
+
+    func makeIndependentPreviewView() -> UIView {
+        controller.makeIndependentPreviewView()
+    }
     var onState: ((String, String) -> Void)?
     var onLog: ((String) -> Void)?
     var onPreviewState: ((String) -> Void)?

@@ -1,16 +1,312 @@
-import UIKit
 import AVFoundation
+import CoreMedia
+import CoreVideo
+import UIKit
+import VideoToolbox
 
-/// Receives complete Annex-B access units; transport decryption/demux precedes this layer.
-final class H264Surface: UIView {
-    private var display = AVSampleBufferDisplayLayer()
-    var pictureInPictureLayer: AVSampleBufferDisplayLayer { display }
-    var isReadyForPictureInPicture: Bool {
-        guard format != nil, !awaitingKeyframe, !rendererNeedsRecovery, window != nil, !isHidden, !bounds.isEmpty else { return false }
-        if #available(iOS 17.4, *) { return display.isReadyForDisplay }
-        return hasEnqueuedFrame
+/// 全局线程安全的 CarPlay 视频解码中心：
+/// - 独立后台串口通过 VideoToolbox 将 CarPlay H.264/HEVC 码流解成未压缩 `CVPixelBuffer`；
+/// - 手机内嵌卡片与全屏触控各自持有独立的 `CarPlayPixelPreviewView`，互不抢夺/重挂 UIView，彻底根治进退全屏卡死与黑屏；
+/// - 未压缩帧天然无 P 帧依赖，任何显示层刷新/窗口切换/旋屏均可零等待瞬间恢复画面，不再因等待 IDR 永久冻屏；
+/// - 若解码器在后台/锁屏被系统回收（-12903），自动每 1.0 秒周期请求关键帧直至自愈。
+final class CarPlayDecodedFrameHub {
+    static let shared = CarPlayDecodedFrameHub()
+
+    private let decodeQueue = DispatchQueue(label: "io.github.Tam.zeehocoui.carplay.previewdec", qos: .userInteractive)
+    private let stateLock = NSLock()
+
+    private var latestBuffer: CVPixelBuffer?
+    private var latestSeq: UInt64 = 0
+    private var latestSize: CGSize = CGSize(width: 1024, height: 600)
+
+    private var parameters: VideoParameterSets?
+    private var format: CMVideoFormatDescription?
+    private var decoder: VTDecompressionSession?
+    private var awaitingKeyframe = false
+    private var reportedFirstFrame = false
+    private var lastKeyframeRequestAt: CFTimeInterval = 0
+
+    var onFirstFrameReady: (() -> Void)?
+    var onKeyframeNeeded: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
+
+    private init() {}
+
+    func latestFrameSnapshot() -> (buffer: CVPixelBuffer, seq: UInt64, size: CGSize)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let buf = latestBuffer else { return nil }
+        return (buf, latestSeq, latestSize)
     }
-    lazy var touchOwnershipGestureRecognizer: UILongPressGestureRecognizer = {
+
+    func currentVideoSize() -> CGSize {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return latestSize
+    }
+
+    func reset() {
+        stateLock.lock()
+        latestBuffer = nil
+        latestSeq &+= 1
+        latestSize = CGSize(width: 1024, height: 600)
+        stateLock.unlock()
+
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.invalidateDecoderLocked()
+            self.parameters = nil
+            self.format = nil
+            self.awaitingKeyframe = false
+            self.reportedFirstFrame = false
+            self.lastKeyframeRequestAt = 0
+        }
+    }
+
+    func enqueue(accessUnit: Data, codec: VideoCodec) {
+        guard !accessUnit.isEmpty else { return }
+        decodeQueue.async { [weak self] in
+            self?.decodeAccessUnitLocked(accessUnit, codec: codec)
+        }
+    }
+
+    private func invalidateDecoderLocked() {
+        if let dec = decoder {
+            VTDecompressionSessionInvalidate(dec)
+            decoder = nil
+        }
+    }
+
+    private func requestKeyframeThrottledLocked(reason: String) {
+        let now = CACurrentMediaTime()
+        guard now - lastKeyframeRequestAt >= 1.0 else { return }
+        lastKeyframeRequestAt = now
+        let cb = onKeyframeNeeded
+        DispatchQueue.main.async {
+            cb?(reason)
+        }
+    }
+
+    private func makeFormatLocked(_ sets: VideoParameterSets) -> CMVideoFormatDescription? {
+        let units = sets.ordered.map { $0 as NSData }
+        let pointers = units.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let sizes = units.map(\.length)
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus
+        switch sets.codec {
+        case .h264:
+            status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                allocator: kCFAllocatorDefault,
+                parameterSetCount: pointers.count,
+                parameterSetPointers: pointers,
+                parameterSetSizes: sizes,
+                nalUnitHeaderLength: 4,
+                formatDescriptionOut: &desc
+            )
+        case .h265:
+            status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                allocator: kCFAllocatorDefault,
+                parameterSetCount: pointers.count,
+                parameterSetPointers: pointers,
+                parameterSetSizes: sizes,
+                nalUnitHeaderLength: 4,
+                extensions: nil,
+                formatDescriptionOut: &desc
+            )
+        }
+        guard status == noErr else { return nil }
+        return desc
+    }
+
+    private func recreateDecoderLocked(format: CMVideoFormatDescription) -> Bool {
+        invalidateDecoderLocked()
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+        ]
+        var callback = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: carPlayHubDecodeOutput,
+            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: format,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: &callback,
+            decompressionSessionOut: &session
+        )
+        guard status == noErr, let session else { return false }
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        decoder = session
+        return true
+    }
+
+    private func decodeAccessUnitLocked(_ accessUnit: Data, codec: VideoCodec) {
+        guard let units = try? AnnexB.units(in: accessUnit), !units.isEmpty else { return }
+        if parameters?.codec != codec {
+            parameters = VideoParameterSets(codec: codec)
+            format = nil
+            invalidateDecoderLocked()
+        }
+        var picture: [Data] = []
+        var changed = false
+        for unit in units {
+            if codec.parameterSet(unit) != nil {
+                if parameters?.absorb(unit) == true { changed = true }
+            } else {
+                picture.append(unit)
+            }
+        }
+        let isKey = picture.contains { codec.isRandomAccess($0) }
+
+        if changed || format == nil || decoder == nil {
+            guard let sets = parameters, sets.isComplete, let newFmt = makeFormatLocked(sets) else {
+                if !picture.isEmpty {
+                    awaitingKeyframe = true
+                    requestKeyframeThrottledLocked(reason: "等待视频参数集与关键帧")
+                }
+                return
+            }
+            if changed || format == nil {
+                format = newFmt
+                let dims = CMVideoFormatDescriptionGetDimensions(newFmt)
+                if dims.width > 1 && dims.height > 1 {
+                    stateLock.lock()
+                    latestSize = CGSize(width: Int(dims.width), height: Int(dims.height))
+                    stateLock.unlock()
+                }
+                if !recreateDecoderLocked(format: newFmt) {
+                    awaitingKeyframe = true
+                    requestKeyframeThrottledLocked(reason: "预览解码器初始化重试")
+                    return
+                }
+                awaitingKeyframe = !isKey
+            } else if decoder == nil {
+                guard isKey else {
+                    awaitingKeyframe = true
+                    requestKeyframeThrottledLocked(reason: "预览解码器恢复等待关键帧")
+                    return
+                }
+                guard recreateDecoderLocked(format: newFmt) else {
+                    awaitingKeyframe = true
+                    requestKeyframeThrottledLocked(reason: "预览解码器重建重试")
+                    return
+                }
+                awaitingKeyframe = false
+            }
+        }
+
+        guard !picture.isEmpty, let format, let decoder else { return }
+        if awaitingKeyframe {
+            guard isKey else {
+                requestKeyframeThrottledLocked(reason: "预览等待关键帧恢复")
+                return
+            }
+            awaitingKeyframe = false
+        }
+
+        guard let lengthPrefixed = try? AnnexB.lengthPrefixed(picture), !lengthPrefixed.isEmpty else { return }
+        var block: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: lengthPrefixed.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: lengthPrefixed.count,
+            flags: 0,
+            blockBufferOut: &block
+        )
+        guard status == noErr, let block else { return }
+        status = lengthPrefixed.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return OSStatus(-1) }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: lengthPrefixed.count)
+        }
+        guard status == noErr else { return }
+
+        var sample: CMSampleBuffer?
+        var size = lengthPrefixed.count
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: format,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &size,
+            sampleBufferOut: &sample
+        )
+        guard status == noErr, let sample else { return }
+
+        var flagsOut = VTDecodeInfoFlags()
+        let decStatus = VTDecompressionSessionDecodeFrame(
+            decoder,
+            sampleBuffer: sample,
+            flags: [],
+            frameRefcon: nil,
+            infoFlagsOut: &flagsOut
+        )
+        if decStatus != noErr {
+            invalidateDecoderLocked()
+            awaitingKeyframe = true
+            requestKeyframeThrottledLocked(reason: "预览解码恢复（\(decStatus)）")
+        }
+    }
+
+    fileprivate func handleDecodedBuffer(_ imageBuffer: CVPixelBuffer) {
+        let w = CVPixelBufferGetWidth(imageBuffer)
+        let h = CVPixelBufferGetHeight(imageBuffer)
+        stateLock.lock()
+        latestBuffer = imageBuffer
+        latestSeq &+= 1
+        if w > 1 && h > 1 {
+            latestSize = CGSize(width: w, height: h)
+        }
+        stateLock.unlock()
+
+        if !reportedFirstFrame {
+            reportedFirstFrame = true
+            let cb = onFirstFrameReady
+            DispatchQueue.main.async {
+                cb?()
+            }
+        }
+    }
+}
+
+private let carPlayHubDecodeOutput: VTDecompressionOutputCallback = { refcon, _, status, _, imageBuffer, _, _ in
+    guard status == noErr, let refcon, let imageBuffer else { return }
+    let hub = Unmanaged<CarPlayDecodedFrameHub>.fromOpaque(refcon).takeUnretainedValue()
+    hub.handleDecodedBuffer(imageBuffer)
+}
+
+/// 独立轻量 CarPlay 预览与多点触控视图（卡片和全屏各自持有一个实例，互不抢夺层级）：
+/// 直接把未压缩 `CVPixelBuffer` 通过 `CMSampleBufferCreateReadyWithImageBuffer` 推给 `AVSampleBufferDisplayLayer`，
+/// 窗口切换/横竖屏旋转/退回前台 0 毫秒恢复最新画面，绝不冻屏！
+final class CarPlayPixelPreviewView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+
+    private var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+    private var displayLink: CADisplayLink?
+    private var linkProxy: LinkProxy?
+    private var lastRenderedSeq: UInt64 = 0
+    private var videoSize = CGSize(width: 1024, height: 600)
+
+    private var fingers: [ObjectIdentifier: (id: Int, touch: UITouch)] = [:]
+    private var nextFingerID = 0
+
+    var onTouches: (([TouchPoint]) -> Void)?
+
+    private lazy var touchOwnershipGestureRecognizer: UILongPressGestureRecognizer = {
         let gesture = UILongPressGestureRecognizer(target: self, action: #selector(holdTouchOwnership(_:)))
         gesture.minimumPressDuration = 0
         gesture.allowableMovement = 10_000
@@ -18,408 +314,255 @@ final class H264Surface: UIView {
         return gesture
     }()
 
-    private var format: CMVideoFormatDescription?
-    private var parameters: VideoParameterSets?
-    private var pending: [(CMSampleBuffer, Int)] = []
-    private var pendingBytes = 0
-    private var requesting = false
-    private var hasEnqueuedFrame = false
-    private var awaitingKeyframe = false
-    private var suspended = false
-    private var lastRecovery = -Double.infinity
-    private var checkingDisplaySince: TimeInterval?
-    private var rendererNeedsRecovery: Bool { display.requiresFlushToResumeDecoding || display.status == .failed }
-    var onLog: ((String) -> Void)?
-    var onDisplayState: ((Bool) -> Void)?
-    private var readinessGeneration = UUID()
-    private var readinessChecking = false
-    private var reportedReady = false
-    private var observedBounds = CGRect.zero
-    private var hasSufficientMediaData = false
-    /// Every finger currently on the surface, normalized to the video picture (0…1).
-    var onTouches: (([TouchPoint]) -> Void)?
-    /// Called whenever the renderer discarded frames and can only resume at a new keyframe.
-    var onKeyframeNeeded: ((String) -> Void)?
-
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .clear
-        isOpaque = false
-        installDisplay()
+        commonInit()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    deinit {
+        stopDisplayLink()
+    }
+
+    private func commonInit() {
+        backgroundColor = .black
+        isOpaque = true
+        clipsToBounds = true
         isUserInteractionEnabled = true
         isMultipleTouchEnabled = true
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.isOpaque = true
         addGestureRecognizer(touchOwnershipGestureRecognizer)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        display.frame = bounds
-        CATransaction.commit()
-        if bounds != observedBounds {
-            observedBounds = bounds
-            display.setNeedsDisplay()
-            guard window != nil, !isHidden, !bounds.isEmpty else {
-                readinessGeneration = UUID()
-                readinessChecking = false
-                checkingDisplaySince = nil
-                publishDisplayState(false)
-                return
-            }
-            if hasEnqueuedFrame, !awaitingKeyframe, !rendererNeedsRecovery { scheduleDisplayReadinessCheck() }
+    @objc private func holdTouchOwnership(_ gesture: UILongPressGestureRecognizer) {
+        // 阻止外层 ScrollView 在拖动地图/滑动屏幕时抢走触控事件
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            releaseAllTouches()
+            stopDisplayLink()
         }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil, !isHidden, !bounds.isEmpty else {
-            readinessGeneration = UUID()
-            readinessChecking = false
-            checkingDisplaySince = nil
-            publishDisplayState(false)
-            return
-        }
-        if hasEnqueuedFrame, !awaitingKeyframe, !rendererNeedsRecovery {
-            display.setNeedsDisplay()
-            scheduleDisplayReadinessCheck()
-        }
-    }
-    override var isHidden: Bool {
-        didSet {
-            guard oldValue != isHidden else { return }
-            readinessGeneration = UUID()
-            readinessChecking = false
-            checkingDisplaySince = nil
-            publishDisplayState(false)
-            guard !isHidden, hasEnqueuedFrame, window != nil, !bounds.isEmpty, !awaitingKeyframe, !rendererNeedsRecovery else { return }
-            display.setNeedsDisplay()
-            scheduleDisplayReadinessCheck()
-        }
-    }
-    private func installDisplay() {
-        display.videoGravity = .resizeAspect
-        display.backgroundColor = UIColor.clear.cgColor
-        display.isOpaque = false
-        display.frame = bounds
-        layer.insertSublayer(display, at: 0)
-        NotificationCenter.default.addObserver(self, selector: #selector(decodeFailed(_:)),
-            name: .AVSampleBufferDisplayLayerFailedToDecode, object: display)
-        NotificationCenter.default.addObserver(self, selector: #selector(rendererFlushChanged(_:)),
-            name: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange, object: display)
-    }
-
-    /// AVKit can leave its inline PiP indicator attached to the old source.
-    /// Replace that source after the controller has detached, then decode a fresh keyframe.
-    func replacePictureInPictureLayer() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        let previous = display
-        NotificationCenter.default.removeObserver(self, name: .AVSampleBufferDisplayLayerFailedToDecode, object: previous)
-        NotificationCenter.default.removeObserver(self, name: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange, object: previous)
-        previous.stopRequestingMediaData()
-        previous.removeFromSuperlayer()
-        requesting = false
-        pending.removeAll()
-        pendingBytes = 0
-        hasEnqueuedFrame = false
-        readinessGeneration = UUID()
-        readinessChecking = false
-        publishDisplayState(false)
-        awaitingKeyframe = format != nil
-        checkingDisplaySince = nil
-        lastRecovery = -.infinity
-        display = AVSampleBufferDisplayLayer()
-        installDisplay()
-    }
-
-    @objc private func decodeFailed(_ note: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, note.object as? AVSampleBufferDisplayLayer === self.display,
-                  !self.suspended, self.format != nil, self.rendererNeedsRecovery,
-                  ProcessInfo.processInfo.systemUptime - self.lastRecovery >= 0.5 else { return }
-            let error = note.userInfo?[AVSampleBufferDisplayLayerFailedToDecodeNotificationErrorKey] as? NSError
-            self.recover(reason: CWL("本机解码失败{1}", [String(describing: error.map { "（\($0.code)）" } ?? "")]))
-        }
-    }
-
-    @objc private func rendererFlushChanged(_ note: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, note.object as? AVSampleBufferDisplayLayer === self.display,
-                  !self.suspended, self.format != nil, self.display.requiresFlushToResumeDecoding,
-                  ProcessInfo.processInfo.systemUptime - self.lastRecovery >= 0.5 else { return }
-            self.recover(reason: CWL("系统要求恢复视频解码"))
-        }
-    }
-
-    private func recover(reason: String) {
-        guard !suspended else { return }
-        display.stopRequestingMediaData(); requesting = false
-        pending.removeAll(); pendingBytes = 0
-        display.flush()
-        hasEnqueuedFrame = false; hasSufficientMediaData = false
-        readinessGeneration = UUID(); readinessChecking = false
-        checkingDisplaySince = nil
-        lastRecovery = ProcessInfo.processInfo.systemUptime
-        publishDisplayState(false)
-        if !awaitingKeyframe { onLog?(CWL("视频渲染器将在下一个关键帧恢复：{1}", [String(describing: reason)])) }
-        awaitingKeyframe = true
-        onKeyframeNeeded?(reason)
-    }
-
-    required init?(coder: NSCoder) { fatalError(CWL("不支持从 Storyboard 创建 H264Surface")) }
-
-    @objc private func holdTouchOwnership(_ gesture: UILongPressGestureRecognizer) {
-        // The recognizer intentionally does no work. It prevents the parent scroll view
-        // from cancelling a CarPlay drag while raw touch callbacks keep their HID semantics.
-    }
-
-    /// Frames were skipped while the app was in the background: start again at a fresh keyframe.
-    func resumeAfterBackground(skippedFrames: Bool) {
-        suspended = false
-        guard format != nil else { return }
-        if skippedFrames || rendererNeedsRecovery {
-            recover(reason: CWL("回到前台"))
-        } else if awaitingKeyframe {
-            onKeyframeNeeded?(CWL("回到前台等待关键帧"))
-        }
-        if #available(iOS 17.4, *), !display.isReadyForDisplay {
-            publishDisplayState(false)
-            onKeyframeNeeded?(CWL("回到前台等待显示"))
-            guard hasEnqueuedFrame, window != nil, !isHidden, !bounds.isEmpty else {
-                readinessGeneration = UUID()
-                readinessChecking = false
-                checkingDisplaySince = nil
-                return
+        if window != nil {
+            // 每次切入窗口（含进入全屏与退出全屏返回卡片）强制重绘最近一帧，0ms 恢复画面绝不黑屏/卡死
+            lastRenderedSeq = 0
+            if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+                displayLayer.flush()
             }
-            checkingDisplaySince = ProcessInfo.processInfo.systemUptime
-            scheduleDisplayReadinessCheck()
+            renderLatestIfNeeded(force: true)
+            startDisplayLink()
+        } else {
+            stopDisplayLink()
         }
     }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if window != nil && !bounds.isEmpty {
+            renderLatestIfNeeded(force: false)
+        }
+    }
+
     func reset() {
-        suspended = false
-        checkingDisplaySince = nil; lastRecovery = -.infinity
         releaseAllTouches()
-        display.stopRequestingMediaData(); requesting = false
-        pending.removeAll(); pendingBytes = 0; awaitingKeyframe = false
-        display.flushAndRemoveImage(); format = nil; parameters = nil; hasEnqueuedFrame = false; hasSufficientMediaData = false
-        readinessGeneration = UUID(); readinessChecking = false; publishDisplayState(false)
+        lastRenderedSeq = 0
+        displayLayer.flushAndRemoveImage()
     }
 
-    private func makeFormat(_ sets: VideoParameterSets) throws -> CMVideoFormatDescription {
-        let units = sets.ordered.map { $0 as NSData }
-        let pointers = units.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
-        let sizes = units.map(\.length)
-        var description: CMVideoFormatDescription?
-        let status: OSStatus
-        switch sets.codec {
-        case .h264:
-            status = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: kCFAllocatorDefault,
-                parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes,
-                nalUnitHeaderLength: 4, formatDescriptionOut: &description)
-        case .h265:
-            status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: kCFAllocatorDefault,
-                parameterSetCount: pointers.count, parameterSetPointers: pointers, parameterSetSizes: sizes,
-                nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &description)
-        }
-        guard status == noErr, let description else {
-            throw ProtocolError.malformed(CWL("{1} 参数无效（{2}）", [String(describing: sets.codec.displayName), String(describing: status)]))
-        }
-        return description
+    private func startDisplayLink() {
+        guard displayLink == nil else { return }
+        let proxy = LinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(LinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        linkProxy = proxy
+        displayLink = link
     }
 
-    func enqueue(accessUnit: Data, codec: VideoCodec) throws {
-        dispatchPrecondition(condition: .onQueue(.main))
-        guard !suspended else { return }
-        let units = try AnnexB.units(in: accessUnit)
-        if parameters?.codec != codec { parameters = VideoParameterSets(codec: codec); format = nil }
-        var picture: [Data] = []
-        var changed = false
-        for unit in units {
-            if codec.parameterSet(unit) != nil { if parameters!.absorb(unit) { changed = true } }
-            else { picture.append(unit) }
-        }
-        let keyframe = picture.contains { codec.isRandomAccess($0) }
-        if changed || format == nil, let sets = parameters, sets.isComplete {
-            let newFormat = try makeFormat(sets)
-            display.stopRequestingMediaData(); requesting = false
-            pending.removeAll(); pendingBytes = 0
-            display.flush(); format = newFormat; hasEnqueuedFrame = false; hasSufficientMediaData = false
-            readinessGeneration = UUID(); readinessChecking = false
-            publishDisplayState(false)
-            awaitingKeyframe = !keyframe
-            onLog?(CWL("本机显示层使用 {1}", [String(describing: codec.displayName)]))
-            if !keyframe { onKeyframeNeeded?(CWL("视频参数集已就绪，等待关键帧")) }
-        }
-        guard !picture.isEmpty else { return }
-        guard let format else {
-            // Parameter sets were lost (e.g. after a reset); only a new IDR carries them again.
-            if !awaitingKeyframe { awaitingKeyframe = true; onKeyframeNeeded?(CWL("缺少参数集")) }
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        if rendererNeedsRecovery {
-            // During lock transitions the decoder may stay unavailable for a short time.
-            guard now - lastRecovery >= 0.5 else { return }
-            recover(reason: CWL("显示层需要恢复：{1}", [String(describing: display.error?.localizedDescription ?? CWL("系统状态变化"))]))
-            guard !rendererNeedsRecovery else { return }
-        } else if pending.count >= 30 || pendingBytes > 16 * 1024 * 1024 {
-            recover(reason: CWL("显示积压 {1} 帧", [String(describing: pending.count)]))
-        } else if #available(iOS 17.4, *) {
-            if display.isReadyForDisplay {
-                checkingDisplaySince = nil
-            } else if hasEnqueuedFrame, window != nil, !isHidden, !bounds.isEmpty {
-                let started = checkingDisplaySince ?? now
-                checkingDisplaySince = started
-                if now - started >= 1.5, now - lastRecovery >= 1.5 {
-                    recover(reason: CWL("收到视频帧后显示层仍未就绪"))
-                }
-            } else {
-                checkingDisplaySince = nil
-            }
-        }
-        if awaitingKeyframe {
-            guard keyframe else { return }
-            awaitingKeyframe = false
-        }
-        let bytes = try AnnexB.lengthPrefixed(picture)
-        var block: CMBlockBuffer?
-        var status = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
-            blockLength: bytes.count, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: bytes.count, flags: 0, blockBufferOut: &block)
-        guard status == noErr, let block else { throw ProtocolError.malformed(CWL("无法分配视频缓冲区")) }
-        status = bytes.withUnsafeBytes { CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes.count) }
-        guard status == noErr else { throw ProtocolError.malformed(CWL("无法写入视频缓冲区")) }
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        linkProxy = nil
+    }
+
+    fileprivate func tick() {
+        guard window != nil, !isHidden, !bounds.isEmpty else { return }
+        renderLatestIfNeeded(force: false)
+    }
+
+    private func renderLatestIfNeeded(force: Bool) {
+        guard let snap = CarPlayDecodedFrameHub.shared.latestFrameSnapshot() else { return }
+        if !force && snap.seq == lastRenderedSeq { return }
+        lastRenderedSeq = snap.seq
+        videoSize = snap.size
+        enqueuePixelBuffer(snap.buffer)
+    }
+
+    private func enqueuePixelBuffer(_ pixelBuffer: CVPixelBuffer) {
+        var fmt: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &fmt
+        ) == noErr, let fmt else { return }
+
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
         var sample: CMSampleBuffer?
-        var size = bytes.count
-        var timing = CMSampleTimingInfo(duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
-        status = CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
-            sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
-        guard status == noErr, let sample else { throw ProtocolError.malformed(CWL("无法创建视频帧")) }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
-            attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
-        }
-        pending.append((sample, bytes.count)); pendingBytes += bytes.count
-        // Retain dependent compressed frames until the decoder is ready. Dropping
-        // an arbitrary P-frame corrupts every dependent frame up to the next IDR.
-        if !requesting {
-            requesting = true
-            let renderer = display
-            renderer.requestMediaDataWhenReady(on: .main) { [weak self, weak renderer] in
-                guard let self, let renderer, self.display === renderer else { return }
-                self.drain()
-            }
-        }
-    }
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: fmt,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample
+        ) == noErr, let sample else { return }
 
-    func suspendForExternalOutput() {
-        suspended = true
-        display.stopRequestingMediaData(); requesting = false
-        pending.removeAll(); pendingBytes = 0
-        display.flush()
-    }
+        CMSetAttachment(
+            sample,
+            key: kCMSampleAttachmentKey_DisplayImmediately as CFString,
+            value: kCFBooleanTrue,
+            attachmentMode: kCMAttachmentMode_ShouldPropagate
+        )
 
-    private func drain() {
-        guard !suspended else { return }
-        while display.isReadyForMoreMediaData, !pending.isEmpty {
-            let (sample, bytes) = pending.removeFirst(); pendingBytes -= bytes
-            display.enqueue(sample)
-            hasEnqueuedFrame = true
-            hasSufficientMediaData = display.hasSufficientMediaDataForReliablePlaybackStart
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            displayLayer.flush()
         }
-        if pending.isEmpty {
-            display.stopRequestingMediaData(); requesting = false
-            guard hasEnqueuedFrame, window != nil, !isHidden, !bounds.isEmpty else {
-                readinessGeneration = UUID()
-                readinessChecking = false
-                checkingDisplaySince = nil
-                publishDisplayState(false)
-                return
-            }
-            scheduleDisplayReadinessCheck()
-        }
+        displayLayer.enqueue(sample)
     }
-    private func publishDisplayState(_ ready: Bool) {
-        guard reportedReady != ready else { return }
-        reportedReady = ready
-        if ready { readinessChecking = false }
-        onDisplayState?(ready)
-    }
-
-    private func readinessNow() -> Bool {
-        isReadyForPictureInPicture
-    }
-
-    private func scheduleDisplayReadinessCheck() {
-        guard !reportedReady, !readinessChecking, window != nil, !isHidden, !bounds.isEmpty else { return }
-        readinessChecking = true
-        readinessGeneration = UUID()
-        checkDisplayReadiness(readinessGeneration, attempt: 0)
-    }
-
-    private func checkDisplayReadiness(_ generation: UUID, attempt: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.readinessGeneration == generation, self.hasEnqueuedFrame else { return }
-            guard self.window != nil, !self.isHidden, !self.bounds.isEmpty else {
-                self.readinessGeneration = UUID()
-                self.readinessChecking = false
-                self.checkingDisplaySince = nil
-                self.publishDisplayState(false)
-                return
-            }
-            let ready = self.readinessNow()
-            if ready { self.publishDisplayState(true); return }
-            if attempt >= 20, self.window != nil, !self.isHidden, !self.bounds.isEmpty, !self.awaitingKeyframe, !self.rendererNeedsRecovery {
-                self.readinessChecking = false
-                self.checkingDisplaySince = nil
-                self.onLog?(CWL("预览显示层超时，正在请求关键帧"))
-                self.recover(reason: CWL("显示层在 3 秒内未就绪"))
-                return
-            }
-            self.publishDisplayState(false)
-            if attempt < 20 { self.checkDisplayReadiness(generation, attempt: attempt + 1) }
-            else { self.readinessChecking = false }
-        }
-    }
-    // Each UITouch keeps a small id from touchesBegan to touchesEnded, so a finger keeps its HID slot.
-    private var fingers: [ObjectIdentifier: (id: Int, touch: UITouch)] = [:]
-    private var nextFingerID = 0
 
     private func normalized(_ touch: UITouch) -> CGPoint? {
-        guard let format else { return nil }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
-        let rect = AVMakeRect(aspectRatio: CGSize(width: Int(dimensions.width), height: Int(dimensions.height)), insideRect: bounds)
+        let size = videoSize.width > 1 && videoSize.height > 1 ? videoSize : CarPlayDecodedFrameHub.shared.currentVideoSize()
+        let rect = AVMakeRect(aspectRatio: size, insideRect: bounds)
         guard rect.width > 0, rect.height > 0 else { return nil }
-        let point = touch.location(in: self)
-        return CGPoint(x: min(max((point.x - rect.minX) / rect.width, 0), 1),
-                       y: min(max((point.y - rect.minY) / rect.height, 0), 1))
+        let pt = touch.location(in: self)
+        return CGPoint(
+            x: min(max((pt.x - rect.minX) / rect.width, 0), 1),
+            y: min(max((pt.y - rect.minY) / rect.height, 0), 1)
+        )
     }
 
-    private func publish() {
+    private func publishTouches() {
         let points = fingers.values.sorted { $0.id < $1.id }.compactMap { finger in
             normalized(finger.touch).map { TouchPoint(id: finger.id, x: $0.x, y: $0.y) }
         }
         onTouches?(points)
     }
 
-    /// Releases every finger, e.g. when the view leaves the screen mid-gesture.
     func releaseAllTouches() {
         guard !fingers.isEmpty else { return }
-        fingers.removeAll(); onTouches?([])
+        fingers.removeAll()
+        onTouches?([])
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            fingers[ObjectIdentifier(touch)] = (nextFingerID, touch); nextFingerID = (nextFingerID + 1) & 0xff
+            fingers[ObjectIdentifier(touch)] = (nextFingerID, touch)
+            nextFingerID = (nextFingerID + 1) & 0xFF
         }
-        publish()
+        publishTouches()
     }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { publish() }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        publishTouches()
+    }
+
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }; publish()
+        touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }
+        publishTouches()
     }
+
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }; publish()
+        touches.forEach { fingers.removeValue(forKey: ObjectIdentifier($0)) }
+        publishTouches()
+    }
+
+    private final class LinkProxy: NSObject {
+        weak var target: CarPlayPixelPreviewView?
+        init(target: CarPlayPixelPreviewView) { self.target = target }
+        @objc func tick(_ link: CADisplayLink) { target?.tick() }
+    }
+}
+
+/// 兼容既有对外接口的 H264Surface 外壳（底层全部接入 CarPlayDecodedFrameHub + 未压缩 CVPixelBuffer 渲染，不再冻屏）
+final class H264Surface: UIView {
+    private let pixelView = CarPlayPixelPreviewView(frame: .zero)
+
+    var pictureInPictureLayer: AVSampleBufferDisplayLayer {
+        pixelView.layer as! AVSampleBufferDisplayLayer
+    }
+
+    var isReadyForPictureInPicture: Bool {
+        CarPlayDecodedFrameHub.shared.latestFrameSnapshot() != nil && window != nil && !isHidden && !bounds.isEmpty
+    }
+
+    var onLog: ((String) -> Void)? {
+        didSet { CarPlayDecodedFrameHub.shared.onLog = onLog }
+    }
+    var onDisplayState: ((Bool) -> Void)?
+    var onTouches: (([TouchPoint]) -> Void)? {
+        didSet { pixelView.onTouches = onTouches }
+    }
+    var onKeyframeNeeded: ((String) -> Void)? {
+        didSet { CarPlayDecodedFrameHub.shared.onKeyframeNeeded = onKeyframeNeeded }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isOpaque = true
+        isUserInteractionEnabled = true
+        isMultipleTouchEnabled = true
+        pixelView.frame = bounds
+        pixelView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(pixelView)
+        CarPlayDecodedFrameHub.shared.onFirstFrameReady = { [weak self] in
+            self?.onDisplayState?(true)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func enqueue(accessUnit: Data, codec: VideoCodec) throws {
+        CarPlayDecodedFrameHub.shared.enqueue(accessUnit: accessUnit, codec: codec)
+    }
+
+    func reset() {
+        CarPlayDecodedFrameHub.shared.reset()
+        pixelView.reset()
+        onDisplayState?(false)
+    }
+
+    func resumeAfterBackground(skippedFrames: Bool) {
+        if skippedFrames {
+            onKeyframeNeeded?("回到前台请求关键帧")
+        }
+    }
+
+    func suspendForExternalOutput() {
+        pixelView.releaseAllTouches()
+    }
+
+    func releaseAllTouches() {
+        pixelView.releaseAllTouches()
+    }
+
+    func replacePictureInPictureLayer() {
+        pixelView.reset()
     }
 }

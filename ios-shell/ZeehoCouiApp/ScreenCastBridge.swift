@@ -2254,10 +2254,11 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         let fps = max(15, min(60, quality.fpsCap))
         let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
         maxQueueDepth = 4
-        let bytesPerSecLimit = max(120_000, bitrateBps / 8)
+        let bytesPerSecLimit = max(180_000, min(bitrateBps * 3 / 2, 12_000_000) / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
@@ -3487,6 +3488,9 @@ final class ZeehoCarPlayInstrumentBridge {
     private var transferSession: VTPixelTransferSession?
     private var inFlightEncodes = 0
     private var lastDecodedPixelBuffer: CVPixelBuffer?
+    private var decodedPixelSeq: UInt64 = 0
+    private var lastEncodedPixelSeq: UInt64 = 0
+    private var lastOnDemandEncodeAt: CFAbsoluteTime = 0
     private var scalerPool: CVPixelBufferPool?
     private var scalerPoolW = 0
     private var scalerPoolH = 0
@@ -3531,7 +3535,7 @@ final class ZeehoCarPlayInstrumentBridge {
             self.configuredBitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
             self.configuredFpsCap = max(15, min(60, quality.fpsCap))
             self.configuredRoute = quality.route
-            self.currentBufferDepth = max(6, min(24, quality.bufferDepth))
+            self.currentBufferDepth = max(4, min(12, quality.bufferDepth))
             self.adaptiveBufferEnabled = quality.adaptive
             self.handlebarMode = quality.handlebarMode
             self.fallbackToPassthrough = false
@@ -3823,10 +3827,11 @@ final class ZeehoCarPlayInstrumentBridge {
         if frameQueue.count >= currentBufferDepth {
             frameQueue.removeAll(keepingCapacity: true)
             sessionHadJump = true
-            if adaptiveBufferEnabled && currentBufferDepth < 24 {
-                currentBufferDepth = min(24, currentBufferDepth + 2)
+            let usingPassthrough = isUsingPassthroughLocked()
+            if usingPassthrough && adaptiveBufferEnabled && currentBufferDepth < 12 {
+                currentBufferDepth = min(12, currentBufferDepth + 1)
                 let newDepth = currentBufferDepth
-                onLog?("检测到画面缓冲跳帧，已自适应加深至 \(newDepth) 帧")
+                onLog?("检测到直通画面缓冲跳帧，已自适应加深至 \(newDepth) 帧")
                 Task { @MainActor in
                     _ = ProjectionSettingsStore.shared.recordAdaptiveJump()
                 }
@@ -3836,9 +3841,7 @@ final class ZeehoCarPlayInstrumentBridge {
             } else {
                 waitingForIDR = true
                 forceNextKeyFrame = true
-                // 重编码模式下立即用本地缓存帧产出一枚干净 IDR（<4ms），绝不傻等远端 CarPlay 导致卡屏
-                let usingPassthrough = (configuredRoute == "passthrough") || (configuredRoute == "auto" && (isAppInBackground || fallbackToPassthrough))
-                if !usingPassthrough, let lastBuf = lastDecodedPixelBuffer, inFlightEncodes < 2 {
+                if !usingPassthrough, let lastBuf = lastDecodedPixelBuffer, inFlightEncodes == 0 {
                     encodePixelBufferLocked(lastBuf, forceKeyFrame: true)
                 } else {
                     onKeyframeRequested?()
@@ -3849,6 +3852,38 @@ final class ZeehoCarPlayInstrumentBridge {
             frameQueue.append((data: output, isKey: isKey))
         }
         flushPendingDataPullLocked()
+    }
+
+    private func isUsingPassthroughLocked() -> Bool {
+        switch configuredRoute {
+        case "passthrough": return true
+        case "reencode": return false
+        default: return isAppInBackground || fallbackToPassthrough
+        }
+    }
+
+    /// 仪表拉帧驱动（Pull-Driven）按需编码：
+    /// 仅当车机真实发出 0x72 拉帧且本地存在更新鲜的解码帧时，才触发一次硬件 H.264 编码，
+    /// 彻底消灭异步推送队列积压（如 22 帧延迟）与丢弃 P 帧造成的宏块拖影！
+    private func servicePendingPullOnDemandLocked() {
+        guard mediaStarted, pendingDataPulls > 0, frameQueue.isEmpty, inFlightEncodes == 0 else { return }
+        guard !isUsingPassthroughLocked() else { return }
+        guard let buf = lastDecodedPixelBuffer else { return }
+        let needFirstOrKey = !sentFirstFrame || waitingForIDR || forceNextKeyFrame
+        let hasFreshFrame = (decodedPixelSeq != lastEncodedPixelSeq)
+        guard needFirstOrKey || hasFreshFrame else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval = 1.0 / Double(max(15, configuredFpsCap))
+        if !needFirstOrKey && (now - lastOnDemandEncodeAt) < (minInterval * 0.85) {
+            let waitMs = max(4, Int(((minInterval * 0.90) - (now - lastOnDemandEncodeAt)) * 1000.0))
+            queue.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+                self?.servicePendingPullOnDemandLocked()
+            }
+            return
+        }
+        lastEncodedPixelSeq = decodedPixelSeq
+        lastOnDemandEncodeAt = now
+        encodePixelBufferLocked(buf, forceKeyFrame: needFirstOrKey)
     }
 
     private func recreateDecoderLocked(sps: Data, pps: Data) -> Bool {
@@ -3928,10 +3963,12 @@ final class ZeehoCarPlayInstrumentBridge {
             onLog?("极核 CarPlay H.264 编码器初始化失败 (\(status))")
             return
         }
-        let bytesPerSecLimit = max(120_000, configuredBitrateBps / 8)
+        // 留 1.5 倍瞬时码率余量吸收每秒 1 次的 IDR 关键帧峰值（上限 12 Mbps），杜绝关键帧吃光预算导致 P 帧饿死拖影！
+        let bytesPerSecLimit = max(180_000, min(configuredBitrateBps * 3 / 2, 12_000_000) / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: configuredFpsCap))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: configuredBitrateBps))
@@ -4123,13 +4160,15 @@ final class ZeehoCarPlayInstrumentBridge {
             self.stateLock.unlock()
             guard active else { return }
             self.lastDecodedPixelBuffer = imageBuffer
+            self.decodedPixelSeq &+= 1
             let isFirst = !self.hasReceivedCarPlayVideo
             self.hasReceivedCarPlayVideo = true
             if isFirst {
-                self.onLog?("已收到 CarPlay 画面，正在硬件缩放推送至极核仪表 \(self.outputWidth)×\(self.outputHeight)")
+                self.onLog?("已收到 CarPlay 画面，按车机拉帧节拍零缓冲实时直推 \(self.outputWidth)×\(self.outputHeight)")
                 self.onConnectionState?(true, "极核仪表正在实时显示 CarPlay · 车把按键已生效")
             }
-            self.encodePixelBufferLocked(imageBuffer, forceKeyFrame: isFirst || self.waitingForIDR)
+            // 按需拉帧驱动编码：仅在仪表已拉帧时编码最新一帧，绝不堆积过时队列帧产生拖影
+            self.servicePendingPullOnDemandLocked()
         }
     }
 
@@ -4483,8 +4522,8 @@ final class ZeehoCarPlayInstrumentBridge {
             pullIdleTimer = nil
             return
         }
-        let usingPassthrough = (configuredRoute == "passthrough") || (configuredRoute == "auto" && (isAppInBackground || fallbackToPassthrough))
-        if !usingPassthrough, (waitingForIDR || !sentFirstFrame), let lastBuf = lastDecodedPixelBuffer, inFlightEncodes < 2 {
+        let usingPassthrough = isUsingPassthroughLocked()
+        if !usingPassthrough, (waitingForIDR || !sentFirstFrame), let lastBuf = lastDecodedPixelBuffer, inFlightEncodes == 0 {
             encodePixelBufferLocked(lastBuf, forceKeyFrame: true)
         }
         guard pullIdleTimer == nil else { return }
@@ -4495,8 +4534,8 @@ final class ZeehoCarPlayInstrumentBridge {
             self.pullIdleTimer?.cancel()
             self.pullIdleTimer = nil
             guard self.mediaStarted, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
-            let passthroughNow = (self.configuredRoute == "passthrough") || (self.configuredRoute == "auto" && (self.isAppInBackground || self.fallbackToPassthrough))
-            if !passthroughNow, (self.waitingForIDR || !self.sentFirstFrame), let lastBuf = self.lastDecodedPixelBuffer, self.inFlightEncodes < 2 {
+            let passthroughNow = self.isUsingPassthroughLocked()
+            if !passthroughNow, (self.waitingForIDR || !self.sentFirstFrame), let lastBuf = self.lastDecodedPixelBuffer, self.inFlightEncodes == 0 {
                 self.encodePixelBufferLocked(lastBuf, forceKeyFrame: true)
             }
             self.pendingDataPulls -= 1
@@ -4538,7 +4577,10 @@ final class ZeehoCarPlayInstrumentBridge {
             }
         }
         if pendingDataPulls > 0 && frameQueue.isEmpty {
-            scheduleCarPlayPullIdleKeepaliveLocked()
+            servicePendingPullOnDemandLocked()
+            if pendingDataPulls > 0 && frameQueue.isEmpty {
+                scheduleCarPlayPullIdleKeepaliveLocked()
+            }
         }
     }
 
@@ -4689,6 +4731,9 @@ final class ZeehoCarPlayInstrumentBridge {
         }
         inFlightEncodes = 0
         lastDecodedPixelBuffer = nil
+        decodedPixelSeq = 0
+        lastEncodedPixelSeq = 0
+        lastOnDemandEncodeAt = 0
         scalerPool = nil
         scalerPoolW = 0
         scalerPoolH = 0
@@ -4742,6 +4787,9 @@ extension ZeehoCarPlayInstrumentBridge {
                 self.waitingForIDR = true
                 self.onLog?("编码回调异常 (\(status))，已自动切直通路线")
                 self.onKeyframeRequested?()
+            } else {
+                self.forceNextKeyFrame = true
+                self.servicePendingPullOnDemandLocked()
             }
         }
     }
@@ -4893,7 +4941,7 @@ final class ProjectionSettingsStore: ObservableObject {
     private static let bitrateTierKey = "zeehocoui.proj.bitrate_tier.v1"
     private static let fpsCapKey = "zeehocoui.proj.fps_cap.v1"
     private static let adaptiveKey = "zeehocoui.proj.adaptive_buf.v1"
-    private static let depthKey = "zeehocoui.proj.adapted_depth.v1"
+    private static let depthKey = "zeehocoui.proj.adapted_depth.v2"
     private static let sessionsKey = "zeehocoui.proj.learned_sessions.v1"
     private static let autoStartKey = "zeehocoui.proj.autostart.v1"
     private static let handlebarModeKey = "zeehocoui.proj.handlebar_mode.v1"
@@ -4939,7 +4987,7 @@ final class ProjectionSettingsStore: ObservableObject {
         fpsCap = Self.supportedFpsCaps.contains(savedFps) ? savedFps : 30
         adaptiveBufferEnabled = d.object(forKey: Self.adaptiveKey) == nil ? true : d.bool(forKey: Self.adaptiveKey)
         let savedDepth = d.integer(forKey: Self.depthKey)
-        adaptedBufferDepth = (6...24).contains(savedDepth) ? savedDepth : 12
+        adaptedBufferDepth = (4...12).contains(savedDepth) ? savedDepth : 6
         learnedSessions = max(0, d.integer(forKey: Self.sessionsKey))
         autoStartOnVehicleWifi = d.bool(forKey: Self.autoStartKey)
         handlebarMode = CarPlayHandlebarMode(rawValue: d.string(forKey: Self.handlebarModeKey) ?? "") ?? .carPlay
@@ -4965,8 +5013,8 @@ final class ProjectionSettingsStore: ObservableObject {
     @discardableResult
     func recordAdaptiveJump() -> Int {
         guard adaptiveBufferEnabled else { return adaptedBufferDepth }
-        if adaptedBufferDepth < 24 {
-            adaptedBufferDepth = min(24, adaptedBufferDepth + 2)
+        if adaptedBufferDepth < 12 {
+            adaptedBufferDepth = min(12, adaptedBufferDepth + 1)
         }
         return adaptedBufferDepth
     }
@@ -4974,13 +5022,13 @@ final class ProjectionSettingsStore: ObservableObject {
     func recordAdaptiveSessionComplete(hadJumps: Bool) {
         guard adaptiveBufferEnabled else { return }
         learnedSessions += 1
-        if !hadJumps && adaptedBufferDepth > 8 {
+        if !hadJumps && adaptedBufferDepth > 4 {
             adaptedBufferDepth -= 1
         }
     }
 
     func resetAdaptiveBuffer() {
-        adaptedBufferDepth = 12
+        adaptedBufferDepth = 6
         learnedSessions = 0
     }
 
@@ -5032,7 +5080,7 @@ final class ProjectionSettingsStore: ObservableObject {
         let fps = (15...60).contains(savedFps) ? savedFps : 30
         let route = d.string(forKey: routeKey) ?? "auto"
         let savedDepth = d.integer(forKey: depthKey)
-        let depth = (6...24).contains(savedDepth) ? savedDepth : 12
+        let depth = (4...12).contains(savedDepth) ? savedDepth : 6
         let adaptive = d.object(forKey: adaptiveKey) == nil ? true : d.bool(forKey: adaptiveKey)
         let hb = d.string(forKey: handlebarModeKey) ?? "carPlay"
         return (bps, fps, route, depth, adaptive, hb)

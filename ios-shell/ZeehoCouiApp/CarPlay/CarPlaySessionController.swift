@@ -218,6 +218,15 @@ final class CarPlaySessionController {
 
     func openPreview() -> UIView { previewView }
 
+    /// 创建独立的未压缩帧 CarPlay 预览/触控视图（卡片和全屏各自创建，互不抢夺层级，彻底杜绝进退全屏卡死）
+    func makeIndependentPreviewView() -> UIView {
+        let view = CarPlayPixelPreviewView(frame: .zero)
+        view.onTouches = { [weak self] points in
+            self?.sendLocalTouches(points)
+        }
+        return view
+    }
+
     @discardableResult
     func action(_ action: String) -> Bool {
         switch action {
@@ -519,13 +528,14 @@ final class CarPlaySessionController {
         if dashboardCastEnabled && codec == .h264 {
             ZeehoCarPlayInstrumentBridge.shared.enqueueH264(accessUnit: data, isKeyFrame: randomAccess)
         }
-        let consume = { [weak self] in
-            guard let self, self.isCurrent(generation) else { return }
-            do { try self.previewView.enqueue(accessUnit: data, codec: codec) }
-            catch { self.log("本机预览无法加载视频帧：\(error.localizedDescription)") }
-            self.onInstrumentVideo?(data, codec, randomAccess)
+        // 直接在后台解码中心异步解成 CVPixelBuffer，不阻塞主线程，卡片与全屏视图各自以 30~60fps 独立拉帧显示
+        CarPlayDecodedFrameHub.shared.enqueue(accessUnit: data, codec: codec)
+        if let onInstrumentVideo {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(generation) else { return }
+                onInstrumentVideo(data, codec, randomAccess)
+            }
         }
-        if Thread.isMainThread { consume() } else { DispatchQueue.main.async(execute: consume) }
     }
     @discardableResult
     private func stopOnQueue(emitIdle: Bool = true, generation token: UUID? = nil) -> UUID {

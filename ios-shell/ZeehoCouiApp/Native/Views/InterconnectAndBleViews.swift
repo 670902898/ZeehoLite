@@ -1588,23 +1588,10 @@ struct UnifiedProjectionHubView: View {
             if settings.mode == .carPlay {
                 if carPlayRunning {
                     ZStack(alignment: .topTrailing) {
-                        if !isCarPlayFullscreen {
-                            NativeUIViewHost {
-                                NativeCarPlayDelegate.shared.previewView
-                            }
+                        CarPlayIndependentPreviewHost()
                             .frame(height: 214)
                             .background(Color.black)
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        } else {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.black)
-                                .frame(height: 214)
-                                .overlay(
-                                    Text("全屏触控操控中…")
-                                        .font(.caption)
-                                        .foregroundStyle(.white.opacity(0.75))
-                                )
-                        }
 
                         Button {
                             AppleHaptics.light()
@@ -2528,7 +2515,7 @@ struct CarPlayAdvancedSettingsView: View {
                 Button("重置学到的深度") {
                     AppleHaptics.light()
                     settings.resetAdaptiveBuffer()
-                    appState.showToast("已重置画面缓冲深度为默认 12 帧")
+                    appState.showToast("已重置画面缓冲深度为默认 6 帧")
                 }
                 .font(.caption.weight(.semibold))
             }
@@ -2688,6 +2675,15 @@ struct CarPlayAdvancedSettingsView: View {
     }
 }
 
+/// 独立 CarPlay 实时预览宿主（卡片和全屏各自创建独立 CarPlayPixelPreviewView，互不抢夺层级，进退全屏 0 毫秒不卡死）
+private struct CarPlayIndependentPreviewHost: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        NativeCarPlayDelegate.shared.makeIndependentPreviewView()
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
 /// CarPlay 全屏无滚动干扰多点触控视图（横竖屏皆可顺滑点击、拖拽、双指缩放地图）
 private struct CarPlayFullscreenTouchView: View {
     @Binding var isPresented: Bool
@@ -2697,10 +2693,8 @@ private struct CarPlayFullscreenTouchView: View {
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
 
-            NativeUIViewHost {
-                NativeCarPlayDelegate.shared.previewView
-            }
-            .ignoresSafeArea()
+            CarPlayIndependentPreviewHost()
+                .ignoresSafeArea()
 
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
@@ -2725,7 +2719,7 @@ private struct CarPlayFullscreenTouchView: View {
                     }
 
                     Button {
-                        AppOrientationManager.shared.unlockToPortrait()
+                        AppleHaptics.light()
                         isPresented = false
                     } label: {
                         Label("退出", systemImage: "xmark")

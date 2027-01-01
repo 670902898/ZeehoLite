@@ -272,6 +272,8 @@ private final class ReplayCastServer {
     private var rsaPublicKeySPKI: Data?
     private var lastVideoBuffer: CVPixelBuffer?
     private var lastOrientation: CGImagePropertyOrientation = .up
+    private var incomingVideoSeq: UInt64 = 0
+    private var lastEncodedVideoSeq: UInt64 = 0
     private var pendingDataConnection: NWConnection?
     private var pendingDataPulls = 0
     private var inFlightEncodes = 0
@@ -371,21 +373,35 @@ private final class ReplayCastServer {
             guard !self.paused, let image = CMSampleBufferGetImageBuffer(sample) else { return }
             self.lastVideoBuffer = image
             self.lastOrientation = orientation
+            self.incomingVideoSeq &+= 1
             // Always export a throttled preview frame to the shared App Group so the host app
             // preview card renders live screen content even before a vehicle connects.
             self.publishPreviewIfNeeded(image, orientation: orientation)
-            let needKey = self.forceNextKeyFrame || self.waitingForIDR || self.lastKeyframe == nil
-            let now = CFAbsoluteTimeGetCurrent()
-            let minInterval = 1.0 / Double(max(15, self.targetFps))
-            // 严格按用户画质设定的帧率上限节流（防止 120Hz 高刷屏直接灌爆车机编码器产生拖影）
-            if !needKey && (now - self.lastAcceptedSampleAt) < (minInterval * 0.90) {
-                return
-            }
-            self.lastAcceptedSampleAt = now
-            if needKey { self.forceNextKeyFrame = false }
-            let monoPts = CMClockGetTime(CMClockGetHostTimeClock())
-            self.encodeBuffer(image, orientation: orientation, pts: monoPts, forceKeyFrame: needKey)
+            // 拉帧驱动按需编码：仅在车机真实拉帧时才编码最新一帧，彻底消除异步堆积丢 P 帧导致的仪表拖影
+            self.servicePendingPullOnDemand()
         }
+    }
+
+    private func servicePendingPullOnDemand() {
+        guard started, pendingDataPulls > 0, frameQueue.isEmpty, inFlightEncodes == 0 else { return }
+        guard let image = lastVideoBuffer else { return }
+        let needKey = forceNextKeyFrame || waitingForIDR || !sentFirstFrame || lastKeyframe == nil
+        let hasFreshFrame = (incomingVideoSeq != lastEncodedVideoSeq)
+        guard needKey || hasFreshFrame else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let minInterval = 1.0 / Double(max(15, targetFps))
+        if !needKey && (now - lastAcceptedSampleAt) < (minInterval * 0.85) {
+            let waitMs = max(4, Int(((minInterval * 0.90) - (now - lastAcceptedSampleAt)) * 1000.0))
+            queue.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+                self?.servicePendingPullOnDemand()
+            }
+            return
+        }
+        lastAcceptedSampleAt = now
+        lastEncodedVideoSeq = incomingVideoSeq
+        if needKey { forceNextKeyFrame = false }
+        let monoPts = CMClockGetTime(CMClockGetHostTimeClock())
+        encodeBuffer(image, orientation: lastOrientation, pts: monoPts, forceKeyFrame: needKey)
     }
 
     private static func sampleOrientation(_ sample: CMSampleBuffer) -> CGImagePropertyOrientation {
@@ -536,11 +552,12 @@ private final class ReplayCastServer {
         self.targetBitrateBps = bitrateBps
         self.maxQueueDepth = 8
         self.inFlightEncodes = 0
-        // 严格对齐车机稳态流参数：1 秒 GOP 关键帧 + 1× 瞬时码率上限 + 零编码帧延迟 + 4 帧超低延迟队列，彻底消除运动拖影
-        let bytesPerSecLimit = max(120_000, bitrateBps / 8)
+        // 留 1.5 倍瞬时码率余量吸收每秒 1 次关键帧峰值，避免 P 帧被压爆产生拖影，同时不超过车机硬解上限
+        let bytesPerSecLimit = max(180_000, min(bitrateBps * 3 / 2, 12_000_000) / 8)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
@@ -877,7 +894,7 @@ private final class ReplayCastServer {
             pullIdleTimer = nil
             return
         }
-        if (waitingForIDR || !sentFirstFrame), let last = lastVideoBuffer, inFlightEncodes < 2 {
+        if (waitingForIDR || !sentFirstFrame), let last = lastVideoBuffer, inFlightEncodes == 0 {
             let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
             forceNextKeyFrame = false
             encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
@@ -892,7 +909,7 @@ private final class ReplayCastServer {
             guard self.started, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
             let now = CFAbsoluteTimeGetCurrent()
             if (!self.sentFirstFrame || self.waitingForIDR || (now - self.lastEncodedAt >= 0.75)),
-               let last = self.lastVideoBuffer, self.inFlightEncodes < 2 {
+               let last = self.lastVideoBuffer, self.inFlightEncodes == 0 {
                 let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
                 self.forceNextKeyFrame = false
                 self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: !self.sentFirstFrame || self.waitingForIDR)
@@ -1018,7 +1035,10 @@ private final class ReplayCastServer {
             }
         }
         if pendingDataPulls > 0 && frameQueue.isEmpty {
-            schedulePullIdleKeepaliveIfNeeded()
+            servicePendingPullOnDemand()
+            if pendingDataPulls > 0 && frameQueue.isEmpty {
+                schedulePullIdleKeepaliveIfNeeded()
+            }
         }
     }
 
@@ -1127,6 +1147,8 @@ private final class ReplayCastServer {
         poolHeight = 0
         config = nil
         lastVideoBuffer = nil
+        incomingVideoSeq = 0
+        lastEncodedVideoSeq = 0
         pendingDataConnection = nil
         pendingDataPulls = 0
         inFlightEncodes = 0
@@ -1161,6 +1183,7 @@ extension ReplayCastServer {
             guard let self else { return }
             self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
             self.forceNextKeyFrame = true
+            self.servicePendingPullOnDemand()
         }
     }
 }
