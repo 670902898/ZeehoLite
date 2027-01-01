@@ -95,8 +95,11 @@ final class CarPlaySessionController {
         let password = options["password"] ?? ((try? WiFiCredentials.password(for: ssid)) ?? "")
         let castToDashboard = options["castToDashboard"] != "false"
         dashboardCastEnabled = castToDashboard
-        let width = Int(options["width"] ?? "1024") ?? 1024
-        let height = Int(options["height"] ?? "600") ?? 600
+        let width = Int(options["width"] ?? "1216") ?? 1216
+        let height = Int(options["height"] ?? "712") ?? 712
+        let widthPhysicalMM = Int(options["widthPhysicalMM"] ?? "230") ?? 230
+        let dashWidth = Int(options["dashboardWidth"] ?? "1024") ?? 1024
+        let dashHeight = Int(options["dashboardHeight"] ?? "600") ?? 600
         let cfgName = options["name"] ?? "Zeeho CarPlay"
         let cfgPort = UInt16(options["port"] ?? "7000") ?? 7000
         let cfgFps = max(30, Int(options["fps"] ?? "30") ?? 30)
@@ -117,7 +120,7 @@ final class CarPlaySessionController {
             browserAudio: false,
             externalMapEnabled: false,
             usesLocalIOS16Compatibility: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17,
-            widthPhysicalMM: 200,
+            widthPhysicalMM: widthPhysicalMM,
             rightHandDrive: false,
             viewArea: .full,
             deviceID: cfgDeviceID
@@ -127,8 +130,8 @@ final class CarPlaySessionController {
         if castToDashboard {
             let targetIP = options["targetIP"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             ZeehoCarPlayInstrumentBridge.shared.start(
-                width: width,
-                height: height,
+                width: dashWidth,
+                height: dashHeight,
                 targetIPOverride: (targetIP?.isEmpty == false) ? targetIP : nil,
                 onLog: { [weak self] msg in self?.log(msg) },
                 onConnectionState: { [weak self] linked, detail in

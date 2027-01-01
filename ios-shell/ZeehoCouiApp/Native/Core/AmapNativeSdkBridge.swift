@@ -221,8 +221,8 @@ final class AmapNativeSearchService {
         let modeCode: Int = {
             switch mode {
             case .electrobike: return 0
-            case .bicycling: return 1
-            case .driving: return 2
+            case .motorcycle: return 1
+            case .car: return 2
             }
         }()
         return await withCheckedContinuation { cont in
@@ -335,15 +335,15 @@ final class AmapNativeNaviService {
         apiKey: String
     ) async -> Result<NativeNavRoutePlan, Error> {
         switch mode {
+        case .motorcycle:
+            return await calculateSingle(modeCode: 1, engineLabel: "高德原生摩托车", origin: origin, destination: destination, apiKey: apiKey)
         case .electrobike:
-            let ele = await calculateSingle(modeCode: 0, engineLabel: "高德原生电动车", origin: origin, destination: destination, apiKey: apiKey)
+            let ele = await calculateSingle(modeCode: 0, engineLabel: "高德原生电动自行车", origin: origin, destination: destination, apiKey: apiKey)
             if case .success = ele { return ele }
-            DiagnosticsStore.log("AMAP", "原生电动车算路未开通或失败，自动降级至高德原生骑行导航引擎", level: .warn)
-            return await calculateSingle(modeCode: 1, engineLabel: "高德原生骑行", origin: origin, destination: destination, apiKey: apiKey)
-        case .bicycling:
-            return await calculateSingle(modeCode: 1, engineLabel: "高德原生骑行", origin: origin, destination: destination, apiKey: apiKey)
-        case .driving:
-            return await calculateSingle(modeCode: 2, engineLabel: "高德原生驾车", origin: origin, destination: destination, apiKey: apiKey)
+            DiagnosticsStore.log("AMAP", "原生电动自行车算路未开通或失败，自动降级至高德原生骑行引擎", level: .warn)
+            return await calculateSingle(modeCode: 3, engineLabel: "高德原生电动自行车", origin: origin, destination: destination, apiKey: apiKey)
+        case .car:
+            return await calculateSingle(modeCode: 2, engineLabel: "高德原生汽车", origin: origin, destination: destination, apiKey: apiKey)
         }
     }
 

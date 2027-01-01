@@ -473,14 +473,18 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private let phoneUUID = UUID().uuidString
 
     // 导航参数状态（在 queue 内读写；中国大陆 Apple MapKit 底图与叠加层统一使用 GCJ-02 坐标）
-    private var maxWidth = 1600
-    private var maxHeight = 770
-    private var canvasWidth = 1600
-    private var canvasHeight = 770
+    private var maxWidth = 1024
+    private var maxHeight = 600
+    private var canvasWidth = 1024
+    private var canvasHeight = 600
+    private var announcedDisplayWidth = 0
+    private var announcedDisplayHeight = 0
     private var dark = true
+    private var perspective3D = true
     private var cruise = false
     private var overview = false
-    private var renderStyle = "auto" // "auto" = 亮屏原生地图+锁屏自动切全屏高清街图; "vector" = 全天候全屏高清街图（纯 CPU）
+    private var renderStyle = "auto" // "auto" = 亮屏原生地图+锁屏自动切全屏 3D 透视街图; "vector" = 全天候 3D 透视街图（纯 CPU）
+    private var groundScratch: [UInt8] = []
     private var mapEngine = "apple"  // "amap" = 亮屏抓取高德原生 3D 实时路况帧; "apple" = Apple MKMapSnapshotter
     private var headingMode = "Route"
     private var routeBearing: Double = 0
@@ -678,6 +682,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             if let style = Self.nonEmptyString(obj["renderStyle"]) { self.renderStyle = style }
             if let eng = Self.nonEmptyString(obj["mapEngine"]) { self.mapEngine = eng }
             if let d = obj["dark"] as? Bool { self.dark = d }
+            if let p3d = obj["perspective3D"] as? Bool { self.perspective3D = p3d }
             if let c = obj["cruise"] as? Bool { self.cruise = c }
             if let hd = (obj["phoneHeading"] as? NSNumber)?.doubleValue, hd.isFinite { self.phoneHeading = hd }
             if let brg = (obj["heading"] as? NSNumber)?.doubleValue, brg.isFinite { self.routeBearing = brg }
@@ -835,11 +840,12 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     }
 
     private func applyStartArgsLocked(_ obj: [String: Any]) {
-        maxWidth = max(320, min(3840, (obj["width"] as? NSNumber)?.intValue ?? 1600))
-        maxHeight = max(240, min(2160, (obj["height"] as? NSNumber)?.intValue ?? 770))
+        maxWidth = max(320, min(3840, (obj["width"] as? NSNumber)?.intValue ?? 1024))
+        maxHeight = max(240, min(2160, (obj["height"] as? NSNumber)?.intValue ?? 600))
         canvasWidth = (maxWidth / 2) * 2
         canvasHeight = (maxHeight / 2) * 2
         dark = (obj["dark"] as? Bool) ?? ((obj["dark"] as? String) != "false")
+        perspective3D = (obj["perspective3D"] as? Bool) ?? true
         cruise = (obj["cruise"] as? Bool) ?? ((obj["cruise"] as? String) == "true")
         overview = (obj["overview"] as? Bool) ?? false
         renderStyle = Self.nonEmptyString(obj["renderStyle"]) ?? "auto"
@@ -1218,13 +1224,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         CVPixelBufferLockBaseAddress(buffer, [])
         var previewCGImage: CGImage? = nil
         if let base = CVPixelBufferGetBaseAddress(buffer) {
+            let destBytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             if let cg = CGContext(
                 data: base,
                 width: targetW,
                 height: targetH,
                 bitsPerComponent: 8,
-                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                bytesPerRow: destBytesPerRow,
                 space: Self.rgbColorSpace,
                 bitmapInfo: bitmapInfo
             ) {
@@ -1237,6 +1244,10 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 if useVectorMode {
                     drawZLinkOledVectorFrame(
                         cg: cg,
+                        destBase: base,
+                        destBytesPerRow: destBytesPerRow,
+                        targetW: targetW,
+                        targetH: targetH,
                         size: size,
                         clockStr: clockStr,
                         speedText: speedText,
@@ -1253,7 +1264,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                         size: size,
                         image: amapImage,
                         clockStr: clockStr,
-                        speedText: speedText
+                        speedText: speedText,
+                        speedVal: max(0, speedVal)
                     )
                 } else if let snapshot {
                     drawMapKitSnapshotFrame(
@@ -1262,6 +1274,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                         snapshot: snapshot,
                         clockStr: clockStr,
                         speedText: speedText,
+                        speedVal: max(0, speedVal),
                         origin: origin,
                         destination: destination,
                         route: route,
@@ -1297,7 +1310,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         size: CGSize,
         image: UIImage,
         clockStr: String,
-        speedText: String
+        speedText: String,
+        speedVal: Double
     ) {
         let rect = CGRect(origin: .zero, size: size)
         cg.setFillColor(Self.rgba(0.04, 0.07, 0.11, 1))
@@ -1315,69 +1329,512 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             cg.draw(cgImg, in: drawRect)
             cg.restoreGState()
         }
-        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText)
+        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText, speedVal: speedVal)
     }
 
-    private func drawForegroundHudOverlay(cg: CGContext, size: CGSize, clockStr: String, speedText: String) {
+    private func drawForegroundHudOverlay(cg: CGContext, size: CGSize, clockStr: String, speedText: String, speedVal: Double) {
         let isDark = dark
         let landscape = size.width >= size.height
         let scale = min(size.width / (landscape ? 760.0 : 560.0), size.height / 480.0)
         let inset = 16.0 * scale
         let corner = 24.0 * scale
-        let cardW = size.width * (landscape ? 0.39 : 0.64)
-        let guidanceH = 168.0 * scale
-        let tripH = 114.0 * scale
-        let speedD = 118.0 * scale
+        let cardW = size.width * (landscape ? 0.37 : 0.62)
+        let guidanceH = 162.0 * scale
+        let tripH = 110.0 * scale
+        let speedD = 122.0 * scale
 
-        let panelBg = isDark ? Self.rgba(0.04, 0.09, 0.15, 0.90) : Self.rgba(1.0, 1.0, 1.0, 0.94)
-        let panelBorder = isDark ? Self.rgba(1.0, 1.0, 1.0, 0.14) : Self.rgba(0.0, 0.0, 0.0, 0.08)
-        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(0.04, 0.08, 0.13, 1.0)
-        let mutedColor = isDark ? Self.rgba(0.71, 0.78, 0.87, 1.0) : Self.rgba(0.28, 0.34, 0.42, 1.0)
-        let accentColor = isDark ? Self.rgba(0.35, 0.89, 0.99, 1.0) : Self.rgba(0.0, 0.42, 0.71, 1.0)
+        let panelBg = isDark ? Self.rgba(0.04, 0.08, 0.14, 0.88) : Self.rgba(1.0, 1.0, 1.0, 0.92)
+        let panelBorder = isDark ? Self.rgba(0.45, 0.85, 1.0, 0.22) : Self.rgba(0.0, 0.0, 0.0, 0.10)
+        let fgColor = isDark ? Self.rgba(1, 1, 1, 1) : Self.rgba(0.05, 0.09, 0.15, 1.0)
+        let mutedColor = isDark ? Self.rgba(0.72, 0.80, 0.89, 1.0) : Self.rgba(0.28, 0.35, 0.44, 1.0)
+        let accentColor = isDark ? Self.rgba(0.18, 0.92, 0.72, 1.0) : Self.rgba(0.0, 0.48, 0.82, 1.0)
+        let iconChipBg = isDark ? Self.rgba(0.12, 0.84, 0.64, 0.18) : Self.rgba(0.0, 0.48, 0.82, 0.12)
 
+        // 左上角转向引导玻璃浮卡
         let guidanceRect = CGRect(x: inset, y: inset, width: cardW, height: guidanceH)
-        Self.fillRoundedRect(cg: cg, rect: guidanceRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+        Self.fillRoundedRect(cg: cg, rect: guidanceRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.3 * scale))
 
-        let iconBox = CGRect(x: guidanceRect.minX + 18 * scale, y: guidanceRect.midY - 36 * scale, width: 72 * scale, height: 72 * scale)
+        let chipRect = CGRect(x: guidanceRect.minX + 14 * scale, y: guidanceRect.midY - 38 * scale, width: 76 * scale, height: 76 * scale)
+        Self.fillRoundedRect(cg: cg, rect: chipRect, radius: 18 * scale, fill: iconChipBg, stroke: accentColor, lineWidth: max(1, 1.1 * scale))
+        let iconBox = chipRect.insetBy(dx: 8 * scale, dy: 8 * scale)
         Self.drawManeuverArrow(in: cg, rect: iconBox, action: guidanceAction, color: accentColor)
 
-        let textX = iconBox.maxX + 14 * scale
-        let textW = guidanceRect.maxX - textX - 16 * scale
+        let textX = chipRect.maxX + 14 * scale
+        let textW = guidanceRect.maxX - textX - 14 * scale
         let distStr = guidanceDistance.isEmpty ? (cruise ? "自由巡航" : "前方") : guidanceDistance
-        Self.drawText(cg: cg, distStr, in: CGRect(x: textX, y: guidanceRect.minY + 18 * scale, width: textW, height: 46 * scale), fontSize: max(18, 36 * scale), bold: true, color: fgColor)
+        Self.drawText(cg: cg, distStr, in: CGRect(x: textX, y: guidanceRect.minY + 16 * scale, width: textW, height: 46 * scale), fontSize: max(18, 35 * scale), bold: true, color: fgColor)
         if !roadName.isEmpty {
-            Self.drawText(cg: cg, roadName, in: CGRect(x: textX, y: guidanceRect.minY + 64 * scale, width: textW, height: 24 * scale), fontSize: max(12, 18 * scale), bold: true, color: accentColor)
+            Self.drawText(cg: cg, roadName, in: CGRect(x: textX, y: guidanceRect.minY + 62 * scale, width: textW, height: 24 * scale), fontSize: max(12, 18 * scale), bold: true, color: accentColor)
         }
-        Self.drawText(cg: cg, guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 76 : 92) * scale, width: textW, height: 70 * scale), fontSize: max(14, 22 * scale), bold: true, color: mutedColor, lines: 2)
+        Self.drawText(cg: cg, guidanceTitle, in: CGRect(x: textX, y: guidanceRect.minY + (roadName.isEmpty ? 72 : 88) * scale, width: textW, height: 66 * scale), fontSize: max(13, 21 * scale), bold: true, color: mutedColor, lines: 2)
 
+        // 左下角行程、时间与车况电量浮卡
         let tripRect = CGRect(x: inset, y: size.height - inset - tripH, width: cardW, height: tripH)
-        Self.fillRoundedRect(cg: cg, rect: tripRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.2 * scale))
+        Self.fillRoundedRect(cg: cg, rect: tripRect, radius: corner, fill: panelBg, stroke: panelBorder, lineWidth: max(1, 1.3 * scale))
 
         let topLine = !remainingText.isEmpty ? remainingText : tripTitle
-        Self.drawText(cg: cg, topLine, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 16 * scale, width: tripRect.width - 104 * scale, height: 38 * scale), fontSize: max(16, 28 * scale), bold: true, color: fgColor)
-        Self.drawText(cg: cg, clockStr, in: CGRect(x: tripRect.maxX - 88 * scale, y: tripRect.minY + 18 * scale, width: 68 * scale, height: 32 * scale), fontSize: max(13, 21 * scale), bold: true, color: mutedColor, alignment: .right)
+        Self.drawText(cg: cg, topLine, in: CGRect(x: tripRect.minX + 18 * scale, y: tripRect.minY + 14 * scale, width: tripRect.width - 102 * scale, height: 36 * scale), fontSize: max(15, 27 * scale), bold: true, color: fgColor)
+        Self.drawText(cg: cg, clockStr, in: CGRect(x: tripRect.maxX - 86 * scale, y: tripRect.minY + 16 * scale, width: 68 * scale, height: 30 * scale), fontSize: max(13, 20 * scale), bold: true, color: mutedColor, alignment: .right)
 
         let vehicleLine = "\(vehicleName) · 电量 \(socText) · 续航 \(rangeText)"
         let subText = tripDetail.isEmpty ? vehicleLine : "\(tripDetail) · \(socText) · \(rangeText)"
-        Self.drawText(cg: cg, subText, in: CGRect(x: tripRect.minX + 20 * scale, y: tripRect.minY + 62 * scale, width: tripRect.width - 40 * scale, height: 36 * scale), fontSize: max(12, 19 * scale), bold: false, color: mutedColor)
+        Self.drawText(cg: cg, subText, in: CGRect(x: tripRect.minX + 18 * scale, y: tripRect.minY + 58 * scale, width: tripRect.width - 36 * scale, height: 34 * scale), fontSize: max(12, 18 * scale), bold: false, color: mutedColor)
 
+        // 右上角带动态速度霓虹弧的圆形车速表
         let speedRect = CGRect(x: size.width - inset - speedD, y: inset, width: speedD, height: speedD)
+        let speedCenter = CGPoint(x: speedRect.midX, y: speedRect.midY)
+        let arcRadius = speedD * 0.5 - 5.0 * scale
         cg.saveGState()
         cg.setFillColor(panelBg)
         cg.fillEllipse(in: speedRect)
-        cg.setStrokeColor(panelBorder)
-        cg.setLineWidth(max(1, 1.4 * scale))
-        cg.strokeEllipse(in: speedRect)
+        cg.setStrokeColor(isDark ? Self.rgba(1, 1, 1, 0.12) : Self.rgba(0, 0, 0, 0.08))
+        cg.setLineWidth(max(3.5, 5.5 * scale))
+        cg.strokeEllipse(in: speedRect.insetBy(dx: 5.0 * scale, dy: 5.0 * scale))
+
+        let ratio = max(0.04, min(1.0, speedVal / 90.0))
+        let startAng = CGFloat(135.0 * .pi / 180.0)
+        let endAng = startAng + CGFloat(270.0 * .pi / 180.0 * ratio)
+        let arcColor: CGColor = speedVal >= 65
+            ? Self.rgba(1.0, 0.55, 0.18, 0.96)
+            : (speedVal >= 35 ? Self.rgba(0.18, 0.92, 0.72, 0.96) : Self.rgba(0.22, 0.76, 1.0, 0.96))
+        cg.setStrokeColor(arcColor)
+        cg.setLineWidth(max(4.0, 6.0 * scale))
+        cg.setLineCap(.round)
+        cg.addArc(center: speedCenter, radius: arcRadius, startAngle: startAng, endAngle: endAng, clockwise: false)
+        cg.strokePath()
         cg.restoreGState()
 
-        Self.drawText(cg: cg, speedText, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.20, width: speedD - 12, height: speedD * 0.44), fontSize: max(18, 38 * scale), bold: true, color: fgColor, alignment: .center)
-        Self.drawText(cg: cg, speedUnit, in: CGRect(x: speedRect.minX + 6, y: speedRect.minY + speedD * 0.64, width: speedD - 12, height: speedD * 0.24), fontSize: max(10, 16 * scale), bold: false, color: mutedColor, alignment: .center)
+        Self.drawText(cg: cg, speedText, in: CGRect(x: speedRect.minX + 8, y: speedRect.minY + speedD * 0.21, width: speedD - 16, height: speedD * 0.44), fontSize: max(18, 38 * scale), bold: true, color: fgColor, alignment: .center)
+        Self.drawText(cg: cg, speedUnit, in: CGRect(x: speedRect.minX + 8, y: speedRect.minY + speedD * 0.64, width: speedD - 16, height: speedD * 0.22), fontSize: max(10, 15 * scale), bold: true, color: mutedColor, alignment: .center)
     }
 
-    // MARK: - 渲染模式 A：全屏高清纯 CPU 真实街道地图 + 统一导航浮卡 HUD（亮屏与锁屏风格 1:1 统一，零锯齿高清晰）
+    // MARK: - 3D 车规透视相机几何与 100% 纯 CPU 透视地面扫描线投影（零 Metal/GPU，锁屏丝滑 3D 导航）
+
+    private struct Perspective3DCamera {
+        let canvasW: Int
+        let canvasH: Int
+        let yHorizon: Double
+        let anchorX: Double
+        let anchorY: Double
+        let zCam: Double
+        let kZ: Double
+        let kX: Double
+
+        init(width: Int, height: Int, speedKph: Double) {
+            self.canvasW = width
+            self.canvasH = height
+            let landscape = width >= height
+            self.yHorizon = Double(height) * (landscape ? 0.19 : 0.22)
+            self.anchorX = Double(width) * (landscape ? 0.64 : 0.50)
+            self.anchorY = Double(height) * (landscape ? 0.75 : 0.70)
+            let dy0 = max(40.0, self.anchorY - self.yHorizon)
+            // 车速越高视角越舒展，提前看见更远路口
+            let dynamicZ = max(54.0, min(92.0, 56.0 + speedKph * 0.52))
+            self.zCam = dynamicZ
+            self.kZ = dynamicZ * dy0
+            self.kX = self.kZ * (landscape ? 1.12 : 1.04)
+        }
+
+        func project(rightM: Double, forwardM: Double) -> (point: CGPoint, depthZ: Double)? {
+            let z = zCam + forwardM
+            guard z >= 10.0 else { return nil }
+            let sx = anchorX + (rightM * kX) / z
+            let sy = yHorizon + kZ / z
+            return (CGPoint(x: sx, y: sy), z)
+        }
+
+        func clipSegment(_ a: (Double, Double), _ b: (Double, Double), nearZ: Double = 11.0) -> ((Double, Double), (Double, Double))? {
+            let za = zCam + a.1
+            let zb = zCam + b.1
+            if za < nearZ && zb < nearZ { return nil }
+            if za >= nearZ && zb >= nearZ { return (a, b) }
+            let denom = zb - za
+            guard abs(denom) > 1e-6 else { return nil }
+            let t = (nearZ - za) / denom
+            let mid = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            return za < nearZ ? (mid, b) : (a, mid)
+        }
+    }
+
+    private static func draw3DSkyAndHorizon(cg: CGContext, size: CGSize, yHorizon: CGFloat, dark: Bool) {
+        let skyH = max(4, yHorizon + 14)
+        let colors: [CGColor] = dark
+            ? [rgba(7/255, 11/255, 22/255, 1), rgba(13/255, 24/255, 42/255, 1), rgba(18/255, 36/255, 58/255, 1)]
+            : [rgba(116/255, 174/255, 232/255, 1), rgba(184/255, 218/255, 246/255, 1), rgba(222/255, 236/255, 248/255, 1)]
+        let locations: [CGFloat] = [0.0, 0.62, 1.0]
+        if let grad = CGGradient(colorsSpace: rgbColorSpace, colors: colors as CFArray, locations: locations) {
+            cg.saveGState()
+            cg.clip(to: CGRect(x: 0, y: 0, width: size.width, height: skyH))
+            cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: skyH), options: [])
+            cg.restoreGState()
+        }
+        // 地平线柔光过渡带
+        let glowH: CGFloat = 18
+        let glowColors: [CGColor] = dark
+            ? [rgba(45/255, 212/255, 191/255, 0.0), rgba(56/255, 189/255, 248/255, 0.22), rgba(18/255, 36/255, 58/255, 0.0)]
+            : [rgba(1, 1, 1, 0.0), rgba(1, 1, 1, 0.42), rgba(1, 1, 1, 0.0)]
+        if let glow = CGGradient(colorsSpace: rgbColorSpace, colors: glowColors as CFArray, locations: [0, 0.5, 1]) {
+            cg.saveGState()
+            cg.clip(to: CGRect(x: 0, y: max(0, yHorizon - glowH * 0.5), width: size.width, height: glowH))
+            cg.drawLinearGradient(glow, start: CGPoint(x: 0, y: yHorizon - glowH * 0.5), end: CGPoint(x: 0, y: yHorizon + glowH * 0.5), options: [])
+            cg.restoreGState()
+        }
+    }
+
+    private func render3DPerspectiveGroundLocked(
+        destBase: UnsafeMutableRawPointer,
+        destBytesPerRow: Int,
+        targetW: Int,
+        targetH: Int,
+        center: CLLocationCoordinate2D,
+        headingDeg: Double,
+        camera: Perspective3DCamera,
+        dark: Bool
+    ) {
+        let srcW = 768
+        let srcH = 768
+        let srcBytesPerRow = srcW * 4
+        let needed = srcH * srcBytesPerRow
+        if groundScratch.count != needed {
+            groundScratch = [UInt8](repeating: 0, count: needed)
+        }
+        let srcAnchorX = Double(srcW) * 0.50
+        let srcAnchorY = Double(srcH) * 0.83
+        let srcPpm: Double = 1.42
+
+        // 1) 在可复用 CPU 缓冲中绘制车头朝上 512px 高德真实街图瓦片
+        groundScratch.withUnsafeMutableBytes { rawBuf in
+            guard let srcBase = rawBuf.baseAddress else { return }
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let gCtx = CGContext(
+                data: srcBase,
+                width: srcW,
+                height: srcH,
+                bitsPerComponent: 8,
+                bytesPerRow: srcBytesPerRow,
+                space: Self.rgbColorSpace,
+                bitmapInfo: bitmapInfo
+            ) else { return }
+
+            gCtx.setAllowsAntialiasing(true)
+            gCtx.setShouldAntialias(true)
+            gCtx.translateBy(x: 0, y: CGFloat(srcH))
+            gCtx.scaleBy(x: 1.0, y: -1.0)
+            let baseBg = dark ? Self.rgba(22/255, 29/255, 40/255, 1) : Self.rgba(236/255, 240/255, 245/255, 1)
+            gCtx.setFillColor(baseBg)
+            gCtx.fill(CGRect(x: 0, y: 0, width: srcW, height: srcH))
+            Self.drawHeadingUpRasterTiles(
+                cg: gCtx,
+                rect: CGRect(x: 0, y: 0, width: srcW, height: srcH),
+                center: center,
+                anchor: CGPoint(x: srcAnchorX, y: srcAnchorY),
+                headingDeg: headingDeg,
+                pixelsPerMeter: CGFloat(srcPpm),
+                dark: dark,
+                tileStore: cpuMapTiles
+            )
+            gCtx.flush()
+
+            // 2) 纯 CPU 扫描线透视投影 + 4-tap 双线性平滑采样 + 地平线大气远景雾化（~2ms，零 GPU）
+            let srcPtr = srcBase.assumingMemoryBound(to: UInt8.self)
+            let dstPtr = destBase.assumingMemoryBound(to: UInt8.self)
+            let startY = max(0, min(targetH, Int(camera.yHorizon.rounded(.down))))
+            let fogBand = max(56.0, Double(targetH) * 0.23)
+
+            // BGRA32 字节序：0=B, 1=G, 2=R, 3=A
+            let fogB: Int = dark ? 58 : 248
+            let fogG: Int = dark ? 36 : 236
+            let fogR: Int = dark ? 18 : 222
+            let oobB: Int = dark ? 40 : 245
+            let oobG: Int = dark ? 29 : 240
+            let oobR: Int = dark ? 22 : 236
+
+            let maxIx = srcW - 2
+            let maxIy = srcH - 2
+            let maxFixedX = maxIx << 16
+
+            for y in startY..<targetH {
+                let dy = max(1.0, Double(y) - camera.yHorizon)
+                let z = camera.kZ / dy
+                let forwardM = z - camera.zCam
+                let srcYf = srcAnchorY - forwardM * srcPpm
+                let rowOut = dstPtr.advanced(by: y * destBytesPerRow)
+
+                let fogNorm = max(0.0, min(1.0, 1.0 - dy / fogBand))
+                let fogW = Int((fogNorm * fogNorm * 256.0).rounded())
+                let invFog = 256 - fogW
+
+                let iy = Int(floor(srcYf))
+                if iy < 0 || iy > maxIy {
+                    let b = UInt8((oobB * invFog + fogB * fogW) >> 8)
+                    let g = UInt8((oobG * invFog + fogG * fogW) >> 8)
+                    let r = UInt8((oobR * invFog + fogR * fogW) >> 8)
+                    var dOff = 0
+                    for _ in 0..<targetW {
+                        rowOut[dOff] = b
+                        rowOut[dOff + 1] = g
+                        rowOut[dOff + 2] = r
+                        rowOut[dOff + 3] = 255
+                        dOff += 4
+                    }
+                    continue
+                }
+
+                let fy = Int(((srcYf - Double(iy)) * 256.0).rounded())
+                let fyClamped = max(0, min(256, fy))
+                let invFy = 256 - fyClamped
+                let srcRow0 = srcPtr.advanced(by: iy * srcBytesPerRow)
+                let srcRow1 = srcRow0.advanced(by: srcBytesPerRow)
+
+                let duPerPx = (z / camera.kX) * srcPpm
+                let uStart = srcAnchorX - camera.anchorX * duPerPx
+                var uFixed = Int((uStart * 65536.0).rounded())
+                let duFixed = Int((duPerPx * 65536.0).rounded())
+
+                var dOff = 0
+                for _ in 0..<targetW {
+                    if uFixed >= 0 && uFixed <= maxFixedX {
+                        let ix = uFixed >> 16
+                        let fx = (uFixed >> 8) & 0xFF
+                        let invFx = 256 - fx
+                        let sOff = ix << 2
+
+                        let b0 = (Int(srcRow0[sOff]) * invFx + Int(srcRow0[sOff + 4]) * fx) >> 8
+                        let b1 = (Int(srcRow1[sOff]) * invFx + Int(srcRow1[sOff + 4]) * fx) >> 8
+                        let bRaw = (b0 * invFy + b1 * fyClamped) >> 8
+
+                        let g0 = (Int(srcRow0[sOff + 1]) * invFx + Int(srcRow0[sOff + 5]) * fx) >> 8
+                        let g1 = (Int(srcRow1[sOff + 1]) * invFx + Int(srcRow1[sOff + 5]) * fx) >> 8
+                        let gRaw = (g0 * invFy + g1 * fyClamped) >> 8
+
+                        let r0 = (Int(srcRow0[sOff + 2]) * invFx + Int(srcRow0[sOff + 6]) * fx) >> 8
+                        let r1 = (Int(srcRow1[sOff + 2]) * invFx + Int(srcRow1[sOff + 6]) * fx) >> 8
+                        let rRaw = (r0 * invFy + r1 * fyClamped) >> 8
+
+                        if fogW > 0 {
+                            rowOut[dOff] = UInt8((bRaw * invFog + fogB * fogW) >> 8)
+                            rowOut[dOff + 1] = UInt8((gRaw * invFog + fogG * fogW) >> 8)
+                            rowOut[dOff + 2] = UInt8((rRaw * invFog + fogR * fogW) >> 8)
+                        } else {
+                            rowOut[dOff] = UInt8(bRaw)
+                            rowOut[dOff + 1] = UInt8(gRaw)
+                            rowOut[dOff + 2] = UInt8(rRaw)
+                        }
+                        rowOut[dOff + 3] = 255
+                    } else {
+                        rowOut[dOff] = UInt8((oobB * invFog + fogB * fogW) >> 8)
+                        rowOut[dOff + 1] = UInt8((oobG * invFog + fogG * fogW) >> 8)
+                        rowOut[dOff + 2] = UInt8((oobR * invFog + fogR * fogW) >> 8)
+                        rowOut[dOff + 3] = 255
+                    }
+                    uFixed &+= duFixed
+                    dOff += 4
+                }
+            }
+        }
+    }
+
+    private static func draw3DPerspectiveRoute(
+        cg: CGContext,
+        camera: Perspective3DCamera,
+        route: [CLLocationCoordinate2D],
+        rider: CLLocationCoordinate2D,
+        destination: CLLocationCoordinate2D?,
+        headingDeg: Double,
+        dark: Bool
+    ) {
+        let cosLat = max(0.2, cos(rider.latitude * .pi / 180.0))
+        let theta = headingDeg * .pi / 180.0
+        let sinT = sin(theta)
+        let cosT = cos(theta)
+
+        func toLocalMeters(_ c: CLLocationCoordinate2D) -> (Double, Double) {
+            let dx = (c.longitude - rider.longitude) * cosLat * 111_320.0
+            let dy = (c.latitude - rider.latitude) * 111_320.0
+            return (dx * cosT - dy * sinT, dx * sinT + dy * cosT)
+        }
+
+        let localPts = route.map(toLocalMeters)
+        var closestIdx = 0
+        var minDistSq = Double.greatestFiniteMagnitude
+        for (idx, p) in localPts.enumerated() {
+            let d2 = p.0 * p.0 + p.1 * p.1
+            if d2 < minDistSq {
+                minDistSq = d2
+                closestIdx = idx
+            }
+        }
+
+        func drawTaperedPass(indices: Range<Int>, baseWidth: CGFloat, minW: CGFloat, maxW: CGFloat, color: CGColor) {
+            guard indices.count >= 2 else { return }
+            cg.saveGState()
+            cg.setStrokeColor(color)
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            for i in indices.lowerBound..<(indices.upperBound - 1) {
+                guard let clipped = camera.clipSegment(localPts[i], localPts[i + 1], nearZ: 12.0),
+                      let p0 = camera.project(rightM: clipped.0.0, forwardM: clipped.0.1),
+                      let p1 = camera.project(rightM: clipped.1.0, forwardM: clipped.1.1) else { continue }
+                let zMid = (p0.depthZ + p1.depthZ) * 0.5
+                guard zMid < 950.0 else { continue }
+                let w = max(minW, min(maxW, baseWidth * CGFloat(camera.zCam / zMid)))
+                cg.setLineWidth(w)
+                cg.beginPath()
+                cg.move(to: p0.point)
+                cg.addLine(to: p1.point)
+                cg.strokePath()
+            }
+            cg.restoreGState()
+        }
+
+        // 已走过路段（低调半透明灰蓝）
+        if closestIdx > 0 {
+            drawTaperedPass(indices: 0..<(closestIdx + 1), baseWidth: 16, minW: 3, maxW: 20, color: rgba(100/255, 116/255, 139/255, 0.45))
+        }
+
+        // 前方导引路线：4 层立体霓虹丝带（外发光 → 深绿立体边 → 翡翠主带 → 中央高光）
+        if closestIdx < localPts.count - 1 {
+            let upRange = closestIdx..<localPts.count
+            if dark {
+                drawTaperedPass(indices: upRange, baseWidth: 42, minW: 8, maxW: 52, color: rgba(24/255, 224/255, 166/255, 0.22))
+            }
+            drawTaperedPass(indices: upRange, baseWidth: 28, minW: 6, maxW: 36, color: rgba(5/255, 78/255, 58/255, 0.94))
+            drawTaperedPass(indices: upRange, baseWidth: 18, minW: 4, maxW: 24, color: rgba(28/255, 229/255, 162/255, 1.0))
+            drawTaperedPass(indices: upRange, baseWidth: 5.5, minW: 1.5, maxW: 7.5, color: rgba(178/255, 255/255, 232/255, 0.55))
+
+            // 沿三维地面每 26 米绘制真实透视白色方向箭头
+            var accMeters = 14.0
+            let spacingMeters = 26.0
+            cg.saveGState()
+            cg.setStrokeColor(rgba(1, 1, 1, 0.92))
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            for i in closestIdx..<(localPts.count - 1) {
+                let a = localPts[i]
+                let b = localPts[i + 1]
+                let dr = b.0 - a.0
+                let df = b.1 - a.1
+                let segM = hypot(dr, df)
+                guard segM > 0.8 else { continue }
+                let ux = dr / segM
+                let uy = df / segM
+                let px = -uy
+                let py = ux
+                var dist = accMeters
+                while dist < segM {
+                    let cx = a.0 + ux * dist
+                    let cy = a.1 + uy * dist
+                    let z = camera.zCam + cy
+                    if z >= 18.0 && z <= 460.0 {
+                        let arrowLen = 3.2
+                        let arrowHalfW = 2.6
+                        if let tip = camera.project(rightM: cx + ux * arrowLen, forwardM: cy + uy * arrowLen),
+                           let left = camera.project(rightM: cx - ux * (arrowLen * 0.6) - px * arrowHalfW, forwardM: cy - uy * (arrowLen * 0.6) - py * arrowHalfW),
+                           let right = camera.project(rightM: cx - ux * (arrowLen * 0.6) + px * arrowHalfW, forwardM: cy - uy * (arrowLen * 0.6) + py * arrowHalfW) {
+                            let lw = max(1.2, min(3.2, 2.6 * CGFloat(camera.zCam / z)))
+                            cg.setLineWidth(lw)
+                            cg.beginPath()
+                            cg.move(to: left.point)
+                            cg.addLine(to: tip.point)
+                            cg.addLine(to: right.point)
+                            cg.strokePath()
+                        }
+                    }
+                    dist += spacingMeters
+                }
+                accMeters = dist - segM
+            }
+            cg.restoreGState()
+        }
+
+        // 终点 3D 光柱地标
+        if let dest = destination {
+            let localD = toLocalMeters(dest)
+            if let dp = camera.project(rightM: localD.0, forwardM: localD.1), dp.depthZ < 900.0 {
+                let s = max(0.45, min(1.3, CGFloat(camera.zCam / dp.depthZ)))
+                let pt = dp.point
+                cg.saveGState()
+                // 地面椭圆波纹
+                cg.setFillColor(rgba(249/255, 115/255, 22/255, 0.30))
+                cg.fillEllipse(in: CGRect(x: pt.x - 22 * s, y: pt.y - 10 * s, width: 44 * s, height: 20 * s))
+                // 垂直光柱
+                cg.setStrokeColor(rgba(251/255, 146/255, 60/255, 0.90))
+                cg.setLineWidth(max(2.0, 3.6 * s))
+                cg.move(to: pt)
+                cg.addLine(to: CGPoint(x: pt.x, y: pt.y - 34 * s))
+                cg.strokePath()
+                cg.restoreGState()
+                let head = CGPoint(x: pt.x, y: pt.y - 36 * s)
+                drawDot(cg: cg, at: head, radius: 12 * s, color: rgba(1, 1, 1, 1))
+                drawDot(cg: cg, at: head, radius: 8.5 * s, color: rgba(249/255, 115/255, 22/255, 1))
+            }
+        }
+    }
+
+    /// 3D 透视平面贴地车标（带压扁椭圆地面光环、双翼高光斜面与投影）
+    private static func draw3DRiderPuck(cg: CGContext, at pt: CGPoint, scale: CGFloat) {
+        cg.saveGState()
+        // 贴地雷达光晕椭圆（透视压扁 0.54×）
+        let outerR = 38 * scale
+        cg.setFillColor(rgba(56/255, 189/255, 248/255, 0.22))
+        cg.fillEllipse(in: CGRect(x: pt.x - outerR, y: pt.y - outerR * 0.52, width: outerR * 2, height: outerR * 1.04))
+        let midR = 25 * scale
+        cg.setStrokeColor(rgba(125/255, 211/255, 252/255, 0.55))
+        cg.setLineWidth(max(1.5, 2.0 * scale))
+        cg.strokeEllipse(in: CGRect(x: pt.x - midR, y: pt.y - midR * 0.52, width: midR * 2, height: midR * 1.04))
+
+        // 车标底部接地暗影
+        let shR = 19 * scale
+        cg.setFillColor(rgba(0, 0, 0, 0.42))
+        cg.fillEllipse(in: CGRect(x: pt.x - shR, y: pt.y - shR * 0.36 + 5 * scale, width: shR * 2, height: shR * 0.72))
+
+        // 3D 斜面立体导航箭头（左翼亮青蓝 + 右翼深钴蓝，营造立体受光棱线）
+        let r = 21 * scale
+        let tip = CGPoint(x: pt.x, y: pt.y - r * 1.08)
+        let left = CGPoint(x: pt.x - r * 0.88, y: pt.y + r * 0.70)
+        let right = CGPoint(x: pt.x + r * 0.88, y: pt.y + r * 0.70)
+        let notch = CGPoint(x: pt.x, y: pt.y + r * 0.30)
+
+        // 左翼亮面
+        cg.beginPath()
+        cg.move(to: tip)
+        cg.addLine(to: left)
+        cg.addLine(to: notch)
+        cg.closePath()
+        cg.setFillColor(rgba(56/255, 189/255, 248/255, 1.0))
+        cg.fillPath()
+
+        // 右翼暗面
+        cg.beginPath()
+        cg.move(to: tip)
+        cg.addLine(to: right)
+        cg.addLine(to: notch)
+        cg.closePath()
+        cg.setFillColor(rgba(29/255, 118/255, 242/255, 1.0))
+        cg.fillPath()
+
+        // 锐利纯白外描边
+        cg.beginPath()
+        cg.move(to: tip)
+        cg.addLine(to: right)
+        cg.addLine(to: notch)
+        cg.addLine(to: left)
+        cg.closePath()
+        cg.setStrokeColor(rgba(1, 1, 1, 0.96))
+        cg.setLineWidth(max(2.2, 2.8 * scale))
+        cg.setLineJoin(.round)
+        cg.strokePath()
+        cg.restoreGState()
+    }
+
+    // MARK: - 渲染模式 A：全屏 3D 透视 / 2D 高清纯 CPU 真实街道地图 + 统一导航浮卡 HUD
 
     private func drawZLinkOledVectorFrame(
         cg: CGContext,
+        destBase: UnsafeMutableRawPointer,
+        destBytesPerRow: Int,
+        targetW: Int,
+        targetH: Int,
         size: CGSize,
         clockStr: String,
         speedText: String,
@@ -1389,105 +1846,138 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         inBackground: Bool
     ) {
         let mapRect = CGRect(origin: .zero, size: size)
-        let mapBaseBg = dark ? Self.rgba(25/255, 32/255, 44/255, 1) : Self.rgba(242/255, 244/255, 247/255, 1)
+        let mapBaseBg = dark ? Self.rgba(22/255, 29/255, 40/255, 1) : Self.rgba(236/255, 240/255, 245/255, 1)
         cg.setFillColor(mapBaseBg)
         cg.fill(mapRect)
 
-        let cyan = Self.rgba(32/255, 211/255, 152/255, 1)      // 醒目导航翡翠绿主线（深浅底图都极清晰）
+        let cyan = Self.rgba(28/255, 229/255, 162/255, 1)
         let green = Self.rgba(34/255, 197/255, 94/255, 1)
         let amber = Self.rgba(249/255, 115/255, 22/255, 1)
         let blue = Self.rgba(59/255, 130/255, 246/255, 1)
 
-        // 骑手锚点位于全屏偏右下方黄金位置，彻底避开左侧转向与车况浮卡，把前方最宽广视野留给路口和道路
         let landscape = size.width >= size.height
-        let anchorX = landscape ? size.width * 0.65 : size.width * 0.50
-        let anchorY = landscape ? size.height * 0.66 : size.height * 0.62
-        let anchor = CGPoint(x: anchorX, y: anchorY)
+        let use3D = perspective3D && !overview && origin != nil
+        let tileDark = dark
         let aheadMeters = max(180.0, min(420.0, 195.0 + speedVal * 3.8))
         let pixelsPerMeter = (size.height * 0.60) / CGFloat(aheadMeters)
 
-        // 1. 全屏铺满高德 GCJ-02 512px 高清真实街道瓦片 + 粗壮立体方向箭头路线
-        let tileDark = dark
-        if !cruise && route.count >= 2 {
-            if overview || origin == nil {
-                let overviewRect = landscape
-                    ? CGRect(x: size.width * 0.42, y: 18, width: size.width * 0.56, height: size.height - 36)
-                    : CGRect(x: 18, y: size.height * 0.24, width: size.width - 36, height: size.height * 0.56)
-                Self.drawOverviewRasterTiles(cg: cg, fullRect: mapRect, focusRect: overviewRect, route: route, dark: tileDark, tileStore: cpuMapTiles)
-                Self.drawOverviewVectorRoute(cg: cg, rect: overviewRect, route: route, rider: origin, cyan: cyan, green: green, amber: amber, blue: blue)
+        if use3D, let rider = origin {
+            let camera = Perspective3DCamera(width: targetW, height: targetH, speedKph: speedVal)
+            // 1. 顶部车规大气天际线渐变 + 柔光地平线
+            Self.draw3DSkyAndHorizon(cg: cg, size: size, yHorizon: CGFloat(camera.yHorizon), dark: tileDark)
+            cg.flush()
+            // 2. 纯 CPU 扫描线 3D 透视投影高德 512px 真实街图 + 远景雾化
+            render3DPerspectiveGroundLocked(
+                destBase: destBase,
+                destBytesPerRow: destBytesPerRow,
+                targetW: targetW,
+                targetH: targetH,
+                center: rider,
+                headingDeg: heading,
+                camera: camera,
+                dark: tileDark
+            )
+            // 3. 三维透视立体霓虹导引丝带 + 真实地面透视方向箭头 + 终点光柱
+            if !cruise && route.count >= 2 {
+                Self.draw3DPerspectiveRoute(
+                    cg: cg,
+                    camera: camera,
+                    route: route,
+                    rider: rider,
+                    destination: destination ?? route.last,
+                    headingDeg: heading,
+                    dark: tileDark
+                )
+            }
+            // 4. 贴地 3D 立体车标
+            let puckScale = max(0.85, min(1.35, min(size.width, size.height) / 560.0))
+            Self.draw3DRiderPuck(cg: cg, at: CGPoint(x: camera.anchorX, y: camera.anchorY), scale: puckScale)
+        } else {
+            let anchorX = landscape ? size.width * 0.65 : size.width * 0.50
+            let anchorY = landscape ? size.height * 0.66 : size.height * 0.62
+            let anchor = CGPoint(x: anchorX, y: anchorY)
+
+            if !cruise && route.count >= 2 {
+                if overview || origin == nil {
+                    let overviewRect = landscape
+                        ? CGRect(x: size.width * 0.42, y: 18, width: size.width * 0.56, height: size.height - 36)
+                        : CGRect(x: 18, y: size.height * 0.24, width: size.width - 36, height: size.height * 0.56)
+                    Self.drawOverviewRasterTiles(cg: cg, fullRect: mapRect, focusRect: overviewRect, route: route, dark: tileDark, tileStore: cpuMapTiles)
+                    Self.drawOverviewVectorRoute(cg: cg, rect: overviewRect, route: route, rider: origin, cyan: cyan, green: green, amber: amber, blue: blue)
+                } else if let rider = origin {
+                    Self.drawHeadingUpRasterTiles(
+                        cg: cg,
+                        rect: mapRect,
+                        center: rider,
+                        anchor: anchor,
+                        headingDeg: heading,
+                        pixelsPerMeter: pixelsPerMeter,
+                        dark: tileDark,
+                        tileStore: cpuMapTiles
+                    )
+                    Self.drawHeadingUpVectorRoute(
+                        cg: cg,
+                        rect: mapRect,
+                        anchor: anchor,
+                        aheadMeters: aheadMeters,
+                        pixelsPerMeter: pixelsPerMeter,
+                        route: route,
+                        rider: rider,
+                        destination: destination ?? route.last,
+                        headingDeg: heading,
+                        cyan: cyan,
+                        green: green,
+                        amber: amber,
+                        blue: blue
+                    )
+                }
             } else if let rider = origin {
+                let cruiseAhead = max(210.0, min(460.0, 220.0 + speedVal * 4.2))
+                let cruisePpm = (size.height * 0.58) / CGFloat(cruiseAhead)
                 Self.drawHeadingUpRasterTiles(
                     cg: cg,
                     rect: mapRect,
                     center: rider,
                     anchor: anchor,
                     headingDeg: heading,
-                    pixelsPerMeter: pixelsPerMeter,
+                    pixelsPerMeter: cruisePpm,
                     dark: tileDark,
                     tileStore: cpuMapTiles
                 )
-                Self.drawHeadingUpVectorRoute(
+                Self.drawDot(cg: cg, at: anchor, radius: 28, color: Self.rgba(59/255, 130/255, 246/255, 0.26))
+                Self.drawRiderChevron(cg: cg, at: anchor, radius: 17, rotationRad: 0)
+            } else {
+                Self.drawMapGrid(cg: cg, rect: mapRect)
+                Self.drawCruiseVectorRadar(
                     cg: cg,
-                    rect: mapRect,
-                    anchor: anchor,
-                    aheadMeters: aheadMeters,
-                    pixelsPerMeter: pixelsPerMeter,
-                    route: route,
-                    rider: rider,
-                    destination: destination ?? route.last,
+                    rect: landscape ? CGRect(x: size.width * 0.44, y: 20, width: size.width * 0.54, height: size.height - 40) : mapRect,
                     headingDeg: heading,
+                    vehicleName: vehicleName,
+                    voltageText: voltageText,
+                    powerText: powerText,
                     cyan: cyan,
-                    green: green,
-                    amber: amber,
                     blue: blue
                 )
             }
-        } else if let rider = origin {
-            let cruiseAhead = max(210.0, min(460.0, 220.0 + speedVal * 4.2))
-            let cruisePpm = (size.height * 0.58) / CGFloat(cruiseAhead)
-            Self.drawHeadingUpRasterTiles(
-                cg: cg,
-                rect: mapRect,
-                center: rider,
-                anchor: anchor,
-                headingDeg: heading,
-                pixelsPerMeter: cruisePpm,
-                dark: tileDark,
-                tileStore: cpuMapTiles
-            )
-            Self.drawDot(cg: cg, at: anchor, radius: 28, color: Self.rgba(59/255, 130/255, 246/255, 0.26))
-            Self.drawRiderChevron(cg: cg, at: anchor, radius: 17, rotationRad: 0)
-        } else {
-            Self.drawMapGrid(cg: cg, rect: mapRect)
-            Self.drawCruiseVectorRadar(
-                cg: cg,
-                rect: landscape ? CGRect(x: size.width * 0.44, y: 20, width: size.width * 0.54, height: size.height - 40) : mapRect,
-                headingDeg: heading,
-                vehicleName: vehicleName,
-                voltageText: voltageText,
-                powerText: powerText,
-                cyan: cyan,
-                blue: blue
-            )
         }
 
-        // 2. 叠加与前台实景完全统一的高级浮卡 HUD（转向大卡 + 左下车况剩余卡 + 右上车速圆表）
-        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText)
+        // 5. 叠加与前台完全统一的玻璃浮卡 HUD（转向大卡 + 左下车况剩余卡 + 右上动态霓虹车速圆表）
+        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText, speedVal: speedVal)
 
-        // 3. 右下角清爽比例尺与朝向/锁屏状态胶囊
+        // 6. 右下角清爽比例尺与 3D/2D/锁屏状态胶囊
         let scaleFactor = min(size.width / 760.0, size.height / 480.0)
-        let pillBg = dark ? Self.rgba(0.05, 0.08, 0.14, 0.82) : Self.rgba(1, 1, 1, 0.90)
-        let pillBorder = dark ? Self.rgba(1, 1, 1, 0.16) : Self.rgba(0, 0, 0, 0.10)
-        let pillText = dark ? Self.rgba(0.92, 0.94, 0.98, 1) : Self.rgba(0.12, 0.16, 0.22, 1)
-        let badgeW = 148.0 * scaleFactor
+        let pillBg = dark ? Self.rgba(0.05, 0.08, 0.14, 0.84) : Self.rgba(1, 1, 1, 0.90)
+        let pillBorder = dark ? Self.rgba(0.45, 0.85, 1.0, 0.22) : Self.rgba(0, 0, 0, 0.10)
+        let pillText = dark ? Self.rgba(0.92, 0.95, 0.99, 1) : Self.rgba(0.12, 0.16, 0.22, 1)
+        let badgeW = 156.0 * scaleFactor
         let badgeH = 30.0 * scaleFactor
         let badgeRect = CGRect(x: size.width - 16 * scaleFactor - badgeW, y: size.height - 16 * scaleFactor - badgeH, width: badgeW, height: badgeH)
         Self.fillRoundedRect(cg: cg, rect: badgeRect, radius: badgeH * 0.5, fill: pillBg, stroke: pillBorder, lineWidth: 1)
-        let headingLabel = overview ? "全览" : (headingMode == "North" ? "正北" : "车头朝上")
-        let statusTag = inBackground ? "● 锁屏 · \(headingLabel)" : "N · \(headingLabel)"
+        let dimTag = overview ? "全览" : (use3D ? "3D 透视" : (headingMode == "North" ? "2D 正北" : "2D 车头"))
+        let statusTag = inBackground ? "● 锁屏 · \(dimTag)" : dimTag
         Self.drawText(cg: cg, statusTag, in: CGRect(x: badgeRect.minX + 6, y: badgeRect.minY + 6 * scaleFactor, width: badgeRect.width - 12, height: badgeH - 10 * scaleFactor), fontSize: max(11, 13 * scaleFactor), bold: true, color: inBackground ? green : pillText, alignment: .center)
 
-        if origin != nil && !overview {
+        if origin != nil && !overview && !use3D {
             let scaleMeters: Double = aheadMeters >= 300 ? 200 : 100
             let barW = max(56, min(140, CGFloat(scaleMeters) * pixelsPerMeter))
             let barX = badgeRect.minX - 16 * scaleFactor - barW
@@ -1625,47 +2115,51 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         guard let origin = originGcj else { return }
         lastTilePrefetchAt = now
 
-        let z = 16
-        let maxIdx = (1 << z) - 1
-        var coordsToWarm: [(Int, Int)] = []
-        var seen = Set<Int64>()
+        let zoomLevels: [Int] = perspective3D ? [17, 16] : [16]
+        let isDark = dark
 
-        func enqueue(lat: Double, lon: Double, radius: Int) {
-            let world = Self.mercatorWorldPixel(lat: lat, lon: lon, zoom: z)
-            let cx = max(0, min(maxIdx, Int(floor(world.x / 256.0))))
-            let cy = max(0, min(maxIdx, Int(floor(world.y / 256.0))))
-            for dy in -radius...radius {
-                for dx in -radius...radius {
-                    let tx = max(0, min(maxIdx, cx + dx))
-                    let ty = max(0, min(maxIdx, cy + dy))
-                    let key = (Int64(tx) << 24) | Int64(ty)
-                    if seen.insert(key).inserted {
-                        coordsToWarm.append((tx, ty))
+        for z in zoomLevels {
+            let maxIdx = (1 << z) - 1
+            var coordsToWarm: [(Int, Int)] = []
+            var seen = Set<Int64>()
+
+            func enqueue(lat: Double, lon: Double, radius: Int) {
+                let world = Self.mercatorWorldPixel(lat: lat, lon: lon, zoom: z)
+                let cx = max(0, min(maxIdx, Int(floor(world.x / 256.0))))
+                let cy = max(0, min(maxIdx, Int(floor(world.y / 256.0))))
+                for dy in -radius...radius {
+                    for dx in -radius...radius {
+                        let tx = max(0, min(maxIdx, cx + dx))
+                        let ty = max(0, min(maxIdx, cy + dy))
+                        let key = (Int64(tx) << 24) | Int64(ty)
+                        if seen.insert(key).inserted {
+                            coordsToWarm.append((tx, ty))
+                        }
                     }
                 }
             }
-        }
 
-        // 1) 当前骑手周边 3x3 宫格立即可见瓦片
-        enqueue(lat: origin.latitude, lon: origin.longitude, radius: 1)
+            // 1) 当前骑手周边 3x3 宫格立即可见瓦片
+            enqueue(lat: origin.latitude, lon: origin.longitude, radius: 1)
 
-        // 2) 沿规划路线均匀采样最多 18 个节点，锁屏后沿途街区道路提前落盘
-        if routeGcj.count >= 2 {
-            let step = max(1, routeGcj.count / 18)
-            var idx = 0
-            while idx < routeGcj.count && coordsToWarm.count < 36 {
-                let p = routeGcj[idx]
-                enqueue(lat: p.latitude, lon: p.longitude, radius: 0)
-                idx += step
+            // 2) 沿规划路线均匀采样节点，锁屏后沿途街区道路提前落盘
+            let routeBudget = (z == 17) ? 28 : 20
+            if routeGcj.count >= 2 {
+                let step = max(1, routeGcj.count / 14)
+                var idx = 0
+                while idx < routeGcj.count && coordsToWarm.count < routeBudget {
+                    let p = routeGcj[idx]
+                    enqueue(lat: p.latitude, lon: p.longitude, radius: 0)
+                    idx += step
+                }
+                if let last = routeGcj.last, coordsToWarm.count < routeBudget + 2 {
+                    enqueue(lat: last.latitude, lon: last.longitude, radius: 0)
+                }
             }
-            if let last = routeGcj.last, coordsToWarm.count < 38 {
-                enqueue(lat: last.latitude, lon: last.longitude, radius: 0)
-            }
-        }
 
-        let isDark = dark
-        for (tx, ty) in coordsToWarm {
-            _ = cpuMapTiles.tileOrFetch(z: z, x: tx, y: ty, dark: isDark)
+            for (tx, ty) in coordsToWarm {
+                _ = cpuMapTiles.tileOrFetch(z: z, x: tx, y: ty, dark: isDark)
+            }
         }
     }
 
@@ -1677,6 +2171,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         snapshot: MKMapSnapshotter.Snapshot,
         clockStr: String,
         speedText: String,
+        speedVal: Double,
         origin: CLLocationCoordinate2D?,
         destination: CLLocationCoordinate2D?,
         route: [CLLocationCoordinate2D],
@@ -1726,7 +2221,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         }
 
         // 复用统一 HUD 浮卡叠加层，确保亮屏与锁屏 1:1 一致
-        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText)
+        drawForegroundHudOverlay(cg: cg, size: size, clockStr: clockStr, speedText: speedText, speedVal: speedVal)
     }
 
     // MARK: - 纯 CPU CoreGraphics / CoreText 矢量绘制辅助（100% 线程安全）
@@ -2519,6 +3014,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                         if let d = try? JSONSerialization.data(withJSONObject: dispMain) {
                             try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfig, code: 3, body: d), on: connection)
                         }
+                        announcedDisplayWidth = canvasWidth
+                        announcedDisplayHeight = canvasHeight
                         try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayReset, code: 4), on: connection)
                         if let d = try? JSONSerialization.data(withJSONObject: ["isMaskVisible": false]) {
                             try sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayMask, code: 5, body: d), on: connection)
@@ -2589,6 +3086,16 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             frameIndex = 0
             canvasWidth = effW
             canvasHeight = effH
+            // 若车机实际协商出的画幅与握手阶段声明不同，立即同步更新显示容器尺寸，彻底杜绝上下/左右黑边
+            if let ctrl = controlConnection, (announcedDisplayWidth != effW || announcedDisplayHeight != effH) {
+                announcedDisplayWidth = effW
+                announcedDisplayHeight = effH
+                let dispMain: [String: Any] = ["displayRotation": 1, "width": effW, "height": effH, "enableAccessibility": false, "enableAOAHid": false, "mode": 1]
+                if let d = try? JSONSerialization.data(withJSONObject: dispMain) {
+                    try? sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayConfig, code: 7, body: d), on: ctrl)
+                    try? sendLocked(CastWire.ControlFrame(type: CastWire.msgDisplayReset, code: 8), on: ctrl)
+                }
+            }
             createEncoderLocked(config: next)
             appendLog("车机协商画幅 \(effW)x\(effH) @ \(effFps)fps · \(effBitrate / 1000)kbps (\(iosMode ? "iOS" : "CastWire"))")
             let fullReply = CastWire.CaptureConfig.encoderReply(codec: Int32(CastWire.codecAVC), width: next.width, height: next.height, extendedAck: next.extended)
@@ -2810,6 +3317,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         lastAmapCapturedAt = 0
         lastSnapshotOrigin = nil
         lastTilePrefetchAt = 0
+        announcedDisplayWidth = 0
+        announcedDisplayHeight = 0
         lastPixelBuffer = nil
         pendingDataConnection = nil
         pendingDataPulls = 0
@@ -4464,6 +4973,58 @@ final class ProjectionSettingsStore: ObservableObject {
         }
     }
 
+    enum CarPlayDisplayDensity: String, CaseIterable, Identifiable {
+        case compact = "compact"
+        case standard = "standard"
+        case spacious = "spacious"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .compact: return "紧凑"
+            case .standard: return "标准"
+            case .spacious: return "宽阔"
+            }
+        }
+
+        /// 均严格保持极核仪表 1024:600 (1.71:1) 黄金纵横比，无拉伸零黑边
+        var pixelWidth: Int {
+            switch self {
+            case .compact: return 1024
+            case .standard: return 1216
+            case .spacious: return 1408
+            }
+        }
+
+        var pixelHeight: Int {
+            switch self {
+            case .compact: return 600
+            case .standard: return 712
+            case .spacious: return 824
+            }
+        }
+
+        var widthPhysicalMM: Int {
+            switch self {
+            case .compact: return 175
+            case .standard: return 230
+            case .spacious: return 275
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .compact:
+                return "1024×600 大图标模式，字号与点击目标最大，适合戴厚手套远距离盲操。"
+            case .standard:
+                return "1216×712 舒展布局（推荐）：保持 1.71:1 零黑边比例的同时把可用视野扩大 41%，图标间距舒适、地图更开阔。"
+            case .spacious:
+                return "1408×824 高信息密度，同屏显示更多导航卡片与列表条目，视野最宽阔。"
+            }
+        }
+    }
+
     enum CarPlayHandlebarMode: String, CaseIterable, Identifiable {
         case music = "music"
         case carPlay = "carPlay"
@@ -4487,6 +5048,7 @@ final class ProjectionSettingsStore: ObservableObject {
     private static let sessionsKey = "zeehocoui.proj.learned_sessions.v1"
     private static let autoStartKey = "zeehocoui.proj.autostart.v1"
     private static let handlebarModeKey = "zeehocoui.proj.handlebar_mode.v1"
+    private static let carPlayDensityKey = "zeehocoui.proj.carplay_density.v1"
     private static let localPreviewKey = "zeehocoui.proj.local_preview.v1"
     private static let navLandscapeKey = "zeehocoui.proj.nav_landscape.v1"
     private static let sharedQualityKey = "zeehocoui.projection.quality.v1"
@@ -4510,6 +5072,7 @@ final class ProjectionSettingsStore: ObservableObject {
             ZeehoCarPlayInstrumentBridge.shared.updateHandlebarMode(handlebarMode.rawValue)
         }
     }
+    @Published var carPlayDensity: CarPlayDisplayDensity { didSet { save() } }
     @Published var localPreviewOnly: Bool { didSet { save() } }
     @Published var navDefaultLandscape: Bool { didSet { save() } }
 
@@ -4531,6 +5094,7 @@ final class ProjectionSettingsStore: ObservableObject {
         learnedSessions = max(0, d.integer(forKey: Self.sessionsKey))
         autoStartOnVehicleWifi = d.bool(forKey: Self.autoStartKey)
         handlebarMode = CarPlayHandlebarMode(rawValue: d.string(forKey: Self.handlebarModeKey) ?? "") ?? .carPlay
+        carPlayDensity = CarPlayDisplayDensity(rawValue: d.string(forKey: Self.carPlayDensityKey) ?? "") ?? .standard
         localPreviewOnly = d.bool(forKey: Self.localPreviewKey)
         navDefaultLandscape = d.bool(forKey: Self.navLandscapeKey)
         syncToAppGroup()
@@ -4582,6 +5146,7 @@ final class ProjectionSettingsStore: ObservableObject {
         d.set(learnedSessions, forKey: Self.sessionsKey)
         d.set(autoStartOnVehicleWifi, forKey: Self.autoStartKey)
         d.set(handlebarMode.rawValue, forKey: Self.handlebarModeKey)
+        d.set(carPlayDensity.rawValue, forKey: Self.carPlayDensityKey)
         d.set(localPreviewOnly, forKey: Self.localPreviewKey)
         d.set(navDefaultLandscape, forKey: Self.navLandscapeKey)
         syncToAppGroup()

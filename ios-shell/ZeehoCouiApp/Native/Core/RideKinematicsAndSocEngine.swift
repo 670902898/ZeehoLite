@@ -753,25 +753,60 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     }
 
     enum TravelMode: String, CaseIterable, Identifiable {
-        case electrobike = "电动车"
-        case bicycling = "骑行"
-        case driving = "驾车"
+        case motorcycle = "摩托车"
+        case electrobike = "电动自行车"
+        case car = "汽车"
 
         var id: String { rawValue }
 
         var amapEndpoint: String {
             switch self {
+            case .motorcycle: return "https://restapi.amap.com/v5/direction/driving"
             case .electrobike: return "https://restapi.amap.com/v5/direction/electrobike"
-            case .bicycling: return "https://restapi.amap.com/v5/direction/bicycling"
-            case .driving: return "https://restapi.amap.com/v5/direction/driving"
+            case .car: return "https://restapi.amap.com/v5/direction/driving"
+            }
+        }
+
+        /// 高德 Web API v5 策略：摩托车 35=不走高速，汽车 32=高德默认推荐（可走高速），电动自行车无需 strategy
+        var amapStrategy: String? {
+            switch self {
+            case .motorcycle: return "35"
+            case .electrobike: return nil
+            case .car: return "32"
             }
         }
 
         var amapEngineLabel: String {
             switch self {
-            case .electrobike: return "高德电动车"
-            case .bicycling: return "高德骑行"
-            case .driving: return "高德驾车"
+            case .motorcycle: return "高德摩托车"
+            case .electrobike: return "高德电动自行车"
+            case .car: return "高德汽车"
+            }
+        }
+
+        static func fromSaved(_ raw: String?) -> TravelMode {
+            guard let raw else { return .motorcycle }
+            if let exact = TravelMode(rawValue: raw) { return exact }
+            switch raw {
+            case "电动车", "骑行": return .electrobike
+            case "驾车": return .car
+            default: return .motorcycle
+            }
+        }
+    }
+
+    enum NavMapAppearance: String, CaseIterable, Identifiable {
+        case system = "system"
+        case light = "light"
+        case dark = "dark"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .system: return "跟随系统"
+            case .light: return "浅色"
+            case .dark: return "深色"
             }
         }
     }
@@ -784,15 +819,15 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         var shortTitle: String {
             switch self {
-            case .auto: return "实景·锁屏高清街图"
-            case .vector: return "全天候高清街图"
+            case .auto: return "智能双模"
+            case .vector: return "3D 街图"
             }
         }
 
         var detailTitle: String {
             switch self {
-            case .auto: return "智能双模（亮屏原生地图 · 锁屏自动切全屏高清街图）"
-            case .vector: return "全天候全屏高清街图（纯 CPU 省电 · 亮/锁屏样式一致）"
+            case .auto: return "智能双模（亮屏原生地图 · 锁屏自动切 3D 透视街图）"
+            case .vector: return "全天候 3D 透视街图（纯 CPU 省电 · 亮/锁屏一致）"
             }
         }
     }
@@ -805,9 +840,9 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     }
 
     static let resolutionProfiles: [ResolutionProfile] = [
-        ResolutionProfile(id: "ZEEHO_AE3", title: "AE3 / AE3 Pro (1600×770)", width: 1600, height: 770),
+        ResolutionProfile(id: "ZEEHO_AE3", title: "AE3 / AE3 Pro 全屏无黑边 (1024×600)", width: 1024, height: 600),
         ResolutionProfile(id: "HD_16_9", title: "标准 720p (1280×720)", width: 1280, height: 720),
-        ResolutionProfile(id: "ZEEHO_AE5I", title: "AE5i (1024×600)", width: 1024, height: 600),
+        ResolutionProfile(id: "ZEEHO_AE3_WIDE", title: "超宽屏模式 (1600×770)", width: 1600, height: 770),
         ResolutionProfile(id: "ZEEHO_AE4I", title: "AE4i / AE6 (2048×968)", width: 2048, height: 968),
         ResolutionProfile(id: "ZEEHO_SEPLUS", title: "SE+ (800×480)", width: 800, height: 480),
     ]
@@ -852,10 +887,37 @@ final class NativeNavigationManager: NSObject, ObservableObject {
             pushLiveHudToCastEngine(includeRoute: false)
         }
     }
-    @Published var castDarkMap: Bool {
+    @Published var mapAppearance: NavMapAppearance {
         didSet {
-            UserDefaults.standard.set(castDarkMap, forKey: Self.darkMapStorage)
+            UserDefaults.standard.set(mapAppearance.rawValue, forKey: Self.mapAppearanceStorage)
             pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    @Published var castPerspective3D: Bool {
+        didSet {
+            UserDefaults.standard.set(castPerspective3D, forKey: Self.perspective3DStorage)
+            pushLiveHudToCastEngine(includeRoute: false)
+        }
+    }
+    /// 根据导航外观设置（深色 / 浅色 / 跟随系统）实时解析是否使用深色底图
+    var effectiveDarkMap: Bool {
+        switch mapAppearance {
+        case .dark: return true
+        case .light: return false
+        case .system:
+            let style = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.windows.first?.traitCollection.userInterfaceStyle
+                ?? UITraitCollection.current.userInterfaceStyle
+            return style == .dark
+        }
+    }
+
+    func isDarkMap(systemIsDark: Bool) -> Bool {
+        switch mapAppearance {
+        case .dark: return true
+        case .light: return false
+        case .system: return systemIsDark
         }
     }
     @Published var castHeadingMode: String {
@@ -899,6 +961,8 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     private static let voiceStorage = "zeehocoui.native.nav_voice.v1"
     private static let renderStyleStorage = "zeehocoui.native.cast_render_style.v1"
     private static let darkMapStorage = "zeehocoui.native.cast_dark_map.v1"
+    private static let mapAppearanceStorage = "zeehocoui.native.nav_map_appearance.v1"
+    private static let perspective3DStorage = "zeehocoui.native.cast_perspective_3d.v1"
     private static let headingModeStorage = "zeehocoui.native.cast_heading_mode.v1"
     private static let resIdStorage = "zeehocoui.native.cast_res_id.v1"
 
@@ -933,14 +997,22 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         }
         self.showTraffic = UserDefaults.standard.object(forKey: Self.showTrafficStorage) as? Bool ?? true
         self.amapWebKey = UserDefaults.standard.string(forKey: Self.amapKeyStorage) ?? ""
-        let savedMode = UserDefaults.standard.string(forKey: Self.travelModeStorage) ?? TravelMode.electrobike.rawValue
-        self.travelMode = TravelMode(rawValue: savedMode) ?? .electrobike
+        self.travelMode = TravelMode.fromSaved(UserDefaults.standard.string(forKey: Self.travelModeStorage))
         self.voiceEnabled = UserDefaults.standard.object(forKey: Self.voiceStorage) as? Bool ?? true
         let savedStyle = UserDefaults.standard.string(forKey: Self.renderStyleStorage) ?? CastRenderStyle.auto.rawValue
         self.castRenderStyle = CastRenderStyle(rawValue: savedStyle) ?? .auto
-        self.castDarkMap = UserDefaults.standard.object(forKey: Self.darkMapStorage) as? Bool ?? true
+        if let savedAppRaw = UserDefaults.standard.string(forKey: Self.mapAppearanceStorage),
+           let parsedApp = NavMapAppearance(rawValue: savedAppRaw) {
+            self.mapAppearance = parsedApp
+        } else if UserDefaults.standard.object(forKey: Self.darkMapStorage) != nil {
+            self.mapAppearance = UserDefaults.standard.bool(forKey: Self.darkMapStorage) ? .dark : .light
+        } else {
+            self.mapAppearance = .system
+        }
+        self.castPerspective3D = UserDefaults.standard.object(forKey: Self.perspective3DStorage) as? Bool ?? true
         self.castHeadingMode = UserDefaults.standard.string(forKey: Self.headingModeStorage) ?? "Route"
-        self.castResolutionId = UserDefaults.standard.string(forKey: Self.resIdStorage) ?? "ZEEHO_AE3"
+        let savedResId = UserDefaults.standard.string(forKey: Self.resIdStorage) ?? "ZEEHO_AE3"
+        self.castResolutionId = (savedResId == "ZEEHO_AE5I") ? "ZEEHO_AE3" : savedResId
         super.init()
 
         if !savedIosKey.isEmpty {
@@ -1209,12 +1281,16 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
     private func planAmapRoute(origin: CLLocationCoordinate2D, destination: NativeNavPOI) async -> Bool {
         var comps = URLComponents(string: travelMode.amapEndpoint)
-        comps?.queryItems = [
+        var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "key", value: amapWebKey.trimmingCharacters(in: .whitespacesAndNewlines)),
             URLQueryItem(name: "origin", value: String(format: "%.6f,%.6f", origin.longitude, origin.latitude)),
             URLQueryItem(name: "destination", value: String(format: "%.6f,%.6f", destination.longitude, destination.latitude)),
             URLQueryItem(name: "show_fields", value: "polyline,cost,navi"),
         ]
+        if let strat = travelMode.amapStrategy {
+            queryItems.append(URLQueryItem(name: "strategy", value: strat))
+        }
+        comps?.queryItems = queryItems
         guard let url = comps?.url else { return false }
 
         do {
@@ -1288,7 +1364,18 @@ final class NativeNavigationManager: NSObject, ObservableObject {
             ? MKMapItem.forCurrentLocation()
             : MKMapItem(placemark: MKPlacemark(coordinate: origin))
         req.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination.coordinate))
-        req.transportType = (travelMode == .bicycling) ? .walking : .automobile
+        switch travelMode {
+        case .motorcycle:
+            req.transportType = .automobile
+            req.highwayPreference = .avoid
+            req.tollPreference = .avoid
+        case .electrobike:
+            req.transportType = .walking
+        case .car:
+            req.transportType = .automobile
+            req.highwayPreference = .any
+            req.tollPreference = .any
+        }
 
         let result: (MKRoute?, Error?) = await withCheckedContinuation { cont in
             MKDirections(request: req).calculate { resp, err in
@@ -1302,7 +1389,11 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         let fullCoords = Self.extractCoordinates(from: route.polyline)
         let totalDist = Int(route.distance.rounded())
-        let totalDur = max(60, Int(route.expectedTravelTime.rounded()))
+        let rawDur = max(60, Int(route.expectedTravelTime.rounded()))
+        // Apple 地图在电动自行车下基于步行路网时，按电动自行车均速 (~20 km/h) 校准 ETA
+        let totalDur: Int = (travelMode == .electrobike && totalDist > 0)
+            ? max(60, Int((Double(totalDist) / 5.6).rounded()))
+            : rawDur
 
         var steps: [NativeNavStep] = []
         let filteredSteps = route.steps.filter { !$0.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.distance > 0 }
@@ -1447,7 +1538,8 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         var payload = buildCommonTelemetryPayload(origin: orig)
         payload["width"] = prof.width
         payload["height"] = prof.height
-        payload["dark"] = castDarkMap
+        payload["dark"] = effectiveDarkMap
+        payload["perspective3D"] = castPerspective3D
         payload["cruise"] = cruiseOnly
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
@@ -1481,7 +1573,8 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         lastCastPushAt = now
 
         var payload = buildCommonTelemetryPayload(origin: currentGcjCoord)
-        payload["dark"] = castDarkMap
+        payload["dark"] = effectiveDarkMap
+        payload["perspective3D"] = castPerspective3D
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
         payload["mapEngine"] = useAmapNativeMapView ? "amap" : "apple"

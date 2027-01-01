@@ -399,13 +399,22 @@ static NSString *gZeehoAmapLastApiKey = nil;
 
     AMapGeoPoint *origPt = [AMapGeoPoint locationWithLatitude:(CGFloat)originLat longitude:(CGFloat)originLon];
     AMapGeoPoint *destPt = [AMapGeoPoint locationWithLatitude:(CGFloat)destLat longitude:(CGFloat)destLon];
-    if (mode == 2) {
+    if (mode == 1) {
+        // 摩托车模式：走普通机动车道，严格避开高速公路
         AMapDrivingRouteSearchRequest *req = [[AMapDrivingRouteSearchRequest alloc] init];
         req.origin = origPt;
         req.destination = destPt;
         req.strategy = 6; // 不走高速
         [self.searchAPI AMapDrivingRouteSearch:req];
+    } else if (mode == 2) {
+        // 汽车模式：默认高德最快路线，允许高速公路与城市快速路
+        AMapDrivingRouteSearchRequest *req = [[AMapDrivingRouteSearchRequest alloc] init];
+        req.origin = origPt;
+        req.destination = destPt;
+        req.strategy = 0; // 速度优先
+        [self.searchAPI AMapDrivingRouteSearch:req];
     } else {
+        // 电动自行车模式：非机动车道 / 骑行路网
         AMapRidingRouteSearchRequest *req = [[AMapRidingRouteSearchRequest alloc] init];
         req.origin = origPt;
         req.destination = destPt;
@@ -579,7 +588,7 @@ static NSString *gZeehoAmapLastApiKey = nil;
 #endif
 
 @interface ZeehoAmapNaviAdapter ()
-@property(nonatomic, assign) NSInteger activeMode; // -1=none, 0=eleBike, 1=ride, 2=drive
+@property(nonatomic, assign) NSInteger activeMode; // -1=none, 0=eleBike, 1=motorcycle(avoidHighway), 2=car(default), 3=rideFallback
 @property(nonatomic, assign) NSUInteger calcToken;
 @property(nonatomic, copy, nullable) void (^calcCompletion)(NSDictionary<NSString *, id> * _Nullable, NSString * _Nullable);
 #if ZEEHO_HAS_AMAP_SDK
@@ -608,14 +617,14 @@ static NSString *gZeehoAmapLastApiKey = nil;
         mgr.delegate = nil;
         self.eleProxy = nil;
         [AMapNaviEleBikeManager destroyInstance];
-    } else if (self.activeMode == 1) {
+    } else if (self.activeMode == 3) {
         AMapNaviRideManager *mgr = [AMapNaviRideManager sharedInstance];
         [mgr stopNavi];
         if (self.rideProxy) [mgr removeDataRepresentative:self.rideProxy];
         mgr.delegate = nil;
         self.rideProxy = nil;
         [AMapNaviRideManager destroyInstance];
-    } else if (self.activeMode == 2) {
+    } else if (self.activeMode == 1 || self.activeMode == 2) {
         AMapNaviDriveManager *mgr = [AMapNaviDriveManager sharedInstance];
         [mgr stopNavi];
         if (self.driveProxy) [mgr removeDataRepresentative:self.driveProxy];
@@ -660,6 +669,7 @@ static NSString *gZeehoAmapLastApiKey = nil;
 
     BOOL started = NO;
     if (mode == 0) {
+        // 电动自行车专属引擎
         _ZeehoEleBikeProxy *proxy = [[_ZeehoEleBikeProxy alloc] init];
         proxy.owner = self;
         self.eleProxy = proxy;
@@ -667,7 +677,8 @@ static NSString *gZeehoAmapLastApiKey = nil;
         mgr.delegate = proxy;
         [mgr addDataRepresentative:proxy];
         started = [mgr calculateEleBikeRouteWithStartPoint:startPt endPoint:endPt];
-    } else if (mode == 1) {
+    } else if (mode == 3) {
+        // 电动自行车兜底骑行引擎
         _ZeehoRideProxy *proxy = [[_ZeehoRideProxy alloc] init];
         proxy.owner = self;
         self.rideProxy = proxy;
@@ -675,7 +686,8 @@ static NSString *gZeehoAmapLastApiKey = nil;
         mgr.delegate = proxy;
         [mgr addDataRepresentative:proxy];
         started = [mgr calculateRideRouteWithStartPoint:startPt endPoint:endPt];
-    } else {
+    } else if (mode == 1) {
+        // 摩托车模式：走普通机动车道 + 严格避开高速
         _ZeehoDriveProxy *proxy = [[_ZeehoDriveProxy alloc] init];
         proxy.owner = self;
         self.driveProxy = proxy;
@@ -686,6 +698,18 @@ static NSString *gZeehoAmapLastApiKey = nil;
                                                 endPoints:@[endPt]
                                                 wayPoints:nil
                                           drivingStrategy:AMapNaviDrivingStrategySingleAvoidHighway];
+    } else {
+        // 汽车模式：默认推荐最快路线（允许高速与快速路）
+        _ZeehoDriveProxy *proxy = [[_ZeehoDriveProxy alloc] init];
+        proxy.owner = self;
+        self.driveProxy = proxy;
+        AMapNaviDriveManager *mgr = [AMapNaviDriveManager sharedInstance];
+        mgr.delegate = proxy;
+        [mgr addDataRepresentative:proxy];
+        started = [mgr calculateDriveRouteWithStartPoints:@[startPt]
+                                                endPoints:@[endPt]
+                                                wayPoints:nil
+                                          drivingStrategy:AMapNaviDrivingStrategySingleDefault];
     }
 
     if (!started) {
@@ -714,13 +738,13 @@ static NSString *gZeehoAmapLastApiKey = nil;
         mgr.pausesLocationUpdatesAutomatically = NO;
         mgr.isUseInternalTTS = NO;
         [mgr startGPSNavi];
-    } else if (self.activeMode == 1) {
+    } else if (self.activeMode == 3) {
         AMapNaviRideManager *mgr = [AMapNaviRideManager sharedInstance];
         mgr.allowsBackgroundLocationUpdates = allowsBackground;
         mgr.pausesLocationUpdatesAutomatically = NO;
         mgr.isUseInternalTTS = NO;
         [mgr startGPSNavi];
-    } else if (self.activeMode == 2) {
+    } else if (self.activeMode == 1 || self.activeMode == 2) {
         AMapNaviDriveManager *mgr = [AMapNaviDriveManager sharedInstance];
         mgr.allowsBackgroundLocationUpdates = allowsBackground;
         mgr.pausesLocationUpdatesAutomatically = NO;

@@ -78,6 +78,11 @@ struct OffscreenNavCastView: View {
                 focusCamera(on: plan)
             }
         }
+        .onChange(of: colorScheme) { _, _ in
+            if navi.mapAppearance == .system {
+                navi.pushLiveHudToCastEngine(includeRoute: false)
+            }
+        }
         .task {
             if !isMapMounted {
                 try? await Task.sleep(nanoseconds: 220_000_000)
@@ -96,10 +101,11 @@ struct OffscreenNavCastView: View {
                 isPresented: $dashboardMode,
                 isStreaming: $isStreaming,
                 isVehicleLinked: $isVehicleLinked,
+                vehicleFallbackCoord: vehicleFallbackCoord,
                 onToggleCast: { toggleDashboardCast() }
             )
             .environmentObject(appState)
-            .environment(\.colorScheme, .dark)
+            .preferredColorScheme(navPreferredColorScheme)
         }
         .sheet(isPresented: $showSettingsSheet) {
             navAndCastSettingsSheet
@@ -165,18 +171,16 @@ struct OffscreenNavCastView: View {
                     }
                 }
 
-                if navi.useAmapNativeMapView {
-                    Button {
-                        AppleHaptics.light()
-                        navi.showTraffic.toggle()
-                    } label: {
-                        Label("路况", systemImage: navi.showTraffic ? "car.2.fill" : "car.2")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(navi.showTraffic ? .green : .secondary)
-                    .controlSize(.small)
+                Button {
+                    AppleHaptics.light()
+                    navi.showTraffic.toggle()
+                } label: {
+                    Label("路况", systemImage: navi.showTraffic ? "car.2.fill" : "car.2")
+                        .font(.caption.weight(.semibold))
                 }
+                .buttonStyle(.bordered)
+                .tint(navi.showTraffic ? .green : .secondary)
+                .controlSize(.small)
             }
 
             HStack(spacing: 8) {
@@ -288,12 +292,21 @@ struct OffscreenNavCastView: View {
 
     // MARK: - 主交互地图 + 实时转向浮层 + 搜索下拉浮层
 
+    private var navPreferredColorScheme: ColorScheme? {
+        switch navi.mapAppearance {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
     private var interactiveMapStage: some View {
-        ZStack(alignment: .top) {
+        let mapIsDark = navi.isDarkMap(systemIsDark: colorScheme == .dark)
+        return ZStack(alignment: .top) {
             if isMapMounted && navi.useAmapNativeMapView {
                 AmapNativeMapRepresentable(
                     apiKey: navi.amapIosSdkKey,
-                    darkStyle: colorScheme == .dark,
+                    darkStyle: mapIsDark,
                     showTraffic: navi.showTraffic,
                     isNavigating: navi.isNavigating,
                     vehicleCoord: vehicleFallbackCoord,
@@ -333,6 +346,8 @@ struct OffscreenNavCastView: View {
                             .tint(.red)
                     }
                 }
+                .mapStyle(.standard(elevation: .realistic, showsTraffic: navi.showTraffic))
+                .preferredColorScheme(navPreferredColorScheme)
                 .mapControls {
                     MapUserLocationButton()
                     MapCompass()
@@ -485,7 +500,7 @@ struct OffscreenNavCastView: View {
                 Circle()
                     .fill(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.secondary.opacity(0.4)))
                     .frame(width: 8, height: 8)
-                Text(isVehicleLinked ? "车机已连 · 锁屏矢量保活中" : (isStreaming ? "等待车机 Wi-Fi 接入 · 锁屏保活已就绪" : "仪表投屏预览（未推流）"))
+                Text(isVehicleLinked ? "车机已连 · 锁屏 3D 街图保活中" : (isStreaming ? "等待车机 Wi-Fi 接入 · 锁屏保活已就绪" : "仪表投屏预览（未推流）"))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
@@ -519,12 +534,24 @@ struct OffscreenNavCastView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Picker("渲染", selection: $navi.castRenderStyle) {
                         Text("智能双模").tag(NativeNavigationManager.CastRenderStyle.auto)
-                        Text("OLED矢量").tag(NativeNavigationManager.CastRenderStyle.vector)
+                        Text("3D 街图").tag(NativeNavigationManager.CastRenderStyle.vector)
                     }
                     .pickerStyle(.segmented)
 
                     HStack(spacing: 6) {
                         Button {
+                            AppleHaptics.light()
+                            navi.castPerspective3D.toggle()
+                        } label: {
+                            Text(navi.castPerspective3D ? "3D 视角" : "2D 平面")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(navi.castPerspective3D ? .teal : .secondary)
+                        .controlSize(.mini)
+
+                        Button {
+                            AppleHaptics.light()
                             navi.castOverviewMode.toggle()
                         } label: {
                             Text(navi.castOverviewMode ? "全览:开" : "全览:关")
@@ -545,7 +572,7 @@ struct OffscreenNavCastView: View {
                         }
                     }
 
-                    Text("锁屏后自动切纯 CPU 真实高德街道地图瓦片 + 静音保活，持续绘路不断流")
+                    Text("锁屏后自动切纯 CPU 3D 透视 512px 真实街图 + 静音保活，持续绘路不断流")
                         .font(.system(size: 10))
                         .foregroundStyle(Color.secondary)
                         .lineLimit(2)
@@ -709,7 +736,7 @@ struct OffscreenNavCastView: View {
                         }
                     }
 
-                    Toggle("高德实时交通路况图层", isOn: $navi.showTraffic)
+                    Toggle("实时交通路况图层（高德 / Apple 地图）", isOn: $navi.showTraffic)
 
                     HStack(spacing: 8) {
                         Image(systemName: AmapNativeSdkRuntime.isCompiledWithSdk ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
@@ -823,7 +850,18 @@ struct OffscreenNavCastView: View {
                         }
                     }
 
-                    Toggle("深色夜间高对比底图", isOn: $navi.castDarkMap)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("导航地图外观")
+                            .font(.subheadline)
+                        Picker("导航地图外观", selection: $navi.mapAppearance) {
+                            ForEach(NativeNavigationManager.NavMapAppearance.allCases) { appearance in
+                                Text(appearance.title).tag(appearance)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    Toggle("3D 透视车规街图视角", isOn: $navi.castPerspective3D)
                     Toggle("路线全览视角", isOn: $navi.castOverviewMode)
                     Toggle("语音转弯播报", isOn: $navi.voiceEnabled)
                     Toggle("导航默认横屏仪表", isOn: Binding(
@@ -965,87 +1003,124 @@ struct OffscreenNavCastView: View {
     }
 }
 
-/// 全屏手机数字仪表导航模式（固定纯黑 OLED 高对比，适合手机支架横屏骑行）
+/// 全屏手机横屏数字仪表导航模式（自动强制横屏，支持高德原生 3D 路况与 Apple 实时路况地图，退出后自动恢复竖屏）
 private struct ZLinkPhoneDashboardOverlay: View {
     @EnvironmentObject private var appState: NativeAppState
     @ObservedObject private var navi = NativeNavigationManager.shared
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var isPresented: Bool
     @Binding var isStreaming: Bool
     @Binding var isVehicleLinked: Bool
+    let vehicleFallbackCoord: CLLocationCoordinate2D?
     let onToggleCast: () -> Void
 
     @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
 
     var body: some View {
+        let isDark = navi.isDarkMap(systemIsDark: colorScheme == .dark)
+        let cardBg = isDark ? Color.black.opacity(0.82) : Color(.systemBackground).opacity(0.90)
+        let fgPrimary: Color = isDark ? Color.white : Color.primary
+        let fgSecondary: Color = isDark ? Color.white.opacity(0.76) : Color.secondary
+
         ZStack {
-            Map(position: $cameraPosition) {
-                UserAnnotation {
-                    UserBluePersonMapBadgeView(label: "")
+            if navi.useAmapNativeMapView {
+                AmapNativeMapRepresentable(
+                    apiKey: navi.amapIosSdkKey,
+                    darkStyle: isDark,
+                    showTraffic: navi.showTraffic,
+                    isNavigating: true,
+                    vehicleCoord: vehicleFallbackCoord,
+                    vehicleTitle: appState.selectedVehicle?.name ?? "爱车",
+                    destinationCoord: navi.activePlan?.destinationCoordinate ?? navi.selectedPOI?.coordinate,
+                    destinationTitle: navi.activePlan?.destinationName ?? navi.selectedPOI?.name ?? "目的地",
+                    routePolyline: navi.activePlan?.fullPolyline ?? [],
+                    focusCoord: navi.currentGcjCoord ?? vehicleFallbackCoord,
+                    focusToken: 0,
+                    heading: navi.currentHeading,
+                    overviewMode: false,
+                    onAuthError: { _ in }
+                )
+                .ignoresSafeArea()
+            } else {
+                Map(position: $cameraPosition) {
+                    UserAnnotation {
+                        UserBluePersonMapBadgeView(label: "")
+                    }
+                    if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
+                        MapPolyline(coordinates: plan.fullPolyline)
+                            .stroke(Color(red: 28/255, green: 229/255, blue: 162/255), lineWidth: 7)
+                        Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
+                            .tint(.orange)
+                    }
                 }
-                if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
-                    MapPolyline(coordinates: plan.fullPolyline)
-                        .stroke(Color(red: 43/255, green: 212/255, blue: 242/255), lineWidth: 7)
-                    Marker(plan.destinationName, coordinate: plan.destinationCoordinate)
-                        .tint(.orange)
-                }
+                .mapStyle(.standard(elevation: .realistic, showsTraffic: navi.showTraffic))
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
 
             HStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     // 顶部转向引导
                     if let step = navi.currentStep {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Image(systemName: step.turnSymbolName)
-                                .font(.system(size: 38, weight: .bold))
-                                .foregroundStyle(Color(red: 43/255, green: 212/255, blue: 242/255))
-                            Text(NativeNavRoutePlan.formatDistance(navi.distanceToNextTurnMeters))
-                                .font(.title2.weight(.heavy).monospacedDigit())
-                                .foregroundStyle(.white)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 10) {
+                                Image(systemName: step.turnSymbolName)
+                                    .font(.system(size: 32, weight: .bold))
+                                    .foregroundStyle(Color(red: 28/255, green: 229/255, blue: 162/255))
+                                Text(NativeNavRoutePlan.formatDistance(navi.distanceToNextTurnMeters))
+                                    .font(.title2.weight(.heavy).monospacedDigit())
+                                    .foregroundStyle(fgPrimary)
+                            }
                             if !step.roadName.isEmpty {
                                 Text(step.roadName)
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.cyan)
+                                    .foregroundStyle(Color.accentColor)
                                     .lineLimit(1)
                             }
                             Text(step.instruction)
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.88))
-                                .lineLimit(3)
+                                .foregroundStyle(fgSecondary)
+                                .lineLimit(2)
                         }
                     } else {
                         Text(appState.selectedVehicle?.name ?? "AE3 Pro")
                             .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(fgPrimary)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     // 实时融合车速与剩余里程
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(String(format: "%.0f", navi.effectiveDisplaySpeedKph))
-                            .font(.system(size: 52, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 48, weight: .heavy, design: .rounded))
+                            .foregroundStyle(fgPrimary)
                             .monospacedDigit()
-                        Text(
-                            navi.activePlan != nil
-                                ? "km/h · 剩 \(NativeNavRoutePlan.formatDistance(navi.remainingDistanceMeters))"
-                                : "km/h · 自由巡航"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.76))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("km/h")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(fgSecondary)
+                            Text(
+                                navi.activePlan != nil
+                                    ? "剩 \(NativeNavRoutePlan.formatDistance(navi.remainingDistanceMeters))"
+                                    : "自由巡航"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(fgSecondary)
+                        }
                     }
 
                     // 电量与软件估算续航
                     let soc = appState.displaySocPercent
                     let rng = appState.displayRangeKm
+                    let socColor: Color = soc <= 20 ? Color.red : (soc <= 45 ? Color.orange : Color.green)
+                    let castTint: Color = isVehicleLinked ? Color.green : (isStreaming ? Color.orange : fgPrimary)
                     HStack(spacing: 10) {
                         Text("\(soc)%")
                             .font(.headline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(soc <= 20 ? .red : (soc <= 45 ? .orange : .green))
+                            .foregroundStyle(socColor)
                         Text(rng > 0 ? String(format: "%.0f km", rng) : "-- km")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(Color.cyan)
                     }
 
                     // 快捷操作按钮
@@ -1056,8 +1131,8 @@ private struct ZLinkPhoneDashboardOverlay: View {
                             Image(systemName: navi.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
                                 .font(.caption.weight(.bold))
                                 .frame(width: 34, height: 34)
-                                .background(Color.white.opacity(0.16), in: Circle())
-                                .foregroundStyle(.white)
+                                .background(Color.primary.opacity(isDark ? 0.16 : 0.10), in: Circle())
+                                .foregroundStyle(fgPrimary)
                         }
 
                         Button {
@@ -1066,28 +1141,42 @@ private struct ZLinkPhoneDashboardOverlay: View {
                             Image(systemName: isStreaming ? "tv.fill" : "airplayvideo")
                                 .font(.caption.weight(.bold))
                                 .frame(width: 34, height: 34)
-                                .background((isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.white)).opacity(0.24), in: Circle())
-                                .foregroundStyle(isVehicleLinked ? .green : (isStreaming ? .orange : .white))
+                                .background(castTint.opacity(0.22), in: Circle())
+                                .foregroundStyle(castTint)
                         }
-                    }
 
-                    Button("退出仪表模式") {
-                        isPresented = false
+                        Button("退出") {
+                            AppOrientationManager.shared.unlockToPortrait()
+                            isPresented = false
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(isDark ? 0.18 : 0.12), in: Capsule())
+                        .foregroundStyle(fgPrimary)
                     }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color.white.opacity(0.18), in: Capsule())
-                    .foregroundStyle(.white)
                 }
-                .padding(16)
-                .frame(width: 218)
-                .background(Color.black.opacity(0.84))
+                .padding(14)
+                .frame(width: 236)
+                .frame(maxHeight: .infinity)
+                .background(cardBg, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Color.primary.opacity(isDark ? 0.16 : 0.08), lineWidth: 1)
+                )
+                .padding(.vertical, 14)
+                .padding(.leading, 14)
 
                 Spacer()
             }
         }
         .statusBarHidden(true)
+        .onAppear {
+            AppOrientationManager.shared.lockLandscape()
+        }
+        .onDisappear {
+            AppOrientationManager.shared.unlockToPortrait()
+        }
     }
 }
 
@@ -1794,13 +1883,17 @@ struct UnifiedProjectionHubView: View {
         if !cleanSsid.isEmpty && !cleanPwd.isEmpty {
             _ = NativeCarPlayDelegate.shared.saveWifiPassword(ssid: cleanSsid, password: cleanPwd)
         }
+        let density = settings.carPlayDensity
         let ok = NativeCarPlayDelegate.shared.start(options: [
             "fps": "\(max(30, settings.fpsCap))",
             "codec": "h264",
             "ssid": cleanSsid,
             "password": cleanPwd,
-            "width": "1024",
-            "height": "600",
+            "width": "\(density.pixelWidth)",
+            "height": "\(density.pixelHeight)",
+            "widthPhysicalMM": "\(density.widthPhysicalMM)",
+            "dashboardWidth": "1024",
+            "dashboardHeight": "600",
             "castToDashboard": settings.localPreviewOnly ? "false" : "true",
         ])
         refreshLocalSnapshots()
@@ -2136,6 +2229,7 @@ struct CarPlayAdvancedSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                displayDensityCard
                 autoStartCard
                 handlebarSectionCard
                 adaptiveBufferCard
@@ -2150,6 +2244,44 @@ struct CarPlayAdvancedSettingsView: View {
         .onChange(of: keyMap) { _, newVal in
             NativeCarPlayDelegate.shared.updateHandlebarKeyMap(newVal)
         }
+    }
+
+    private var displayDensityCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("画面布局密度")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                Text("\(settings.carPlayDensity.pixelWidth)×\(settings.carPlayDensity.pixelHeight)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                    .foregroundStyle(Color.secondary)
+            }
+
+            Picker("画面布局密度", selection: $settings.carPlayDensity) {
+                ForEach(ProjectionSettingsStore.CarPlayDisplayDensity.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: settings.carPlayDensity) { _, _ in
+                AppleHaptics.selection()
+            }
+
+            Text(settings.carPlayDensity.summary)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("切换后重新点击「开始投屏」即生效；仪表端固定全屏输出 1024×600，绝不出现黑边或拉伸。")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary.opacity(0.85))
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private var autoStartCard: some View {
@@ -2459,6 +2591,7 @@ private struct CarPlayFullscreenTouchView: View {
                     }
 
                     Button {
+                        AppOrientationManager.shared.unlockToPortrait()
                         isPresented = false
                     } label: {
                         Label("退出", systemImage: "xmark")
@@ -2474,6 +2607,12 @@ private struct CarPlayFullscreenTouchView: View {
             .padding(.trailing, 14)
         }
         .statusBarHidden(true)
+        .onAppear {
+            AppOrientationManager.shared.lockLandscape()
+        }
+        .onDisappear {
+            AppOrientationManager.shared.unlockToPortrait()
+        }
     }
 
     private func fullscreenKeyButton(_ control: CarPlayControl) -> some View {
@@ -2579,9 +2718,9 @@ struct BluetoothTwinGaugeView: View {
                     Text("km/h")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.cyan)
-                    Text("GEAR \(bleManager.telemetry.gearMode) · \(bleManager.gpsSpeedMode == .off ? "BLE" : "BLE+GPS")")
+                    Text("GEAR \(bleManager.telemetry.gearMode) · \(bleManager.effectiveGaugeSpeedSourceLabel)")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color.white.opacity(0.55))
+                        .foregroundStyle(Color.white.opacity(0.65))
                         .padding(.top, 4)
                 }
             }

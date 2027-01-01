@@ -52,11 +52,13 @@ enum BikeFrameCodec {
         var voltageV: Double?
         var tempC: Double?
         var speedKph: Int = 0
+        var hasLiveBleSpeed: Bool = false
         var powerWatts: Int = 0
         var odometerRaw: Int?
         var gearMode: Int = 1
         var readyFlag: Bool = false
         var lastCommand: UInt8 = 0
+        var lastFieldSummary: String = ""
         var updatedAt: Date = Date()
     }
 
@@ -205,6 +207,34 @@ enum BikeFrameCodec {
         return Int64(bitPattern: f1.varint)
     }
 
+    private static func decodeNumericSpeed(field: ProtoField) -> Int? {
+        switch field.wireType {
+        case 0:
+            if field.varint <= 260 {
+                return Int(field.varint)
+            } else if field.varint <= 2600 {
+                return Int((Double(field.varint) / 10.0).rounded())
+            } else if field.varint <= 26000 {
+                return Int((Double(field.varint) / 100.0).rounded())
+            }
+            return nil
+        case 5:
+            let f = Double(Float(bitPattern: UInt32(truncatingIfNeeded: field.varint)))
+            if f.isFinite, (0.0...260.0).contains(f) {
+                return Int(f.rounded())
+            }
+            return nil
+        case 1:
+            let d = Double(bitPattern: field.varint)
+            if d.isFinite, (0.0...260.0).contains(d) {
+                return Int(d.rounded())
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
     static func parseTelemetry(frame: Frame, existing: TelemetryReading) -> TelemetryReading {
         var reading = existing
         reading.lastCommand = frame.command
@@ -224,29 +254,48 @@ enum BikeFrameCodec {
                 case 6 where field.wireType == 5:
                     let t = Double(Float(bitPattern: UInt32(truncatingIfNeeded: field.varint)))
                     if t.isFinite, (-50...150).contains(t) { reading.tempC = t }
+                case 7, 8:
+                    if !reading.hasLiveBleSpeed, let spd = decodeNumericSpeed(field: field), spd > 0 {
+                        reading.speedKph = spd
+                        reading.hasLiveBleSpeed = true
+                    }
                 default: break
                 }
             }
         } else if frame.command == Cmd.dashTelemetry {
             var sawSpeed = false
-            for field in fields where field.wireType == 0 {
+            var summaryParts: [String] = []
+            for field in fields {
+                summaryParts.append("f\(field.number)(w\(field.wireType))=\(field.varint)")
                 switch field.number {
                 case 1:
-                    if field.varint <= 300 { reading.speedKph = Int(field.varint); sawSpeed = true }
-                case 2:
+                    if let spd = decodeNumericSpeed(field: field) {
+                        reading.speedKph = spd
+                        sawSpeed = true
+                        if spd > 0 { reading.hasLiveBleSpeed = true }
+                    }
+                case 2 where field.wireType == 0:
                     if field.varint <= 100_000 { reading.powerWatts = Int(field.varint) - 1500 }
-                case 3:
+                case 2 where field.wireType == 5:
+                    let pw = Double(Float(bitPattern: UInt32(truncatingIfNeeded: field.varint)))
+                    if pw.isFinite, (-10_000...50_000).contains(pw) { reading.powerWatts = Int(pw.rounded()) }
+                case 3 where field.wireType == 0:
                     reading.odometerRaw = Int(field.varint)
-                case 4:
+                case 4 where field.wireType == 0:
                     if field.varint <= 100 { reading.socPercent = Double(field.varint) }
-                case 5:
+                case 5 where field.wireType == 0:
                     if field.varint <= 10 { reading.gearMode = max(1, Int(field.varint)) }
-                case 6:
+                case 6 where field.wireType == 0:
                     reading.readyFlag = field.varint != 0
                 default: break
                 }
             }
-            if !sawSpeed && !fields.isEmpty { reading.speedKph = 0 }
+            if !summaryParts.isEmpty {
+                reading.lastFieldSummary = summaryParts.joined(separator: " ")
+            }
+            if !sawSpeed && !fields.isEmpty {
+                reading.speedKph = 0
+            }
         }
         return reading
     }
@@ -383,9 +432,11 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
         }
     }
 
-    /// 融合 BLE 表显速度与 GPS 真实速度的最终孪生仪表车速
+    /// 融合 BLE 表显速度（叠加后轮胎径修正）与 GPS 真实速度的最终孪生仪表车速：
+    /// 若部分车机固件 0xF3 仅推送功率而未携带轮速（bleSpd == 0），骑行中自动无缝采用 GPS 实测车速，绝不卡死在 0 km/h！
     var effectiveGaugeSpeedKph: Int {
-        let bleSpd = telemetry.speedKph
+        let tireFactor = NativeAppState.shared.rearTireSpec.factor
+        let bleSpd = telemetry.speedKph > 0 ? Int((Double(telemetry.speedKph) * tireFactor).rounded()) : 0
         switch gpsSpeedMode {
         case .off:
             return bleSpd
@@ -393,9 +444,31 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             if (bleSpd >= 45 || gpsSpeedKph >= 45.0) && gpsSpeedKph > 1.0 {
                 return Int(gpsSpeedKph.rounded())
             }
+            if bleSpd == 0 && gpsSpeedKph >= 1.5 {
+                return Int(gpsSpeedKph.rounded())
+            }
             return bleSpd
         case .always:
             return gpsSpeedKph > 0.8 ? Int(gpsSpeedKph.rounded()) : bleSpd
+        }
+    }
+
+    /// 当前主表盘速度的数据来源标签（方便直观看清是 BLE 轮速还是 GPS 融合/自动补位）
+    var effectiveGaugeSpeedSourceLabel: String {
+        let bleSpd = telemetry.speedKph
+        switch gpsSpeedMode {
+        case .off:
+            return "BLE 轮速"
+        case .above45:
+            if (bleSpd >= 45 || gpsSpeedKph >= 45.0) && gpsSpeedKph > 1.0 {
+                return "GPS 真实高速"
+            }
+            if bleSpd == 0 && gpsSpeedKph >= 1.5 {
+                return "GPS 自动补位"
+            }
+            return bleSpd > 0 ? "BLE 轮速" : "BLE+GPS 待机"
+        case .always:
+            return gpsSpeedKph > 0.8 ? "GPS 实测" : "BLE 待机"
         }
     }
 
@@ -1205,12 +1278,14 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             UserDefaults.standard.set(target.identifier.uuidString, forKey: savedBle1Prefix + vehicle.vinNo)
         }
 
-        // 发送 0x72 开启虚拟孪生仪表高频帧 0xF3
+        // 同时下发 0x7C（开启周期遥测流）与 0x72（开启虚拟孪生仪表高频 0xF3 帧），双通道兼容全部 AE3 Pro 固件
+        sendRawFrame(BikeFrameCodec.encode(command: BikeFrameCodec.Cmd.telemetryStart, payload: Data()))
+        try? await Task.sleep(nanoseconds: 80_000_000)
         let payload = BikeFrameCodec.encodeVarintField(number: 1, value: 1)
         sendRawFrame(BikeFrameCodec.encode(command: BikeFrameCodec.Cmd.openVirtualGauge, payload: payload))
         isGaugeStreaming = true
         statusMessage = "孪生仪表实时流已开启（\(connectedName ?? "ZEEHOK1")）"
-        DiagnosticsStore.log("GAUGE", "已发送 0x72 开启蓝牙孪生仪表实时遥测", level: .ok)
+        DiagnosticsStore.log("GAUGE", "已发送 0x7C + 0x72 开启蓝牙孪生仪表实时遥测", level: .ok)
     }
 
     func stopTwinGaugeSession() {
@@ -1652,6 +1727,9 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
                 let mgr = CLLocationManager()
                 mgr.delegate = self
                 mgr.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+                mgr.activityType = .automotiveNavigation
+                mgr.distanceFilter = kCLDistanceFilterNone
+                mgr.pausesLocationUpdatesAutomatically = false
                 locationManager = mgr
             }
             if locationManager?.authorizationStatus == .notDetermined {
@@ -1871,7 +1949,14 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
             let frames = self.parser.feed(value)
             for frame in frames {
                 if frame.command == BikeFrameCodec.Cmd.periodicTelemetry || frame.command == BikeFrameCodec.Cmd.dashTelemetry {
+                    let prevSummary = self.telemetry.lastFieldSummary
                     self.telemetry = BikeFrameCodec.parseTelemetry(frame: frame, existing: self.telemetry)
+                    if frame.command == BikeFrameCodec.Cmd.dashTelemetry,
+                       !self.telemetry.lastFieldSummary.isEmpty,
+                       self.telemetry.lastFieldSummary != prevSummary,
+                       prevSummary.isEmpty {
+                        DiagnosticsStore.log("GAUGE", "首帧 0xF3 遥测字段：\(self.telemetry.lastFieldSummary)", level: .info)
+                    }
                 }
                 if frame.command == BikeFrameCodec.Cmd.bleRssiResult && self.isCalibratingDistance {
                     let fields = BikeFrameCodec.decodeFields(frame.payload)
