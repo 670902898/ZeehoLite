@@ -500,7 +500,7 @@ struct OffscreenNavCastView: View {
                 Circle()
                     .fill(isVehicleLinked ? Color.green : (isStreaming ? Color.orange : Color.secondary.opacity(0.4)))
                     .frame(width: 8, height: 8)
-                Text(isVehicleLinked ? "车机已连 · 锁屏 3D 街图保活中" : (isStreaming ? "等待车机 Wi-Fi 接入 · 锁屏保活已就绪" : "仪表投屏预览（未推流）"))
+                Text(isVehicleLinked ? "车机已连 · 锁屏超清矢量保活中" : (isStreaming ? "等待车机 Wi-Fi 接入 · 锁屏保活已就绪" : "仪表投屏预览（未推流）"))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
@@ -534,22 +534,11 @@ struct OffscreenNavCastView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Picker("渲染", selection: $navi.castRenderStyle) {
                         Text("智能双模").tag(NativeNavigationManager.CastRenderStyle.auto)
-                        Text("3D 街图").tag(NativeNavigationManager.CastRenderStyle.vector)
+                        Text("高清矢量").tag(NativeNavigationManager.CastRenderStyle.vector)
                     }
                     .pickerStyle(.segmented)
 
                     HStack(spacing: 6) {
-                        Button {
-                            AppleHaptics.light()
-                            navi.castPerspective3D.toggle()
-                        } label: {
-                            Text(navi.castPerspective3D ? "3D 视角" : "2D 平面")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(navi.castPerspective3D ? .teal : .secondary)
-                        .controlSize(.mini)
-
                         Button {
                             AppleHaptics.light()
                             navi.castOverviewMode.toggle()
@@ -572,7 +561,7 @@ struct OffscreenNavCastView: View {
                         }
                     }
 
-                    Text("锁屏后自动切纯 CPU 3D 透视 512px 真实街图 + 静音保活，持续绘路不断流")
+                    Text("锁屏后自动切纯 CPU 超采样 512px 高清矢量街图 + 静音保活，持续绘路不断流")
                         .font(.system(size: 10))
                         .foregroundStyle(Color.secondary)
                         .lineLimit(2)
@@ -861,7 +850,6 @@ struct OffscreenNavCastView: View {
                         .pickerStyle(.segmented)
                     }
 
-                    Toggle("3D 透视车规街图视角", isOn: $navi.castPerspective3D)
                     Toggle("路线全览视角", isOn: $navi.castOverviewMode)
                     Toggle("语音转弯播报", isOn: $navi.voiceEnabled)
                     Toggle("导航默认横屏仪表", isOn: Binding(

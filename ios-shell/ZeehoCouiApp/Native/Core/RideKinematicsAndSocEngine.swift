@@ -820,14 +820,14 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         var shortTitle: String {
             switch self {
             case .auto: return "智能双模"
-            case .vector: return "3D 街图"
+            case .vector: return "高清矢量"
             }
         }
 
         var detailTitle: String {
             switch self {
-            case .auto: return "智能双模（亮屏原生地图 · 锁屏自动切 3D 透视街图）"
-            case .vector: return "全天候 3D 透视街图（纯 CPU 省电 · 亮/锁屏一致）"
+            case .auto: return "智能双模（亮屏原生地图 · 锁屏自动切超清矢量街图）"
+            case .vector: return "全天候超清矢量街图（纯 CPU 超采样 · 亮/锁屏一致）"
             }
         }
     }
@@ -890,12 +890,6 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     @Published var mapAppearance: NavMapAppearance {
         didSet {
             UserDefaults.standard.set(mapAppearance.rawValue, forKey: Self.mapAppearanceStorage)
-            pushLiveHudToCastEngine(includeRoute: false)
-        }
-    }
-    @Published var castPerspective3D: Bool {
-        didSet {
-            UserDefaults.standard.set(castPerspective3D, forKey: Self.perspective3DStorage)
             pushLiveHudToCastEngine(includeRoute: false)
         }
     }
@@ -962,7 +956,6 @@ final class NativeNavigationManager: NSObject, ObservableObject {
     private static let renderStyleStorage = "zeehocoui.native.cast_render_style.v1"
     private static let darkMapStorage = "zeehocoui.native.cast_dark_map.v1"
     private static let mapAppearanceStorage = "zeehocoui.native.nav_map_appearance.v1"
-    private static let perspective3DStorage = "zeehocoui.native.cast_perspective_3d.v1"
     private static let headingModeStorage = "zeehocoui.native.cast_heading_mode.v1"
     private static let resIdStorage = "zeehocoui.native.cast_res_id.v1"
 
@@ -1009,7 +1002,6 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         } else {
             self.mapAppearance = .system
         }
-        self.castPerspective3D = UserDefaults.standard.object(forKey: Self.perspective3DStorage) as? Bool ?? true
         self.castHeadingMode = UserDefaults.standard.string(forKey: Self.headingModeStorage) ?? "Route"
         let savedResId = UserDefaults.standard.string(forKey: Self.resIdStorage) ?? "ZEEHO_AE3"
         self.castResolutionId = (savedResId == "ZEEHO_AE5I") ? "ZEEHO_AE3" : savedResId
@@ -1539,7 +1531,6 @@ final class NativeNavigationManager: NSObject, ObservableObject {
         payload["width"] = prof.width
         payload["height"] = prof.height
         payload["dark"] = effectiveDarkMap
-        payload["perspective3D"] = castPerspective3D
         payload["cruise"] = cruiseOnly
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
@@ -1574,7 +1565,6 @@ final class NativeNavigationManager: NSObject, ObservableObject {
 
         var payload = buildCommonTelemetryPayload(origin: currentGcjCoord)
         payload["dark"] = effectiveDarkMap
-        payload["perspective3D"] = castPerspective3D
         payload["overview"] = castOverviewMode
         payload["renderStyle"] = castRenderStyle.rawValue
         payload["mapEngine"] = useAmapNativeMapView ? "amap" : "apple"

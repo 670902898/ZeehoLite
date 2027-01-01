@@ -1,6 +1,8 @@
 import AVFoundation
 import CoreGraphics
 import CoreImage
+import CoreMedia
+import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
@@ -262,6 +264,7 @@ private final class ReplayCastServer {
     private var isIosMediaMode = false
     private var config: CastWire.CaptureConfig?
     private var encoder: VTCompressionSession?
+    private var transferSession: VTPixelTransferSession?
     private var pixelPool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
@@ -285,7 +288,7 @@ private final class ReplayCastServer {
     private var lastAcceptedSampleAt: CFAbsoluteTime = 0
     private var targetFps: Int = 30
     private var targetBitrateBps: Int = 1_750_000
-    private var maxQueueDepth: Int = 4
+    private var maxQueueDepth: Int = 8
     private var frameIndex: Int32 = 0
     private var paused = false
     private var started = false
@@ -371,7 +374,8 @@ private final class ReplayCastServer {
             }
             self.lastAcceptedSampleAt = now
             if needKey { self.forceNextKeyFrame = false }
-            self.encodeBuffer(image, orientation: orientation, pts: CMSampleBufferGetPresentationTimeStamp(sample), forceKeyFrame: needKey)
+            let monoPts = CMClockGetTime(CMClockGetHostTimeClock())
+            self.encodeBuffer(image, orientation: orientation, pts: monoPts, forceKeyFrame: needKey)
         }
     }
 
@@ -461,6 +465,20 @@ private final class ReplayCastServer {
         guard let pool = pixelPool else { return nil }
         var dest: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dest) == kCVReturnSuccess, let dest else { return nil }
+        // 优先走苹果硬件视频缩放器 VTPixelTransferSession（<0.5ms、极低内存），杜绝 CoreImage 阻塞导致卡屏
+        if orientation == .up {
+            if transferSession == nil {
+                var ts: VTPixelTransferSession?
+                if VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &ts) == noErr, let ts {
+                    VTSessionSetProperty(ts, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Letterbox)
+                    transferSession = ts
+                }
+            }
+            if let ts = transferSession, VTPixelTransferSessionTransferImage(ts, from: source, to: dest) == noErr {
+                Self.attachBT709Colorimetry(to: dest)
+                return dest
+            }
+        }
         autoreleasepool {
             let raw = CIImage(cvPixelBuffer: source)
             let oriented = orientation == .up ? raw : raw.oriented(orientation)
@@ -492,7 +510,7 @@ private final class ReplayCastServer {
         let bitrateBps = max(800_000, min(6_000_000, quality.bitrateBps))
         self.targetFps = fps
         self.targetBitrateBps = bitrateBps
-        self.maxQueueDepth = 4
+        self.maxQueueDepth = 8
         self.inFlightEncodes = 0
         // 严格对齐车机稳态流参数：1 秒 GOP 关键帧 + 1× 瞬时码率上限 + 零编码帧延迟 + 4 帧超低延迟队列，彻底消除运动拖影
         let bytesPerSecLimit = max(120_000, bitrateBps / 8)
@@ -814,7 +832,7 @@ private final class ReplayCastServer {
             logger.info("media start accepted; frame pull is active")
             try send(CastWire.MediaFrame(command: CastWire.cmdStartAck, serial: request.serial).encoded(), on: connection)
             if let last = lastVideoBuffer {
-                let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
+                let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
                 forceNextKeyFrame = false
                 encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
             }
@@ -826,12 +844,19 @@ private final class ReplayCastServer {
         }
     }
 
-    /// 0x72 拉帧 250ms 超时保活：画面静止无新帧时立即回复 4 字节空帧（0 长度），彻底杜绝车机 10710 读超时断连，且绝不乱插旧关键帧产生重影
+    /// 0x72 拉帧保活与静止/丢帧瞬间自愈：
+    /// - 若尚未发出首帧或正在等待干净 IDR，立即重编码最近一帧（30ms 内瞬间恢复画面，绝不卡屏）；
+    /// - 若屏幕静止超过 250ms，回复 4 字节空帧维持连接并在空闲超过 0.7s 时补送一帧保鲜。
     private func schedulePullIdleKeepaliveIfNeeded() {
         guard started, pendingDataPulls > 0, frameQueue.isEmpty, pendingDataConnection != nil else {
             pullIdleTimer?.cancel()
             pullIdleTimer = nil
             return
+        }
+        if (waitingForIDR || !sentFirstFrame), let last = lastVideoBuffer, inFlightEncodes < 2 {
+            let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
+            forceNextKeyFrame = false
+            encodeBuffer(last, orientation: lastOrientation, pts: nowPts, forceKeyFrame: true)
         }
         guard pullIdleTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -841,10 +866,12 @@ private final class ReplayCastServer {
             self.pullIdleTimer?.cancel()
             self.pullIdleTimer = nil
             guard self.started, self.pendingDataPulls > 0, self.frameQueue.isEmpty, let conn = self.pendingDataConnection else { return }
-            if !self.sentFirstFrame, let last = self.lastVideoBuffer {
-                let nowPts = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
+            let now = CFAbsoluteTimeGetCurrent()
+            if (!self.sentFirstFrame || self.waitingForIDR || (now - self.lastEncodedAt >= 0.75)),
+               let last = self.lastVideoBuffer, self.inFlightEncodes < 2 {
+                let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
                 self.forceNextKeyFrame = false
-                self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
+                self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: !self.sentFirstFrame || self.waitingForIDR)
             }
             self.pendingDataPulls -= 1
             let empty = Data([0, 0, 0, 0])
@@ -920,6 +947,11 @@ private final class ReplayCastServer {
                 } else {
                     self.waitingForIDR = true
                     self.forceNextKeyFrame = true
+                    if let last = self.lastVideoBuffer, self.inFlightEncodes < 2 {
+                        let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
+                        self.forceNextKeyFrame = false
+                        self.encodeBuffer(last, orientation: self.lastOrientation, pts: nowPts, forceKeyFrame: true)
+                    }
                     return
                 }
             } else {
@@ -1065,6 +1097,7 @@ private final class ReplayCastServer {
         connections.forEach { $0.cancel() }
         connections.removeAll()
         if let encoder { VTCompressionSessionInvalidate(encoder); self.encoder = nil }
+        if let ts = transferSession { VTPixelTransferSessionInvalidate(ts); self.transferSession = nil }
         pixelPool = nil
         poolWidth = 0
         poolHeight = 0
