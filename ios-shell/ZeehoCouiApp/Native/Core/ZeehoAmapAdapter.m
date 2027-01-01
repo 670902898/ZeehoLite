@@ -58,6 +58,13 @@ static NSString *gZeehoAmapLastApiKey = nil;
 // MARK: - 1. 原生高德 3D 地图宿主视图
 
 #if ZEEHO_HAS_AMAP_SDK
+@interface _ZeehoTaggedAnnotation : MAPointAnnotation
+@property(nonatomic, assign) BOOL isVehicle;
+@end
+
+@implementation _ZeehoTaggedAnnotation
+@end
+
 @interface ZeehoAmapMapHostView () <MAMapViewDelegate>
 @property(nonatomic, strong, nullable) MAMapView *mapView;
 @end
@@ -82,7 +89,7 @@ static NSString *gZeehoAmapLastApiKey = nil;
         mv.delegate = self;
         mv.showsBuildings = YES;
         mv.showsLabels = YES;
-        mv.showsCompass = YES;
+        mv.showsCompass = NO;
         mv.showsScale = YES;
         mv.showTraffic = showTraffic;
         mv.mapType = darkStyle ? MAMapTypeNaviNight : MAMapTypeStandard;
@@ -166,17 +173,17 @@ static NSString *gZeehoAmapLastApiKey = nil;
         [self.mapView removeAnnotations:toRemove];
     }
     if (hasVehicle) {
-        MAPointAnnotation *ann = [[MAPointAnnotation alloc] init];
+        _ZeehoTaggedAnnotation *ann = [[_ZeehoTaggedAnnotation alloc] init];
         ann.coordinate = CLLocationCoordinate2DMake(vLat, vLon);
         ann.title = vTitle.length > 0 ? vTitle : @"爱车";
-        ann.subtitle = @"vehicle";
+        ann.isVehicle = YES;
         [self.mapView addAnnotation:ann];
     }
     if (hasDestination) {
-        MAPointAnnotation *ann = [[MAPointAnnotation alloc] init];
+        _ZeehoTaggedAnnotation *ann = [[_ZeehoTaggedAnnotation alloc] init];
         ann.coordinate = CLLocationCoordinate2DMake(dLat, dLon);
         ann.title = dTitle.length > 0 ? dTitle : @"目的地";
-        ann.subtitle = @"destination";
+        ann.isVehicle = NO;
         [self.mapView addAnnotation:ann];
     }
 #endif
@@ -212,6 +219,54 @@ static NSString *gZeehoAmapLastApiKey = nil;
     } else if (!isNavigating && self.mapView.cameraDegree > 5.0) {
         [self.mapView setCameraDegree:0.0 animated:YES duration:0.3];
     }
+#endif
+}
+
+- (void)recenterAndToggleTracking {
+#if ZEEHO_HAS_AMAP_SDK
+    if (!self.mapView) return;
+    MAUserTrackingMode nextMode = (self.mapView.userTrackingMode == MAUserTrackingModeFollow)
+        ? MAUserTrackingModeFollowWithHeading
+        : MAUserTrackingModeFollow;
+    [self.mapView setUserTrackingMode:nextMode animated:YES];
+    CLLocation *userLoc = self.mapView.userLocation.location;
+    if (userLoc && CLLocationCoordinate2DIsValid(userLoc.coordinate) &&
+        (fabs(userLoc.coordinate.latitude) > 0.001 || fabs(userLoc.coordinate.longitude) > 0.001)) {
+        [self.mapView setCenterCoordinate:userLoc.coordinate animated:YES];
+    }
+    if (self.mapView.zoomLevel < 15.5) {
+        [self.mapView setZoomLevel:16.5 animated:YES];
+    }
+    if (nextMode == MAUserTrackingModeFollow) {
+        [self.mapView setRotationDegree:0.0 animated:YES duration:0.25];
+        [self.mapView setCameraDegree:0.0 animated:YES duration:0.25];
+    }
+    [self notifyCameraState];
+#endif
+}
+
+- (void)resetNorth {
+#if ZEEHO_HAS_AMAP_SDK
+    if (!self.mapView) return;
+    if (self.mapView.userTrackingMode == MAUserTrackingModeFollowWithHeading) {
+        [self.mapView setUserTrackingMode:MAUserTrackingModeFollow animated:YES];
+    }
+    [self.mapView setRotationDegree:0.0 animated:YES duration:0.25];
+    [self.mapView setCameraDegree:0.0 animated:YES duration:0.25];
+    [self notifyCameraState];
+#endif
+}
+
+- (void)notifyCameraState {
+#if ZEEHO_HAS_AMAP_SDK
+    if (!self.mapView || !self.onCameraStateChanged) return;
+    double rot = (double)self.mapView.rotationDegree;
+    BOOL followHeading = (self.mapView.userTrackingMode == MAUserTrackingModeFollowWithHeading);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.onCameraStateChanged) {
+            self.onCameraStateChanged(rot, followHeading);
+        }
+    });
 #endif
 }
 
@@ -257,8 +312,11 @@ static NSString *gZeehoAmapLastApiKey = nil;
     if (![annotation isKindOfClass:[MAPointAnnotation class]]) {
         return nil;
     }
+    BOOL isVehicle = NO;
+    if ([annotation isKindOfClass:[_ZeehoTaggedAnnotation class]]) {
+        isVehicle = ((_ZeehoTaggedAnnotation *)annotation).isVehicle;
+    }
     MAPointAnnotation *point = (MAPointAnnotation *)annotation;
-    BOOL isVehicle = [point.subtitle isEqualToString:@"vehicle"];
     NSString *reuseId = isVehicle ? @"zeeho.amap.vehicle" : @"zeeho.amap.dest";
     MAAnnotationView *view = [mapView dequeueReusableAnnotationViewWithIdentifier:reuseId];
     if (!view) {
@@ -269,6 +327,14 @@ static NSString *gZeehoAmapLastApiKey = nil;
     view.image = [ZeehoAmapMapHostView markerBadgeIsVehicle:isVehicle];
     view.centerOffset = CGPointMake(0, -14);
     return view;
+}
+
+- (void)mapViewRegionChanged:(MAMapView *)mapView {
+    [self notifyCameraState];
+}
+
+- (void)mapView:(MAMapView *)mapView didChangeUserTrackingMode:(MAUserTrackingMode)mode animated:(BOOL)animated {
+    [self notifyCameraState];
 }
 
 - (void)mapViewDidFailLoadingMap:(MAMapView *)mapView withError:(NSError *)error {

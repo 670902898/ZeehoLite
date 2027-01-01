@@ -166,46 +166,40 @@ final class SameDeviceProbe {
         }
 
         var list: [AttemptPlan] = []
-        if hasRealWifi && hasValidWifi {
-            // 第 1 轮：严格对齐原版 CarWithin 实测成功路径（T2 + 真实 Wi-Fi IP + Wi-Fi 凭证组）
-            list.append(AttemptPlan(
-                transportType: 2,
-                address: configuration.address,
-                includeWifiTLV: true,
-                label: "T2·\(configuration.address)+WiFi(\(cleanSsid))",
-                timeoutSeconds: 22.0
-            ))
-            // 第 2 轮：真实 Wi-Fi IP 但省略 Wi-Fi 组（防止 2.4G 车机热点被 5GHz 信道字段干扰）
+        if hasRealWifi {
+            // 第 1 轮：真实 Wi-Fi IP 且省略 Wi-Fi 凭证组（绝不触发系统按云端 SSID/5GHz 信道 36 切换 Wi-Fi，家庭 Wi-Fi 与车机热点均在 2 秒内直连）
             list.append(AttemptPlan(
                 transportType: 2,
                 address: configuration.address,
                 includeWifiTLV: false,
-                label: "T2·\(configuration.address)·无WiFi组",
-                timeoutSeconds: 18.0
-            ))
-        } else if hasRealWifi {
-            list.append(AttemptPlan(
-                transportType: 2,
-                address: configuration.address,
-                includeWifiTLV: false,
-                label: "T2·\(configuration.address)",
-                timeoutSeconds: 22.0
+                label: "T2·\(configuration.address)·直连",
+                timeoutSeconds: 12.0
             ))
         }
-        // 回环路径：不依赖外部 Wi-Fi 热点也可在本机拉起 CarPlay 预览与触控
+        // 第 2 轮：本机 127.0.0.1 回环（不依赖外部 Wi-Fi 热点，纯 5G/蜂窝也能快速拉起手机端 CarPlay）
         list.append(AttemptPlan(
             transportType: 2,
             address: "127.0.0.1",
             includeWifiTLV: false,
             label: "T2·127.0.0.1回环",
-            timeoutSeconds: 16.0
+            timeoutSeconds: 12.0
         ))
+        if hasRealWifi && hasValidWifi {
+            // 第 3 轮：携带车机 Wi-Fi 凭证组兜底（适配必须验证 Wi-Fi TLV 的系统环境）
+            list.append(AttemptPlan(
+                transportType: 2,
+                address: configuration.address,
+                includeWifiTLV: true,
+                label: "T2·\(configuration.address)+WiFi(\(cleanSsid))",
+                timeoutSeconds: 15.0
+            ))
+        }
         list.append(AttemptPlan(
             transportType: 8,
             address: "127.0.0.1",
             includeWifiTLV: false,
             label: "T8·127.0.0.1虚拟通道",
-            timeoutSeconds: 14.0
+            timeoutSeconds: 12.0
         ))
         return list
     }
@@ -377,6 +371,9 @@ final class SameDeviceProbe {
     }
 
     private func finish(_ message: String) {
+        if !controlVerified {
+            CarPlayRecoveryLedger.markCleanStop()
+        }
         stopOnMain()
         onLog?(message)
         onFinished?(message)

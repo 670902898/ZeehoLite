@@ -19,6 +19,10 @@ struct OffscreenNavCastView: View {
     @State private var amapIosKeyDraft = ""
     @State private var amapFocusToken = 0
     @State private var amapFocusCoord: CLLocationCoordinate2D? = nil
+    @State private var amapRecenterToken = 0
+    @State private var amapResetNorthToken = 0
+    @State private var amapMapRotationDeg: Double = 0
+    @State private var amapFollowHeading = false
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var isStreaming = NativeScreenCastDelegate.shared.isNavigationCastRunning()
@@ -314,8 +318,8 @@ struct OffscreenNavCastView: View {
                     darkStyle: mapIsDark,
                     showTraffic: navi.showTraffic,
                     isNavigating: navi.isNavigating,
-                    vehicleCoord: vehicleFallbackCoord,
-                    vehicleTitle: appState.selectedVehicle?.name ?? "爱车",
+                    vehicleCoord: nil,
+                    vehicleTitle: "",
                     destinationCoord: navi.activePlan?.destinationCoordinate ?? navi.selectedPOI?.coordinate,
                     destinationTitle: navi.activePlan?.destinationName ?? navi.selectedPOI?.name ?? "目的地",
                     routePolyline: navi.activePlan?.fullPolyline ?? [],
@@ -323,6 +327,12 @@ struct OffscreenNavCastView: View {
                     focusToken: amapFocusToken,
                     heading: navi.currentHeading,
                     overviewMode: navi.castOverviewMode || (!navi.isNavigating && navi.activePlan != nil),
+                    recenterToken: amapRecenterToken,
+                    resetNorthToken: amapResetNorthToken,
+                    onCameraStateChanged: { rotDeg, followHeading in
+                        amapMapRotationDeg = rotDeg
+                        amapFollowHeading = followHeading
+                    },
                     onAuthError: { msg in
                         navi.amapAuthWarning = "高德 SDK 鉴权/底图异常：\(msg)（请核对 iOS Key 是否绑定当前包名 \(AmapNativeSdkRuntime.currentBundleIdentifier)）"
                     }
@@ -332,13 +342,6 @@ struct OffscreenNavCastView: View {
                 Map(position: $cameraPosition) {
                     UserAnnotation {
                         UserBluePersonMapBadgeView(label: "我")
-                    }
-
-                    if let vCoord = vehicleFallbackCoord {
-                        Annotation("", coordinate: vCoord) {
-                            VehicleMapBadgeView(title: appState.selectedVehicle?.name ?? "爱车")
-                        }
-                        .annotationTitles(.hidden)
                     }
 
                     if let plan = navi.activePlan, plan.fullPolyline.count >= 2 {
@@ -397,7 +400,7 @@ struct OffscreenNavCastView: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
                 } else {
-                    // 非导航态：顶部精简状态胶囊（锁屏保活 & 投屏状态）
+                    // 非导航态：左上角精简状态胶囊（右上角完整留给定位箭头与指南针，不遮挡）
                     HStack {
                         HStack(spacing: 6) {
                             Circle()
@@ -412,20 +415,6 @@ struct OffscreenNavCastView: View {
                         .background(.ultraThinMaterial, in: Capsule())
 
                         Spacer()
-
-                        Button {
-                            dashboardMode = true
-                            if navi.activePlan != nil && !navi.isNavigating {
-                                navi.startNavigation()
-                            }
-                        } label: {
-                            Label("手机仪表", systemImage: "gauge.with.dots.needle.67percent")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
@@ -494,7 +483,103 @@ struct OffscreenNavCastView: View {
                 }
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if isMapMounted && navi.useAmapNativeMapView {
+                amapMapControlButtons
+                    .padding(.top, navi.isNavigating ? 92 : 10)
+                    .padding(.trailing, 10)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if isMapMounted && !navi.isNavigating {
+                Button {
+                    AppleHaptics.light()
+                    dashboardMode = true
+                    if navi.activePlan != nil && !navi.isNavigating {
+                        navi.startNavigation()
+                    }
+                } label: {
+                    Label("手机仪表", systemImage: "gauge.with.dots.needle.67percent")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                        )
+                        .shadow(color: Color.black.opacity(0.12), radius: 4, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 12)
+                .padding(.bottom, 12)
+            }
+        }
         .frame(maxHeight: .infinity)
+    }
+
+    /// 高德原生地图右上角定位箭头 + 指南针归北按钮（与 Apple 地图原生视觉语言对齐，避免遮挡）
+    private var amapMapControlButtons: some View {
+        VStack(spacing: 10) {
+            Button {
+                AppleHaptics.light()
+                amapRecenterToken += 1
+            } label: {
+                Image(systemName: amapFollowHeading ? "location.north.line.fill" : "location.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.blue)
+                    .frame(width: 42, height: 42)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(
+                        Circle()
+                            .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                    )
+                    .shadow(color: Color.black.opacity(0.14), radius: 5, y: 2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("回到当前位置并切换朝向")
+
+            Button {
+                AppleHaptics.light()
+                amapResetNorthToken += 1
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.6)
+                        )
+                        .shadow(color: Color.black.opacity(0.14), radius: 5, y: 2)
+
+                    // 指南针正北红色尖标（随地图旋转实时指向地理正北）
+                    VStack(spacing: 0) {
+                        Image(systemName: "arrowtriangle.up.fill")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(Color.red)
+                        Spacer()
+                    }
+                    .padding(.top, 4)
+                    .rotationEffect(.degrees(-amapMapRotationDeg))
+
+                    Text(Self.compassCardinalLetter(rotationDeg: amapMapRotationDeg))
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.primary)
+                }
+                .frame(width: 42, height: 42)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("指南针归北")
+        }
+    }
+
+    private static func compassCardinalLetter(rotationDeg: Double) -> String {
+        let normalized = ((rotationDeg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        if normalized < 45 || normalized >= 315 { return "N" }
+        if normalized < 135 { return "E" }
+        if normalized < 225 { return "S" }
+        return "W"
     }
 
     // MARK: - 紧凑型仪表投屏实时预览条（可折叠，直显推送给 AE3 Pro 的 1:1 画面）
@@ -1041,8 +1126,8 @@ private struct ZLinkPhoneDashboardOverlay: View {
                     darkStyle: isDark,
                     showTraffic: navi.showTraffic,
                     isNavigating: true,
-                    vehicleCoord: vehicleFallbackCoord,
-                    vehicleTitle: appState.selectedVehicle?.name ?? "爱车",
+                    vehicleCoord: nil,
+                    vehicleTitle: "",
                     destinationCoord: navi.activePlan?.destinationCoordinate ?? navi.selectedPOI?.coordinate,
                     destinationTitle: navi.activePlan?.destinationName ?? navi.selectedPOI?.name ?? "目的地",
                     routePolyline: navi.activePlan?.fullPolyline ?? [],
@@ -1618,6 +1703,23 @@ struct UnifiedProjectionHubView: View {
                             .padding(.vertical, 4)
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if !mirrorLogs.isEmpty && (mirrorState == .starting || mirrorState == .failed) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("镜像投屏实时诊断")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(mirrorState == .failed ? Color.red : Color.secondary)
+                        ForEach(Array(mirrorLogs.suffix(5).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Color.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
         }
@@ -2730,7 +2832,7 @@ struct BluetoothTwinGaugeView: View {
                     Text("km/h")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.cyan)
-                    Text("GEAR \(bleManager.telemetry.gearMode) · \(bleManager.effectiveGaugeSpeedSourceLabel)")
+                    Text("\(bleManager.telemetry.gearDisplayLabel) · \(bleManager.effectiveGaugeSpeedSourceLabel)")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(Color.white.opacity(0.65))
                         .padding(.top, 4)
@@ -2740,6 +2842,24 @@ struct BluetoothTwinGaugeView: View {
             Text(bleManager.statusMessage)
                 .font(.caption)
                 .foregroundStyle(Color.white.opacity(0.7))
+
+            if bleManager.isGaugeStreaming {
+                let rawHint: String = {
+                    if !bleManager.telemetry.lastFieldSummary.isEmpty {
+                        return "BLE 0xF3: \(bleManager.telemetry.lastFieldSummary)"
+                    }
+                    if !bleManager.telemetry.lastFdSummary.isEmpty {
+                        return "BLE 0xFD: \(bleManager.telemetry.lastFdSummary)"
+                    }
+                    return "等待车机 0xF3 / 0xFD 遥测帧…"
+                }()
+                Text(rawHint)
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.42))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
         }
     }
 

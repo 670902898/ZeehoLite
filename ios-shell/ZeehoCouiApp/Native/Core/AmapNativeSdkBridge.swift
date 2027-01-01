@@ -87,6 +87,9 @@ struct AmapNativeMapRepresentable: UIViewRepresentable {
     let focusToken: Int
     let heading: Double
     let overviewMode: Bool
+    var recenterToken: Int = 0
+    var resetNorthToken: Int = 0
+    var onCameraStateChanged: ((Double, Bool) -> Void)? = nil
     var onAuthError: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -105,12 +108,14 @@ struct AmapNativeMapRepresentable: UIViewRepresentable {
             initialLon: initial?.longitude ?? 0
         )
         host.onAuthError = onAuthError
+        host.onCameraStateChanged = onCameraStateChanged
         AmapNativeLiveMapSnapshotHub.shared.register(view: host)
         return host
     }
 
     func updateUIView(_ uiView: ZeehoAmapMapHostView, context: Context) {
         uiView.onAuthError = onAuthError
+        uiView.onCameraStateChanged = onCameraStateChanged
         uiView.applyStyle(dark: darkStyle, showTraffic: showTraffic)
 
         let routeSig = Self.polylineSignature(routePolyline)
@@ -145,6 +150,20 @@ struct AmapNativeMapRepresentable: UIViewRepresentable {
             }
         }
 
+        if context.coordinator.lastRecenterToken != recenterToken {
+            context.coordinator.lastRecenterToken = recenterToken
+            if recenterToken > 0 {
+                uiView.recenterAndToggleTracking()
+            }
+        }
+
+        if context.coordinator.lastResetNorthToken != resetNorthToken {
+            context.coordinator.lastResetNorthToken = resetNorthToken
+            if resetNorthToken > 0 {
+                uiView.resetNorth()
+            }
+        }
+
         uiView.updateNavigationCamera(active: isNavigating, overview: overviewMode, heading: heading)
     }
 
@@ -162,6 +181,8 @@ struct AmapNativeMapRepresentable: UIViewRepresentable {
         var lastRouteSignature = ""
         var lastAnnotationSignature = ""
         var lastFocusToken = -1
+        var lastRecenterToken = 0
+        var lastResetNorthToken = 0
     }
 }
 

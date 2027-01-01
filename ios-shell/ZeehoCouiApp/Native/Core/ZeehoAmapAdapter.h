@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface ZeehoAmapMapHostView : UIView
 
 @property(nonatomic, copy, nullable) void (^onAuthError)(NSString *message);
+@property(nonatomic, copy, nullable) void (^onCameraStateChanged)(double rotationDegree, BOOL isFollowHeading);
 
 - (instancetype)initWithApiKey:(NSString *)apiKey
                      darkStyle:(BOOL)darkStyle
@@ -54,6 +55,10 @@ NS_ASSUME_NONNULL_BEGIN
                             overview:(BOOL)overview
                              heading:(double)heading
     NS_SWIFT_NAME(updateNavigationCamera(active:overview:heading:));
+
+- (void)recenterAndToggleTracking NS_SWIFT_NAME(recenterAndToggleTracking());
+
+- (void)resetNorth NS_SWIFT_NAME(resetNorth());
 
 - (void)captureSnapshotWithCompletion:(void (^)(UIImage * _Nullable image))completion
     NS_SWIFT_NAME(captureSnapshot(completion:));

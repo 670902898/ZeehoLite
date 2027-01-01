@@ -56,10 +56,27 @@ enum BikeFrameCodec {
         var powerWatts: Int = 0
         var odometerRaw: Int?
         var gearMode: Int = 1
+        var modeRaw: Int?
         var readyFlag: Bool = false
         var lastCommand: UInt8 = 0
         var lastFieldSummary: String = ""
+        var lastFdSummary: String = ""
         var updatedAt: Date = Date()
+
+        var gearDisplayLabel: String {
+            guard let raw = modeRaw else { return "GEAR \(gearMode)" }
+            switch raw {
+            case 0: return "ECO H"
+            case 3: return "ECO"
+            case 15, 35: return "STREET"
+            case 19: return "SPORT"
+            case 32: return "驻车"
+            case 34: return "P 档"
+            case 51: return "助力"
+            case 1...5: return "GEAR \(raw)"
+            default: return "MODE \(raw)"
+            }
+        }
     }
 
     static func checksum(command: UInt8, payload: Data) -> UInt8 {
@@ -242,7 +259,9 @@ enum BikeFrameCodec {
         let fields = decodeFields(frame.payload)
 
         if frame.command == Cmd.periodicTelemetry {
+            var fdParts: [String] = []
             for field in fields {
+                fdParts.append("f\(field.number)(w\(field.wireType))=\(field.varint)")
                 switch field.number {
                 case 1 where field.wireType == 0:
                     if field.varint <= 2 { reading.headLockState = Int(field.varint) }
@@ -262,10 +281,19 @@ enum BikeFrameCodec {
                 default: break
                 }
             }
+            if !fdParts.isEmpty {
+                reading.lastFdSummary = fdParts.joined(separator: " ")
+            }
         } else if frame.command == Cmd.dashTelemetry {
             var sawSpeed = false
+            var presentNumbers = Set<Int>()
+            var allKnownVarint = !fields.isEmpty
             var summaryParts: [String] = []
             for field in fields {
+                presentNumbers.insert(field.number)
+                if !(1...6).contains(field.number) || field.wireType != 0 {
+                    allKnownVarint = false
+                }
                 summaryParts.append("f\(field.number)(w\(field.wireType))=\(field.varint)")
                 switch field.number {
                 case 1:
@@ -284,6 +312,7 @@ enum BikeFrameCodec {
                 case 4 where field.wireType == 0:
                     if field.varint <= 100 { reading.socPercent = Double(field.varint) }
                 case 5 where field.wireType == 0:
+                    reading.modeRaw = Int(field.varint)
                     if field.varint <= 10 { reading.gearMode = max(1, Int(field.varint)) }
                 case 6 where field.wireType == 0:
                     reading.readyFlag = field.varint != 0
@@ -293,7 +322,12 @@ enum BikeFrameCodec {
             if !summaryParts.isEmpty {
                 reading.lastFieldSummary = summaryParts.joined(separator: " ")
             }
-            if !sawSpeed && !fields.isEmpty {
+            // 仅在严格符合已知完整 DashResult 布局（含 field 2/3/4 且全为 1..6 varint）时，才将缺省 field 1 归零，杜绝半包把实时车速误清成 0！
+            let isCompleteDashLayout = allKnownVarint
+                && presentNumbers.contains(2)
+                && presentNumbers.contains(3)
+                && presentNumbers.contains(4)
+            if !sawSpeed && isCompleteDashLayout {
                 reading.speedKph = 0
             }
         }
@@ -1278,14 +1312,28 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
             UserDefaults.standard.set(target.identifier.uuidString, forKey: savedBle1Prefix + vehicle.vinNo)
         }
 
-        // 同时下发 0x7C（开启周期遥测流）与 0x72（开启虚拟孪生仪表高频 0xF3 帧），双通道兼容全部 AE3 Pro 固件
-        sendRawFrame(BikeFrameCodec.encode(command: BikeFrameCodec.Cmd.telemetryStart, payload: Data()))
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        let payload = BikeFrameCodec.encodeVarintField(number: 1, value: 1)
-        sendRawFrame(BikeFrameCodec.encode(command: BikeFrameCodec.Cmd.openVirtualGauge, payload: payload))
+        // 严格对齐原版协议顺序与载荷：先发 0x72 (08 01) 等待 0xF2/0xF3，再发 0x7C (08 01) 等待 0xFC，避免空包 0x7C 或单指令队列碰撞
+        let enablePayload = BikeFrameCodec.encodeVarintField(number: 1, value: 1)
+        let dashAck = await sendAndWaitFrameAsync(
+            command: BikeFrameCodec.Cmd.openVirtualGauge,
+            payload: enablePayload,
+            expectedAck: BikeFrameCodec.Cmd.defaultAck,
+            timeoutSec: 2.5
+        )
+        let periodAck = await sendAndWaitFrameAsync(
+            command: BikeFrameCodec.Cmd.telemetryStart,
+            payload: enablePayload,
+            expectedAck: BikeFrameCodec.Cmd.telemetryAck,
+            timeoutSec: 2.5
+        )
         isGaugeStreaming = true
+        updateGpsTrackingState(forceActive: true)
         statusMessage = "孪生仪表实时流已开启（\(connectedName ?? "ZEEHOK1")）"
-        DiagnosticsStore.log("GAUGE", "已发送 0x7C + 0x72 开启蓝牙孪生仪表实时遥测", level: .ok)
+        DiagnosticsStore.log(
+            "GAUGE",
+            "蓝牙孪生仪表已启动：0x72=\(dashAck != nil ? "ack" : "soft") · 0x7C=\(periodAck != nil ? "ack" : "soft")",
+            level: .ok
+        )
     }
 
     func stopTwinGaugeSession() {
@@ -1721,7 +1769,8 @@ final class ZeehoBleVehicleManager: NSObject, ObservableObject {
     }
 
     private func updateGpsTrackingState(forceActive: Bool = false) {
-        let shouldRun = (forceActive || isGaugeStreaming) && gpsSpeedMode != .off
+        // 只要孪生仪表正在运行，始终保持 GPS 实测通道活跃（即使主表盘选「仅车机 BLE 表显速度」，GPS 实测卡片也实时可读以便对照）
+        let shouldRun = forceActive || isGaugeStreaming
         if shouldRun {
             if locationManager == nil {
                 let mgr = CLLocationManager()
@@ -1970,7 +2019,9 @@ extension ZeehoBleVehicleManager: CBPeripheralDelegate {
                         }
                     }
                 }
-                if let expected = self.awaitedCommand, frame.command == expected, let cont = self.frameContinuation {
+                if let expected = self.awaitedCommand,
+                   (frame.command == expected || (expected == BikeFrameCodec.Cmd.defaultAck && frame.command == BikeFrameCodec.Cmd.dashTelemetry)),
+                   let cont = self.frameContinuation {
                     self.awaitedCommand = nil
                     self.frameContinuation = nil
                     cont.resume(returning: frame)

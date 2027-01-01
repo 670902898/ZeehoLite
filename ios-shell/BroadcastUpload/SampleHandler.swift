@@ -296,11 +296,20 @@ private final class ReplayCastServer {
     private var listenersReady = 0
     private static let audNAL = Data([0, 0, 0, 1, 9, 0x10])
 
-    private static func makeVehicleWifiTCPParameters() -> NWParameters {
+    /// 被动监听端口参数：严禁加 requiredInterfaceType = .wifi，否则无外网热点或切网时 NWListener 会卡死在 .waiting 导致镜像投屏永远无法启动
+    private static func makeListenerTCPParameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
-        params.requiredInterfaceType = .wifi
+        params.allowLocalEndpointReuse = true
+        return params
+    }
+
+    /// 主动探测车机 10930 端口的出站参数：禁止走蜂窝网卡误发公网
+    private static func makeOutboundProbeTCPParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
         params.prohibitedInterfaceTypes = [.cellular]
         params.allowLocalEndpointReuse = true
         return params
@@ -312,7 +321,7 @@ private final class ReplayCastServer {
             do {
                 let requiredEndpoints = [(CastWire.portControl, "control"), (CastWire.portMedia, "media"), (CastWire.portData, "data")]
                 let iosExtraEndpoints = [(CastWire.portIosMedia, "media-ios"), (CastWire.portIosData, "data-ios")]
-                let params = Self.makeVehicleWifiTCPParameters()
+                let params = Self.makeListenerTCPParameters()
                 for (port, name) in requiredEndpoints {
                     let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: UInt16(port))!)
                     listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, channel: name) }
@@ -1029,7 +1038,7 @@ private final class ReplayCastServer {
         let body = (try? JSONSerialization.data(withJSONObject: ["phoneType": "iOS", "packageName": "io.github.Tam.zeehocoui"])) ?? Data()
         guard let packet = try? CastWire.ControlFrame(type: CastWire.statusProbeRequest, code: 0, body: body).encoded(),
               let port = NWEndpoint.Port(rawValue: UInt16(CastWire.portStatus)) else { return }
-        let params = Self.makeVehicleWifiTCPParameters()
+        let params = Self.makeOutboundProbeTCPParameters()
         for host in targets {
             let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
             conn.stateUpdateHandler = { [weak conn] state in

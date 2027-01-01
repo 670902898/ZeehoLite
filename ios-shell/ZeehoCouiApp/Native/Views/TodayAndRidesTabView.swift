@@ -67,6 +67,7 @@ struct RidesHistoryTabView: View {
             .padding(.top, 10)
             .padding(.bottom, 36)
         }
+        .scrollBounceBehavior(.always)
         .background(Color(.systemGroupedBackground))
         .appleScrollEdgeHaptics()
         .navigationTitle("行程")
@@ -101,7 +102,8 @@ struct RidesHistoryTabView: View {
             }
         }
         .refreshable {
-            await refreshCurrentPeriod()
+            AppleHaptics.light()
+            await Task { await refreshCurrentPeriod() }.value
         }
     }
 
@@ -963,34 +965,52 @@ struct RideDayDetailView: View {
             .padding(.top, 12)
             .padding(.bottom, 36)
         }
+        .scrollBounceBehavior(.always)
         .background(Color(.systemGroupedBackground))
+        .appleScrollEdgeHaptics()
         .navigationTitle(navTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Task { await fetchDayTracks() }
+                    AppleHaptics.light()
+                    Task { await fetchDayTracks(includeSummary: true) }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    if isLoadingDay {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
+                .disabled(isLoadingDay)
+                .accessibilityLabel("刷新当日行程")
             }
         }
         .task {
             // 先让 120Hz 推页动画完整滑入（~250ms），再按需异步补拉单日分段轨迹，彻底杜绝进页首帧卡顿
             if dayTracks.isEmpty {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                await fetchDayTracks()
+                await fetchDayTracks(includeSummary: false)
             }
         }
         .refreshable {
-            await fetchDayTracks()
+            AppleHaptics.light()
+            // 使用独立非取消 Task 包裹，彻底避免 SwiftUI 下拉重绘导致 URLSession 被 -999 取消
+            await Task { await fetchDayTracks(includeSummary: true) }.value
         }
     }
 
-    private func fetchDayTracks() async {
+    private func fetchDayTracks(includeSummary: Bool) async {
+        guard !isLoadingDay else { return }
         isLoadingDay = true
+        defer { isLoadingDay = false }
         await appState.reloadDayRides(dateDash: dateDash)
-        isLoadingDay = false
+        if includeSummary {
+            let todayDash = ZeehoCloudClient.formatDate(Date(), "yyyy-MM-dd")
+            if dateDash == todayDash {
+                await appState.refreshCurrentVehicleDetail(silent: true)
+            }
+        }
     }
 
     private func dayMetricCell(title: String, value: String, unit: String) -> some View {

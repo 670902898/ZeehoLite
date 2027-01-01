@@ -95,9 +95,9 @@ final class CarPlaySessionController {
         let password = options["password"] ?? ((try? WiFiCredentials.password(for: ssid)) ?? "")
         let castToDashboard = options["castToDashboard"] != "false"
         dashboardCastEnabled = castToDashboard
-        let width = Int(options["width"] ?? "1216") ?? 1216
-        let height = Int(options["height"] ?? "712") ?? 712
-        let widthPhysicalMM = Int(options["widthPhysicalMM"] ?? "230") ?? 230
+        let width = Int(options["width"] ?? "1280") ?? 1280
+        let height = Int(options["height"] ?? "720") ?? 720
+        let widthPhysicalMM = Int(options["widthPhysicalMM"] ?? "240") ?? 240
         let dashWidth = Int(options["dashboardWidth"] ?? "1024") ?? 1024
         let dashHeight = Int(options["dashboardHeight"] ?? "600") ?? 600
         let cfgName = options["name"] ?? "Zeeho CarPlay"
@@ -125,6 +125,10 @@ final class CarPlaySessionController {
             viewArea: .full,
             deviceID: cfgDeviceID
         )
+        // 启动 CarPlay 前始终释放离屏导航推流，避免后台音频会话与 PXC 端口竞争
+        if NativeScreenCastDelegate.shared.isNavigationCastRunning() {
+            _ = NativeScreenCastDelegate.shared.stopNavigationCast()
+        }
         keepAlive.onLog = { [weak self] in self?.log($0) }
         _ = keepAlive.start()
         if castToDashboard {
@@ -307,9 +311,6 @@ final class CarPlaySessionController {
             tcp.noDelay = true
             let params = NWParameters(tls: nil, tcp: tcp)
             params.allowLocalEndpointReuse = true
-            if let ipOpts = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
-                ipOpts.version = .v4
-            }
             let port: NWEndpoint.Port = usesAutomaticPort ? .any : (NWEndpoint.Port(rawValue: configuration.port) ?? .any)
             let listener = try NWListener(using: params, on: port)
             self.listener = listener

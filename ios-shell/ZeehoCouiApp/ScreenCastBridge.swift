@@ -1590,17 +1590,26 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 
         for ty in minTy...maxTy {
             for tx in minTx...maxTx {
-                guard let tileImg = tileStore.tileOrFetch(z: chosenZ, x: tx, y: ty, dark: dark) else { continue }
                 let tileWorldX = CGFloat(tx * 256)
                 let tileWorldY = CGFloat(ty * 256)
                 let drawX = (tileWorldX - centerWorld.x) * worldToCanvas
                 let drawY = (tileWorldY - centerWorld.y) * worldToCanvas
                 let tileSide = 256.0 * worldToCanvas + 0.8
-                cg.saveGState()
-                cg.translateBy(x: drawX, y: drawY + tileSide)
-                cg.scaleBy(x: 1.0, y: -1.0)
-                cg.draw(tileImg, in: CGRect(x: 0, y: 0, width: tileSide, height: tileSide))
-                cg.restoreGState()
+                if let tileImg = tileStore.tileOrFetch(z: chosenZ, x: tx, y: ty, dark: dark) {
+                    cg.saveGState()
+                    cg.translateBy(x: drawX, y: drawY + tileSide)
+                    cg.scaleBy(x: 1.0, y: -1.0)
+                    cg.draw(tileImg, in: CGRect(x: 0, y: 0, width: tileSide, height: tileSide))
+                    cg.restoreGState()
+                } else if let fallback = tileStore.cachedParentTile(z: chosenZ, x: tx, y: ty, dark: dark),
+                          let cropped = fallback.image.cropping(to: fallback.pixelCropRect) {
+                    // 高清目标瓦片尚未落盘时，先用已缓存的父级瓦片对应象限无缝补位，杜绝锁屏空白灰块
+                    cg.saveGState()
+                    cg.translateBy(x: drawX, y: drawY + tileSide)
+                    cg.scaleBy(x: 1.0, y: -1.0)
+                    cg.draw(cropped, in: CGRect(x: 0, y: 0, width: tileSide, height: tileSide))
+                    cg.restoreGState()
+                }
             }
         }
         cg.restoreGState()
@@ -1675,13 +1684,13 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 }
             }
 
-            // 1) 当前骑手周边 3x3 宫格立即可见瓦片
-            enqueue(lat: origin.latitude, lon: origin.longitude, radius: 1)
+            // 1) 当前骑手周边立即可见瓦片（z=16 扩至 5×5，z=17 保持 3×3，锁屏即刻有父子双层兜底）
+            enqueue(lat: origin.latitude, lon: origin.longitude, radius: z == 16 ? 2 : 1)
 
             // 2) 沿规划路线均匀采样节点，锁屏后沿途街区道路提前落盘
-            let routeBudget = (z == 17) ? 28 : 20
+            let routeBudget = (z == 17) ? 38 : 34
             if routeGcj.count >= 2 {
-                let step = max(1, routeGcj.count / 14)
+                let step = max(1, routeGcj.count / 20)
                 var idx = 0
                 while idx < routeGcj.count && coordsToWarm.count < routeBudget {
                     let p = routeGcj[idx]
@@ -2391,7 +2400,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
             (CastWire.portMedia, "media"),
             (CastWire.portData, "data"),
         ]
-        let params = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
+        let params = ZeehoCastNetHelper.makeListenerTCPParameters()
         for (port, name) in endpoints {
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
                   let listener = try? NWListener(using: params, on: nwPort) else {
@@ -2954,6 +2963,35 @@ private final class OffscreenCpuMapTileStore {
         return nil
     }
 
+    /// 在内存缓存中向上查找 1~2 级父瓦片（z-1 / z-2），返回对应的子象限裁剪区域，避免新区域瓦片下载期间出现空白灰底
+    func cachedParentTile(z: Int, x: Int, y: Int, dark: Bool) -> (image: CGImage, pixelCropRect: CGRect)? {
+        lock.lock()
+        defer { lock.unlock() }
+        for delta in 1...2 {
+            let pz = z - delta
+            guard pz >= 12 else { break }
+            let px = x >> delta
+            let py = y >> delta
+            let pKey = TileKey(z: pz, x: px, y: py, dark: dark)
+            if let img = cache[pKey] {
+                let divisor = 1 << delta
+                let subX = x - (px << delta)
+                let subY = y - (py << delta)
+                let cellW = CGFloat(img.width) / CGFloat(divisor)
+                let cellH = CGFloat(img.height) / CGFloat(divisor)
+                // CGImage.cropping(to:) 使用左上角为原点的像素坐标系，与 Web Mercator Y 轴方向一致
+                let cropRect = CGRect(
+                    x: floor(CGFloat(subX) * cellW),
+                    y: floor(CGFloat(subY) * cellH),
+                    width: max(1, ceil(cellW)),
+                    height: max(1, ceil(cellH))
+                )
+                return (img, cropRect)
+            }
+        }
+        return nil
+    }
+
     func clearPending() {
         lock.lock()
         inFlight.removeAll()
@@ -2977,16 +3015,65 @@ private final class OffscreenCpuMapTileStore {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// 识别当前是否关联在车机无外网本地热点（如 192.168.9.x / 192.168.43.x / 192.168.49.x 等）：
+    /// 连接车机热点时，URLSession 默认优先走无公网的 Wi-Fi 导致地图瓦片超时白板；此时直接走强制蜂窝 TLS 通道拉取！
+    private static func isLikelyVehicleHotspotIP() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            let ifa = ptr.pointee
+            if ifa.ifa_addr?.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: ifa.ifa_name)
+                if name == "en0" || name == "en1" {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(ifa.ifa_addr, socklen_t(ifa.ifa_addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuf)
+                        if ip.hasPrefix("192.168.9.") || ip.hasPrefix("192.168.43.") || ip.hasPrefix("192.168.49.")
+                            || ip.hasPrefix("192.168.5.") || ip.hasPrefix("192.168.10.") || ip.hasPrefix("192.168.100.") {
+                            return true
+                        }
+                    }
+                }
+            }
+            cursor = ifa.ifa_next
+        }
+        return false
+    }
+
     private func fetchTile(key: TileKey, fallback: Bool) {
         let hostIdx = ((key.x &+ key.y) & 3) + 1
-        let urlString: String
+        let host: String
+        let path: String
         if !fallback {
             // 高德 GCJ-02 512px 高清中文街道瓦片（道路边界清晰、中文路名锐利、与导航坐标 1:1 对齐）
-            urlString = "https://webrd0\(hostIdx).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(key.x)&y=\(key.y)&z=\(key.z)"
+            host = "webrd0\(hostIdx).is.autonavi.com"
+            path = "/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(key.x)&y=\(key.y)&z=\(key.z)"
         } else {
-            urlString = "https://wprd0\(hostIdx).is.autonavi.com/appmaptile?x=\(key.x)&y=\(key.y)&z=\(key.z)&lang=zh_cn&size=1&scl=1&style=7"
+            host = "wprd0\(hostIdx).is.autonavi.com"
+            path = "/appmaptile?x=\(key.x)&y=\(key.y)&z=\(key.z)&lang=zh_cn&size=1&scl=1&style=7"
         }
-        guard let url = URL(string: urlString) else {
+
+        // 连车机热点投屏时，直接优先通过蜂窝 4G/5G 网卡（禁止走无公网 Wi-Fi）拉取高德瓦片；失败再兜底普通 URLSession
+        if Self.isLikelyVehicleHotspotIP() {
+            fetchTileOverCellularNW(host: host, path: path) { [weak self] data in
+                guard let self else { return }
+                if let data, data.count > 120,
+                   let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) {
+                    self.writeRawToDisk(data, z: key.z, x: key.x, y: key.y)
+                    self.storeTile(decoded, for: key)
+                } else {
+                    self.fetchTileViaURLSession(host: host, path: path, key: key, fallback: fallback, allowCellularRetry: false)
+                }
+            }
+        } else {
+            fetchTileViaURLSession(host: host, path: path, key: key, fallback: fallback, allowCellularRetry: true)
+        }
+    }
+
+    private func fetchTileViaURLSession(host: String, path: String, key: TileKey, fallback: Bool, allowCellularRetry: Bool) {
+        guard let url = URL(string: "https://\(host)\(path)") else {
             markFailed(key)
             return
         }
@@ -3000,6 +3087,21 @@ private final class OffscreenCpuMapTileStore {
                let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) {
                 self.writeRawToDisk(data, z: key.z, x: key.x, y: key.y)
                 self.storeTile(decoded, for: key)
+                return
+            }
+            if allowCellularRetry {
+                self.fetchTileOverCellularNW(host: host, path: path) { [weak self] cellData in
+                    guard let self else { return }
+                    if let cellData, cellData.count > 120,
+                       let decoded = Self.decodeAndStyleTile(data: cellData, dark: key.dark) {
+                        self.writeRawToDisk(cellData, z: key.z, x: key.x, y: key.y)
+                        self.storeTile(decoded, for: key)
+                    } else if !fallback {
+                        self.fetchTile(key: key, fallback: true)
+                    } else {
+                        self.markFailed(key)
+                    }
+                }
             } else if !fallback {
                 self.fetchTile(key: key, fallback: true)
             } else {
@@ -3007,6 +3109,109 @@ private final class OffscreenCpuMapTileStore {
             }
         }
         task.resume()
+    }
+
+    private let cellularQueue = DispatchQueue(label: "io.github.Tam.zeehocoui.navtiles.cellular", qos: .utility, attributes: .concurrent)
+
+    /// 强绑蜂窝网络（4G/5G）的直连 HTTPS/1.1 瓦片下载通道：
+    /// 当手机 Wi-Fi 连着无公网车机热点（192.168.9.x）且锁屏推流时，绕开无公网 Wi-Fi，稳定从蜂窝网络拉取高德 512px 街道瓦片！
+    private func fetchTileOverCellularNW(host: String, path: String, completion: @escaping (Data?) -> Void) {
+        let params = NWParameters.tls
+        params.requiredInterfaceType = .cellular
+        params.prohibitedInterfaceTypes = [.wifi]
+        guard let port = NWEndpoint.Port(rawValue: 443) else {
+            completion(nil)
+            return
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let stateLock = NSLock()
+        var done = false
+        var received = Data()
+
+        let finish: (Data?) -> Void = { result in
+            stateLock.lock()
+            if done {
+                stateLock.unlock()
+                return
+            }
+            done = true
+            stateLock.unlock()
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            completion(result)
+        }
+
+        func pumpReceive() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { chunk, _, isComplete, error in
+                if let chunk, !chunk.isEmpty {
+                    received.append(chunk)
+                    if received.count > 512 * 1024 {
+                        finish(nil)
+                        return
+                    }
+                }
+                if isComplete || error != nil {
+                    finish(Self.extractHttpImageBody(from: received))
+                    return
+                }
+                pumpReceive()
+            }
+        }
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let requestText = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)\r\nAccept: image/png,image/*,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(requestText.utf8), completion: .contentProcessed { sendErr in
+                    if sendErr != nil {
+                        finish(nil)
+                        return
+                    }
+                    pumpReceive()
+                })
+            case .failed, .cancelled:
+                finish(nil)
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: cellularQueue)
+        cellularQueue.asyncAfter(deadline: .now() + 7.0) {
+            finish(nil)
+        }
+    }
+
+    private static func extractHttpImageBody(from raw: Data) -> Data? {
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let sepRange = raw.range(of: separator) else { return nil }
+        let headerData = raw[raw.startIndex..<sepRange.lowerBound]
+        guard let headerText = String(data: headerData, encoding: .isoLatin1) else { return nil }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first, statusLine.contains(" 200") else { return nil }
+        let isChunked = lines.contains { $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked") }
+        let bodyRaw = Data(raw[sepRange.upperBound..<raw.endIndex])
+        let body = isChunked ? decodeHttpChunkedBody(bodyRaw) : bodyRaw
+        return body.count > 120 ? body : nil
+    }
+
+    private static func decodeHttpChunkedBody(_ raw: Data) -> Data {
+        var out = Data()
+        let crlf = Data([0x0D, 0x0A])
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            guard let lineEnd = raw.range(of: crlf, options: [], in: cursor..<raw.endIndex) else { break }
+            let sizeLine = String(data: raw[cursor..<lineEnd.lowerBound], encoding: .ascii)?
+                .split(separator: ";").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let chunkSize = Int(sizeLine, radix: 16) else { break }
+            if chunkSize == 0 { break }
+            let dataStart = lineEnd.upperBound
+            let dataEnd = raw.index(dataStart, offsetBy: chunkSize, limitedBy: raw.endIndex) ?? raw.endIndex
+            out.append(raw[dataStart..<dataEnd])
+            cursor = raw.index(dataEnd, offsetBy: 2, limitedBy: raw.endIndex) ?? raw.endIndex
+        }
+        return out
     }
 
     private func markFailed(_ key: TileKey) {
@@ -4004,7 +4209,7 @@ final class ZeehoCarPlayInstrumentBridge {
             (CastWire.portMedia, "media"),
             (CastWire.portData, "data"),
         ]
-        let params = ZeehoCastNetHelper.makeVehicleWifiTCPParameters()
+        let params = ZeehoCastNetHelper.makeListenerTCPParameters()
         for (port, name) in endpoints {
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)),
                   let listener = try? NWListener(using: params, on: nwPort) else {
@@ -4639,39 +4844,39 @@ final class ProjectionSettingsStore: ObservableObject {
             }
         }
 
-        /// 均严格保持极核仪表 1024:600 (1.71:1) 黄金纵横比，无拉伸零黑边
+        /// 均采用 iOS CarPlay 原生标准 16 像素对齐分辨率，杜绝非标准尺寸（如 712px）导致 iPhone 端拒绝拉起 CarPlay
         var pixelWidth: Int {
             switch self {
             case .compact: return 1024
-            case .standard: return 1216
-            case .spacious: return 1408
+            case .standard: return 1280
+            case .spacious: return 1440
             }
         }
 
         var pixelHeight: Int {
             switch self {
             case .compact: return 600
-            case .standard: return 712
-            case .spacious: return 824
+            case .standard: return 720
+            case .spacious: return 800
             }
         }
 
         var widthPhysicalMM: Int {
             switch self {
             case .compact: return 175
-            case .standard: return 230
-            case .spacious: return 275
+            case .standard: return 240
+            case .spacious: return 280
             }
         }
 
         var summary: String {
             switch self {
             case .compact:
-                return "1024×600 大图标模式，字号与点击目标最大，适合戴厚手套远距离盲操。"
+                return "1024×600 点对点大图标模式，字号与点击目标最大，适合戴厚手套远距离盲操。"
             case .standard:
-                return "1216×712 舒展布局（推荐）：保持 1.71:1 零黑边比例的同时把可用视野扩大 41%，图标间距舒适、地图更开阔。"
+                return "1280×720 苹果标准 720p 舒展布局（推荐）：图标间距舒适、地图视野宽阔，iOS 兼容性最佳。"
             case .spacious:
-                return "1408×824 高信息密度，同屏显示更多导航卡片与列表条目，视野最宽阔。"
+                return "1440×800 高信息密度宽屏，同屏显示更多导航卡片与列表条目，视野最宽阔。"
             }
         }
     }
@@ -4842,12 +5047,20 @@ final class ProjectionSettingsStore: ObservableObject {
 }
 
 enum ZeehoCastNetHelper {
-    /// 极核车机专属 Wi-Fi TCP 参数：禁用 Nagle 延迟 + 强绑 Wi-Fi 网卡 + 禁止蜂窝网络并发撕裂连接
+    /// 被动 TCP 监听参数：绝不加 requiredInterfaceType = .wifi（否则在无外网车机热点/切网瞬间 NWListener 会停留在 .waiting 导致投屏无法启动）
+    static func makeListenerTCPParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.allowLocalEndpointReuse = true
+        return params
+    }
+
+    /// 主动探测极核车机 10930 端口专用出站参数：禁用 Nagle 延迟 + 禁止走蜂窝网卡误发到公网
     static func makeVehicleWifiTCPParameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
-        params.requiredInterfaceType = .wifi
         params.prohibitedInterfaceTypes = [.cellular]
         params.allowLocalEndpointReuse = true
         return params
