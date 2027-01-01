@@ -394,6 +394,19 @@ private final class ReplayCastServer {
         return orientation
     }
 
+    /// 将 ReplayKit 的 RPVideoSampleOrientationKey 映射为 CoreImage 正向渲染方向：
+    /// ReplayKit 上报的 .left/.right 与 EXIF 旋转方向互为逆向，直接传 raw.oriented(orientation) 会导致横屏画面上下颠倒（反向 180°），
+    /// 对调 .left <-> .right 即可让左右横屏都在仪表与预览中 100% 正向显示，同时保持竖屏 .up 不变。
+    private static func displayOrientation(from sampleOrientation: CGImagePropertyOrientation) -> CGImagePropertyOrientation {
+        switch sampleOrientation {
+        case .left: return .right
+        case .right: return .left
+        case .leftMirrored: return .rightMirrored
+        case .rightMirrored: return .leftMirrored
+        default: return sampleOrientation
+        }
+    }
+
     private func encodeBuffer(_ image: CVPixelBuffer, orientation: CGImagePropertyOrientation, pts: CMTime, forceKeyFrame: Bool) {
         guard let encoder = self.encoder, let config = self.config else { return }
         // 硬件编码背压闸门（最多 2 帧在飞），杜绝 VideoToolbox 内部积压造成运动拖影
@@ -421,7 +434,8 @@ private final class ReplayCastServer {
         lastPreviewAt = now
         autoreleasepool {
             let rawImage = CIImage(cvPixelBuffer: image)
-            let ciImage = orientation == .up ? rawImage : rawImage.oriented(orientation)
+            let renderOrientation = Self.displayOrientation(from: orientation)
+            let ciImage = renderOrientation == .up ? rawImage : rawImage.oriented(renderOrientation)
             let extent = ciImage.extent
             guard extent.width > 0, extent.height > 0 else { return }
             let maxEdge: CGFloat = 320
@@ -490,7 +504,8 @@ private final class ReplayCastServer {
         }
         autoreleasepool {
             let raw = CIImage(cvPixelBuffer: source)
-            let oriented = orientation == .up ? raw : raw.oriented(orientation)
+            let renderOrientation = Self.displayOrientation(from: orientation)
+            let oriented = renderOrientation == .up ? raw : raw.oriented(renderOrientation)
             let srcExtent = oriented.extent
             let targetRect = CGRect(x: 0, y: 0, width: width, height: height)
             let scale = min(targetRect.width / max(1, srcExtent.width), targetRect.height / max(1, srcExtent.height))

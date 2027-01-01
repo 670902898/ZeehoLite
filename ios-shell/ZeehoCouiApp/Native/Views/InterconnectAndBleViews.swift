@@ -2559,6 +2559,26 @@ struct CarPlayAdvancedSettingsView: View {
                     }
                 }
             }
+
+            Divider()
+
+            Button {
+                AppleHaptics.medium()
+                _ = NativeCarPlayDelegate.shared.stop()
+                SameDeviceProbe.resetAccessoryIdentity()
+                appState.showToast("已重置 CarPlay 配件身份与恢复缓存，请重新点「开始投屏」")
+            } label: {
+                HStack {
+                    Label("重置 CarPlay 配件身份", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("解除卡死缓存")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.orange)
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))

@@ -4844,39 +4844,32 @@ final class ProjectionSettingsStore: ObservableObject {
             }
         }
 
-        /// 均采用 iOS CarPlay 原生标准 16 像素对齐分辨率，杜绝非标准尺寸（如 712px）导致 iPhone 端拒绝拉起 CarPlay
+        /// 严格保持极核仪表 1024×600 点对点原生分辨率（零拉伸、零缩放开销、100% 兼容 iOS CarPlay），
+        /// 通过 widthPhysicalMM 物理屏宽精准调控 CarPlay 图标大小与视野舒展度
         var pixelWidth: Int {
-            switch self {
-            case .compact: return 1024
-            case .standard: return 1280
-            case .spacious: return 1440
-            }
+            return 1024
         }
 
         var pixelHeight: Int {
-            switch self {
-            case .compact: return 600
-            case .standard: return 720
-            case .spacious: return 800
-            }
+            return 600
         }
 
         var widthPhysicalMM: Int {
             switch self {
-            case .compact: return 175
-            case .standard: return 240
-            case .spacious: return 280
+            case .compact: return 150
+            case .standard: return 250
+            case .spacious: return 300
             }
         }
 
         var summary: String {
             switch self {
             case .compact:
-                return "1024×600 点对点大图标模式，字号与点击目标最大，适合戴厚手套远距离盲操。"
+                return "1024×600 大图标模式（150 mm）：图标与字号最大，适合戴厚手套远距离盲操。"
             case .standard:
-                return "1280×720 苹果标准 720p 舒展布局（推荐）：图标间距舒适、地图视野宽阔，iOS 兼容性最佳。"
+                return "1024×600 舒展标准模式（250 mm · 推荐）：点对点零黑边直出仪表，图标间距舒适、地图视野更宽阔。"
             case .spacious:
-                return "1440×800 高信息密度宽屏，同屏显示更多导航卡片与列表条目，视野最宽阔。"
+                return "1024×600 宽阔高密度模式（300 mm）：同屏显示更多地图与卡片细节，视野最开阔。"
             }
         }
     }

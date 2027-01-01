@@ -95,9 +95,9 @@ final class CarPlaySessionController {
         let password = options["password"] ?? ((try? WiFiCredentials.password(for: ssid)) ?? "")
         let castToDashboard = options["castToDashboard"] != "false"
         dashboardCastEnabled = castToDashboard
-        let width = Int(options["width"] ?? "1280") ?? 1280
-        let height = Int(options["height"] ?? "720") ?? 720
-        let widthPhysicalMM = Int(options["widthPhysicalMM"] ?? "240") ?? 240
+        let width = Int(options["width"] ?? "1024") ?? 1024
+        let height = Int(options["height"] ?? "600") ?? 600
+        let widthPhysicalMM = Int(options["widthPhysicalMM"] ?? "250") ?? 250
         let dashWidth = Int(options["dashboardWidth"] ?? "1024") ?? 1024
         let dashHeight = Int(options["dashboardHeight"] ?? "600") ?? 600
         let cfgName = options["name"] ?? "Zeeho CarPlay"
@@ -176,6 +176,9 @@ final class CarPlaySessionController {
                 guard let self, self.isCurrent(run) else { return }
                 self.setPhase(.connected, message, generation: run)
             }
+        }
+        probe.onSelfProbe = { [weak self] done in
+            self?.probeLoopback(generation: run, completion: done)
         }
         probe.onFinished = { [weak self] message in self?.fail(message, generation: run) }
         self.probe = probe
@@ -305,6 +308,33 @@ final class CarPlaySessionController {
         return ReceiverConfiguration.wifiIPv4Address() ?? "127.0.0.1"
     }
 
+    /// 监听器自连自检：从本进程主动拨号 127.0.0.1:端口，迅速判断是本机 RTSP 监听异常还是 iOS 未拨号
+    private func probeLoopback(generation run: UUID, completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self, self.isCurrent(run), let port = self.listener?.port else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            let conn = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+            var settled = false
+            let settle: (Bool) -> Void = { ok in
+                guard !settled else { return }
+                settled = true
+                conn.cancel()
+                DispatchQueue.main.async { completion(ok) }
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: settle(true)
+                case .failed, .cancelled: settle(false)
+                default: break
+                }
+            }
+            conn.start(queue: self.queue)
+            self.queue.asyncAfter(deadline: .now() + 2.0) { settle(false) }
+        }
+    }
+
     private func startListener(configuration: ReceiverConfiguration, identity: AccessoryIdentity, generation: UUID, usesAutomaticPort: Bool = false, onReady: @escaping (UInt16) -> Void) {
         do {
             let tcp = NWProtocolTCP.Options()
@@ -344,6 +374,10 @@ final class CarPlaySessionController {
                     switch state {
                     case .ready:
                         self.setPhase(.connected, "CarPlay 控制连接已建立", generation: generation)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.isCurrent(generation) else { return }
+                            self.probe?.didConnectControl()
+                        }
                         self.receive(connection, id: id, session: session, configuration: configuration, identity: identity, generation: generation)
                     case .failed(let error):
                         self.log("CarPlay 控制连接错误：\(error.localizedDescription)")

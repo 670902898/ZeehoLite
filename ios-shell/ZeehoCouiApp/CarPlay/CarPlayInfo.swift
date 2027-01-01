@@ -14,8 +14,9 @@ enum CarPlayInfo {
     /// Touch slots declared in the descriptor. CarPlay Maps uses two for pinch and rotate.
     static let touchContacts = 2
     private static let displayFeatureKnobs = 0x02
-    private static let displayFeatureHighFidelityTouch = 0x08
-    static let defaultWidthPhysicalMM = 200
+    /// 0x18 = High Fidelity Touch，0x02 = Knobs（与实车稳定 CarPlay 能力表严格一致）
+    private static let displayFeatureTouchAndKnobs = 0x1A
+    static let defaultWidthPhysicalMM = 250
 
     static func features(audio: Bool) -> UInt64 {
         // Keep the authentication capability advertised for both audio routes.
@@ -35,17 +36,20 @@ enum CarPlayInfo {
         var view = area; var safe = area; safe["drawUIOutsideSafeArea"] = true; view["safeArea"] = safe
         let widthPhysical = config.widthPhysicalMM
         let heightPhysical = max(1, Int((Double(widthPhysical) * Double(config.height) / Double(config.width)).rounded()))
-        let display: [String: Any] = ["uuid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
+        let mainInitialStream: [String: Any] = ["originXPixels": 0, "originYPixels": 0, "zIndex": 0, "uuid": displayID]
+        let display: [String: Any] = ["uuid": displayID, "uid": displayID, "type": 110, "maxFPS": sanitizedFPS(config.maxFPS),
             "widthPixels": config.width, "heightPixels": config.height,
             "widthPhysical": widthPhysical, "heightPhysical": heightPhysical,
-            "features": displayFeatureHighFidelityTouch | displayFeatureKnobs, "primaryInputDevice": 1,
+            "features": displayFeatureTouchAndKnobs, "primaryInputDevice": 1,
             // 0 = automatic; the live day/night state follows with setNightMode.
             "uiAppearanceMode": 0, "uiAppearanceSetting": 0, "mapAppearanceMode": 0, "mapAppearanceSetting": 0,
+            "initialVideoStreams": [mainInitialStream],
             "viewAreas": [view], "initialViewArea": 0]
         let resource: [String: Any] = ["resourceID": 1, "transferType": 1, "transferPriority": 100,
             "takeConstraint": 100, "borrowConstraint": 100, "unborrowConstraint": 100]
         var resources = [resource]
-        if config.audioEnabled { var audio = resource; audio["resourceID"] = 2; resources.append(audio) }
+        // 音频资源声明保持常驻：部分 iOS 版本若缺失 resourceID=2 会停留在控制通道而不发起视频流 SETUP
+        var audioResource = resource; audioResource["resourceID"] = 2; resources.append(audioResource)
         let modes: [String: Any] = ["resources": resources, "appStates": [
             ["appStateID": 2, "state": false], ["appStateID": 1, "speechMode": -1], ["appStateID": 3, "state": false]]]
         let hidDevices = [
@@ -57,7 +61,7 @@ enum CarPlayInfo {
         var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: config.audioEnabled)), "statusFlags": 4,
             "model": "ZeehoCarPlay1,1", "manufacturer": "Zeeho", "deviceID": config.deviceID,
             "bluetoothIDs": [config.deviceID], "name": config.name, "rightHandDrive": config.rightHandDrive,
-            "keepAliveLowPower": false, "keepAliveSendStatsAsBody": false, "modes": modes,
+            "keepAliveLowPower": true, "keepAliveSendStatsAsBody": false, "modes": modes,
             "extendedFeatures": ["vocoderInfo", "enhancedRequestCarUI"],
             "displays": [display], "hidDevices": hidDevices]
         if config.externalMapEnabled {
