@@ -22,15 +22,23 @@ final class CarPlayDecodedFrameHub {
     private var parameters: VideoParameterSets?
     private var format: CMVideoFormatDescription?
     private var decoder: VTDecompressionSession?
+    private var usingSoftwareDecoder = false
     private var awaitingKeyframe = false
     private var reportedFirstFrame = false
     private var lastKeyframeRequestAt: CFTimeInterval = 0
 
     var onFirstFrameReady: (() -> Void)?
+    private var decodedFrameSink: ((CVPixelBuffer) -> Void)?
     var onKeyframeNeeded: ((String) -> Void)?
     var onLog: ((String) -> Void)?
 
     private init() {}
+
+    func setDecodedFrameSink(_ sink: ((CVPixelBuffer) -> Void)?) {
+        stateLock.lock()
+        decodedFrameSink = sink
+        stateLock.unlock()
+    }
 
     func latestFrameSnapshot() -> (buffer: CVPixelBuffer, seq: UInt64, size: CGSize)? {
         stateLock.lock()
@@ -57,6 +65,7 @@ final class CarPlayDecodedFrameHub {
             self.invalidateDecoderLocked()
             self.parameters = nil
             self.format = nil
+            self.usingSoftwareDecoder = false
             self.awaitingKeyframe = false
             self.reportedFirstFrame = false
             self.lastKeyframeRequestAt = 0
@@ -72,6 +81,7 @@ final class CarPlayDecodedFrameHub {
 
     private func invalidateDecoderLocked() {
         if let dec = decoder {
+            _ = VTDecompressionSessionWaitForAsynchronousFrames(dec)
             VTDecompressionSessionInvalidate(dec)
             decoder = nil
         }
@@ -118,28 +128,43 @@ final class CarPlayDecodedFrameHub {
         return desc
     }
 
-    private func recreateDecoderLocked(format: CMVideoFormatDescription) -> Bool {
+    private func recreateDecoderLocked(format: CMVideoFormatDescription, preferSoftware: Bool = false) -> Bool {
         invalidateDecoderLocked()
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
             kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferMetalCompatibilityKey: true,
         ]
         var callback = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: carPlayHubDecodeOutput,
             decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
-        var session: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            formatDescription: format,
-            decoderSpecification: nil,
-            imageBufferAttributes: attrs as CFDictionary,
-            outputCallback: &callback,
-            decompressionSessionOut: &session
-        )
+        func createSession(software: Bool) -> (OSStatus, VTDecompressionSession?) {
+            var spec: CFDictionary?
+            if software, #available(iOS 17.0, *) {
+                spec = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: false] as CFDictionary
+            }
+            var session: VTDecompressionSession?
+            let status = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: format,
+                decoderSpecification: spec,
+                imageBufferAttributes: attrs as CFDictionary,
+                outputCallback: &callback,
+                decompressionSessionOut: &session
+            )
+            return (status, session)
+        }
+        var (status, session) = createSession(software: preferSoftware)
+        var actualSoftware = preferSoftware
+        if (status != noErr || session == nil) && !preferSoftware {
+            (status, session) = createSession(software: true)
+            actualSoftware = true
+        }
         guard status == noErr, let session else { return false }
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         decoder = session
+        usingSoftwareDecoder = actualSoftware
         return true
     }
 
@@ -177,7 +202,7 @@ final class CarPlayDecodedFrameHub {
                     latestSize = CGSize(width: Int(dims.width), height: Int(dims.height))
                     stateLock.unlock()
                 }
-                if !recreateDecoderLocked(format: newFmt) {
+                if !recreateDecoderLocked(format: newFmt, preferSoftware: false) {
                     awaitingKeyframe = true
                     requestKeyframeThrottledLocked(reason: "预览解码器初始化重试")
                     return
@@ -189,7 +214,7 @@ final class CarPlayDecodedFrameHub {
                     requestKeyframeThrottledLocked(reason: "预览解码器恢复等待关键帧")
                     return
                 }
-                guard recreateDecoderLocked(format: newFmt) else {
+                guard recreateDecoderLocked(format: newFmt, preferSoftware: usingSoftwareDecoder) else {
                     awaitingKeyframe = true
                     requestKeyframeThrottledLocked(reason: "预览解码器重建重试")
                     return
@@ -251,13 +276,21 @@ final class CarPlayDecodedFrameHub {
         let decStatus = VTDecompressionSessionDecodeFrame(
             decoder,
             sampleBuffer: sample,
-            flags: [],
+            flags: [._EnableAsynchronousDecompression, ._1xRealTimePlayback],
             frameRefcon: nil,
             infoFlagsOut: &flagsOut
         )
-        if decStatus != noErr {
+        if decStatus == noErr {
+            _ = VTDecompressionSessionWaitForAsynchronousFrames(decoder)
+        } else {
+            let preferSoftNext = !usingSoftwareDecoder && (decStatus == kVTInvalidSessionErr || decStatus == -8969)
             invalidateDecoderLocked()
+            usingSoftwareDecoder = preferSoftNext
             awaitingKeyframe = true
+            let logCb = onLog
+            DispatchQueue.main.async {
+                logCb?("CarPlay 解码会话恢复（\(decStatus)\(preferSoftNext ? "，已切换软件解码保活" : "")）")
+            }
             requestKeyframeThrottledLocked(reason: "预览解码恢复（\(decStatus)）")
         }
     }
@@ -271,12 +304,17 @@ final class CarPlayDecodedFrameHub {
         if w > 1 && h > 1 {
             latestSize = CGSize(width: w, height: h)
         }
+        let frameSink = decodedFrameSink
         stateLock.unlock()
+
+        frameSink?(imageBuffer)
 
         if !reportedFirstFrame {
             reportedFirstFrame = true
             let cb = onFirstFrameReady
+            let logCb = onLog
             DispatchQueue.main.async {
+                logCb?("手机端 CarPlay 首帧解码就绪（\(w)×\(h)）")
                 cb?()
             }
         }
@@ -298,6 +336,7 @@ final class CarPlayPixelPreviewView: UIView {
     private var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     private var displayLink: CADisplayLink?
     private var linkProxy: LinkProxy?
+    private var activeObserver: NSObjectProtocol?
     private var lastRenderedSeq: UInt64 = 0
     private var videoSize = CGSize(width: 1024, height: 600)
 
@@ -325,6 +364,9 @@ final class CarPlayPixelPreviewView: UIView {
     }
 
     deinit {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
         stopDisplayLink()
     }
 
@@ -338,6 +380,18 @@ final class CarPlayPixelPreviewView: UIView {
         displayLayer.backgroundColor = UIColor.black.cgColor
         displayLayer.isOpaque = true
         addGestureRecognizer(touchOwnershipGestureRecognizer)
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.window != nil else { return }
+            self.lastRenderedSeq = 0
+            if self.displayLayer.status == .failed || self.displayLayer.requiresFlushToResumeDecoding {
+                self.displayLayer.flush()
+            }
+            self.renderLatestIfNeeded(force: true)
+        }
     }
 
     @objc private func holdTouchOwnership(_ gesture: UILongPressGestureRecognizer) {
@@ -398,7 +452,12 @@ final class CarPlayPixelPreviewView: UIView {
 
     fileprivate func tick() {
         guard window != nil, !isHidden, !bounds.isEmpty else { return }
-        renderLatestIfNeeded(force: false)
+        let needsRecovery = displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding
+        if needsRecovery {
+            displayLayer.flush()
+            lastRenderedSeq = 0
+        }
+        renderLatestIfNeeded(force: needsRecovery)
     }
 
     private func renderLatestIfNeeded(force: Bool) {
@@ -417,9 +476,12 @@ final class CarPlayPixelPreviewView: UIView {
             formatDescriptionOut: &fmt
         ) == noErr, let fmt else { return }
 
+        // 使用 .zero 并在 SampleAttachmentsArray[0]（样本级附件字典，而非 buffer 级 CMSetAttachment）
+        // 写入 kCMSampleAttachmentKey_DisplayImmediately = true，彻底根治 AVSampleBufferDisplayLayer
+        // 因 HostTime 远超默认 0s 时间基准而把帧排到数天后导致的手机端纯黑屏！
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: .zero,
             decodeTimeStamp: .invalid
         )
         var sample: CMSampleBuffer?
@@ -431,12 +493,10 @@ final class CarPlayPixelPreviewView: UIView {
             sampleBufferOut: &sample
         ) == noErr, let sample else { return }
 
-        CMSetAttachment(
-            sample,
-            key: kCMSampleAttachmentKey_DisplayImmediately as CFString,
-            value: kCFBooleanTrue,
-            attachmentMode: kCMAttachmentMode_ShouldPropagate
-        )
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary],
+           let first = attachments.first {
+            first[kCMSampleAttachmentKey_DisplayImmediately as String] = true
+        }
 
         if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()

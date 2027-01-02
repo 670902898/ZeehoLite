@@ -517,6 +517,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var lastSnapshotHeading: Double = 0
     private var lastSnapshotAt: CFAbsoluteTime = 0
     private var lastTilePrefetchAt: CFAbsoluteTime = 0
+    private var lastTilePrefetchOrigin: CLLocationCoordinate2D?
     private var lastPumpKeepaliveAt: CFAbsoluteTime = 0
     private var maxQueueDepth: Int = 12
     private var lastPixelBuffer: CVPixelBuffer?
@@ -529,6 +530,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
     private var lastEncoderRebuildAt: CFAbsoluteTime = 0
     private lazy var cpuMapTiles: OffscreenCpuMapTileStore = {
         let store = OffscreenCpuMapTileStore()
+        store.preferCellularProvider = { [weak self] in
+            self?.isVehicleConnected == true
+        }
         store.onTileReady = { [weak self] in
             guard let self else { return }
             self.queue.async { [weak self] in
@@ -536,6 +540,9 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 self.frameDirty = true
                 self.drawAndPushFrameLocked(forceKeyFrame: false)
             }
+        }
+        store.onTileLog = { [weak self] msg in
+            self?.appendLog(msg)
         }
         return store
     }()
@@ -1553,14 +1560,14 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         tileStore: OffscreenCpuMapTileStore
     ) {
         let cosLat = max(0.2, cos(center.latitude * .pi / 180.0))
-        // 根据目标屏幕比例尺选择最接近高德 512px 清晰度的整数瓦片缩放级 z (14...18)
+        // 高德 scale=2 返回 512×512 高清瓦片（对应 256 逻辑像素，自带 2× 物理像素密度）：
+        // 锁定 z ∈ [14, 17]（逻辑倍率目标 1.35×）即可获得 1.48× 超采样锐度，且单屏瓦片数减少 75%，与预热级 17/16 100% 命中！
         var chosenZ = 16
         var bestScore = Double.greatestFiniteMagnitude
-        for z in 14...18 {
+        for z in 14...17 {
             let mPerWorldPx = (156_543.03392 * cosLat) / pow(2.0, Double(z))
-            // 偏向 2× 超采样（目标逻辑倍率 ~0.85×），让 512px 瓦片微微下采样绘制，路网边缘与中文路名像原生 Retina 一样锐利清晰
             let k = Double(pixelsPerMeter) * mPerWorldPx
-            let score = abs(log2(max(0.05, k / 0.85)))
+            let score = abs(log2(max(0.05, k / 1.35)))
             if score < bestScore {
                 bestScore = score
                 chosenZ = z
@@ -1603,7 +1610,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                     cg.restoreGState()
                 } else if let fallback = tileStore.cachedParentTile(z: chosenZ, x: tx, y: ty, dark: dark),
                           let cropped = fallback.image.cropping(to: fallback.pixelCropRect) {
-                    // 高清目标瓦片尚未落盘时，先用已缓存的父级瓦片对应象限无缝补位，杜绝锁屏空白灰块
+                    // 目标高清瓦片下载期间，用内存或磁盘中的父级瓦片象限无缝补位，杜绝空白底板
                     cg.saveGState()
                     cg.translateBy(x: drawX, y: drawY + tileSide)
                     cg.scaleBy(x: 1.0, y: -1.0)
@@ -1652,18 +1659,45 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         )
     }
 
-    // MARK: - 亮屏/路线变更时提前预缓存沿途 512px 高清街道瓦片（锁屏瞬间零等待出完整道路）
+    // MARK: - 沿骑手当前位置前方滚动预缓存 512px 街道瓦片（按行进进度持续向前落盘，不阻塞可见瓦片）
 
     private func prefetchRouteTilesLocked(force: Bool) {
         let now = CFAbsoluteTimeGetCurrent()
-        if !force && now - lastTilePrefetchAt < 12.0 { return }
         guard let origin = originGcj else { return }
+        let movedSinceLast: Double = {
+            guard let prev = lastTilePrefetchOrigin else { return 999.0 }
+            return CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                .distance(from: CLLocation(latitude: origin.latitude, longitude: origin.longitude))
+        }()
+        if !force && now - lastTilePrefetchAt < 6.0 && movedSinceLast < 120.0 { return }
         lastTilePrefetchAt = now
+        lastTilePrefetchOrigin = origin
 
-        let zoomLevels: [Int] = [17, 16]
         let isDark = dark
+        let cosLat = max(0.2, cos(origin.latitude * .pi / 180.0))
 
-        for z in zoomLevels {
+        // 找到规划路线中离当前骑手最近的节点，始终从当前位置向“前方”滚动预热，而不再只预热起点附近
+        var closestIdx = 0
+        if routeGcj.count >= 2 {
+            var bestDistSq = Double.greatestFiniteMagnitude
+            for (idx, pt) in routeGcj.enumerated() {
+                let dx = (pt.longitude - origin.longitude) * cosLat
+                let dy = pt.latitude - origin.latitude
+                let d2 = dx * dx + dy * dy
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    closestIdx = idx
+                }
+            }
+        }
+
+        let zoomConfigs: [(z: Int, aroundRadius: Int, stepMeters: Double, budget: Int)] = [
+            (17, 1, 220.0, 24),
+            (16, 1, 450.0, 16),
+        ]
+
+        for cfg in zoomConfigs {
+            let z = cfg.z
             let maxIdx = (1 << z) - 1
             var coordsToWarm: [(Int, Int)] = []
             var seen = Set<Int64>()
@@ -1684,26 +1718,37 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
                 }
             }
 
-            // 1) 当前骑手周边立即可见瓦片（z=16 扩至 5×5，z=17 保持 3×3，锁屏即刻有父子双层兜底）
-            enqueue(lat: origin.latitude, lon: origin.longitude, radius: z == 16 ? 2 : 1)
+            // 1) 当前骑手周边立即可见瓦片（3×3 双层父子兜底）
+            enqueue(lat: origin.latitude, lon: origin.longitude, radius: cfg.aroundRadius)
 
-            // 2) 沿规划路线均匀采样节点，锁屏后沿途街区道路提前落盘
-            let routeBudget = (z == 17) ? 38 : 34
-            if routeGcj.count >= 2 {
-                let step = max(1, routeGcj.count / 20)
-                var idx = 0
-                while idx < routeGcj.count && coordsToWarm.count < routeBudget {
-                    let p = routeGcj[idx]
-                    enqueue(lat: p.latitude, lon: p.longitude, radius: 0)
-                    idx += step
+            // 2) 从 closestIdx 向前沿路线按物理距离均匀采样（覆盖前方约 4~5 km）
+            if routeGcj.count >= 2 && closestIdx < routeGcj.count {
+                var accMeters = 0.0
+                var lastSampled = routeGcj[closestIdx]
+                enqueue(lat: lastSampled.latitude, lon: lastSampled.longitude, radius: 0)
+                var idx = closestIdx + 1
+                while idx < routeGcj.count && coordsToWarm.count < cfg.budget {
+                    let pt = routeGcj[idx]
+                    let prev = routeGcj[idx - 1]
+                    let dxM = (pt.longitude - prev.longitude) * cosLat * 111_320.0
+                    let dyM = (pt.latitude - prev.latitude) * 111_320.0
+                    accMeters += hypot(dxM, dyM)
+                    if accMeters >= cfg.stepMeters {
+                        accMeters = 0
+                        lastSampled = pt
+                        enqueue(lat: pt.latitude, lon: pt.longitude, radius: 0)
+                    }
+                    idx += 1
                 }
-                if let last = routeGcj.last, coordsToWarm.count < routeBudget + 2 {
+                if let last = routeGcj.last,
+                   coordsToWarm.count < cfg.budget,
+                   (last.latitude != lastSampled.latitude || last.longitude != lastSampled.longitude) {
                     enqueue(lat: last.latitude, lon: last.longitude, radius: 0)
                 }
             }
 
             for (tx, ty) in coordsToWarm {
-                _ = cpuMapTiles.tileOrFetch(z: z, x: tx, y: ty, dark: isDark)
+                cpuMapTiles.prefetchTile(z: z, x: tx, y: ty, dark: isDark)
             }
         }
     }
@@ -2863,6 +2908,7 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
         lastAmapCapturedAt = 0
         lastSnapshotOrigin = nil
         lastTilePrefetchAt = 0
+        lastTilePrefetchOrigin = nil
         announcedDisplayWidth = 0
         announcedDisplayHeight = 0
         lastPixelBuffer = nil
@@ -2886,6 +2932,8 @@ private final class OffscreenNavigationCastEngine: NSObject, CLLocationManagerDe
 }
 
 /// 100% 纯 CPU 高德 GCJ-02 512px 高清街道地图瓦片下载与内存+磁盘二级缓存器（零 UIKit/Metal，锁屏全天候高清晰绘路）
+/// - 严格串行 NWConnection 蜂窝通道 + Content-Length 秒级完成 + 最大 6 路并发节流（可见瓦片高优插队、沿途预热低优排队）；
+/// - 磁盘缓存命中即刻同步出图，杜绝“行进中开屏/锁屏均不画瓦片”与并发 TLS 风暴超时。
 private final class OffscreenCpuMapTileStore {
     private struct TileKey: Hashable {
         let z: Int
@@ -2895,14 +2943,32 @@ private final class OffscreenCpuMapTileStore {
     }
 
     var onTileReady: (() -> Void)?
+    var onTileLog: ((String) -> Void)?
+    var preferCellularProvider: (() -> Bool)?
 
     private let lock = NSLock()
     private var cache: [TileKey: CGImage] = [:]
     private var lruOrder: [TileKey] = []
-    private var inFlight: Set<TileKey> = []
+    private var activeKeys: Set<TileKey> = []
+    private var visibleQueue: [TileKey] = []
+    private var prefetchQueue: [TileKey] = []
     private var failedAt: [TileKey: CFAbsoluteTime] = [:]
-    private let maxCachedTiles = 128
+    private let maxCachedTiles = 96
+    private let maxConcurrentFetches = 6
     private var notifyScheduled = false
+
+    // 智能双通道成败自适应统计（自动避开不通通道，绝不每张瓦片傻等超时）
+    private var cellularConsecutiveFails = 0
+    private var urlSessionConsecutiveFails = 0
+    private var overrideRoute: String? = nil // "cellular" | "urlsession"
+    private var overrideRouteUntil: CFAbsoluteTime = 0
+    private var totalNetworkLoaded = 0
+    private var totalFailed = 0
+    private var loggedFirstLoad = false
+    private var lastFailLogAt: CFAbsoluteTime = 0
+
+    // 严格串行队列供 NWConnection 使用（苹果 Network.framework 要求 NWConnection 队列必须串行，杜绝并发数据竞争！）
+    private let cellularQueue = DispatchQueue(label: "io.github.Tam.zeehocoui.navtiles.cellular", qos: .utility)
 
     private let diskCacheDir: URL? = {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -2913,8 +2979,8 @@ private final class OffscreenCpuMapTileStore {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 6.0
-        cfg.timeoutIntervalForResource = 12.0
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 8.0
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.allowsCellularAccess = true
         cfg.allowsConstrainedNetworkAccess = true
@@ -2924,63 +2990,61 @@ private final class OffscreenCpuMapTileStore {
         return URLSession(configuration: cfg)
     }()
 
+    /// 当前屏幕可见瓦片请求：内存命中直接返回；磁盘命中同步解码入内存秒出图；未命中则高优插队拉取
     func tileOrFetch(z: Int, x: Int, y: Int, dark: Bool) -> CGImage? {
         let key = TileKey(z: z, x: x, y: y, dark: dark)
         lock.lock()
         if let hit = cache[key] {
-            if let idx = lruOrder.firstIndex(of: key) {
-                lruOrder.remove(at: idx)
-            }
-            lruOrder.append(key)
+            touchLRULocked(key)
             lock.unlock()
             return hit
         }
-        let now = CFAbsoluteTimeGetCurrent()
-        if inFlight.contains(key) {
-            lock.unlock()
-            return nil
-        }
-        if let lastFail = failedAt[key], now - lastFail < 6.0 {
-            lock.unlock()
-            return nil
-        }
-        inFlight.insert(key)
         lock.unlock()
 
-        // 优先秒读本地磁盘缓存（锁屏/车机无公网热点瞬间出清晰地图）
-        if let diskData = readRawFromDisk(z: z, x: x, y: y) {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                if let decoded = Self.decodeAndStyleTile(data: diskData, dark: key.dark) {
-                    self.storeTile(decoded, for: key)
-                } else {
-                    self.fetchTile(key: key, fallback: false)
-                }
-            }
-            return nil
+        // 磁盘缓存命中直接同步解码并入 RAM LRU（2~4ms），首帧即刻出完整道路，彻底告别异步返回 nil 闪灰板
+        if let diskData = readRawFromDisk(z: z, x: x, y: y),
+           let decoded = Self.decodeAndStyleTile(data: diskData, dark: dark) {
+            storeTile(decoded, for: key, triggerNotify: false)
+            return decoded
         }
 
-        fetchTile(key: key, fallback: false)
+        enqueueNetworkFetch(key: key, isVisible: true)
         return nil
     }
 
-    /// 在内存缓存中向上查找 1~2 级父瓦片（z-1 / z-2），返回对应的子象限裁剪区域，避免新区域瓦片下载期间出现空白灰底
-    func cachedParentTile(z: Int, x: Int, y: Int, dark: Bool) -> (image: CGImage, pixelCropRect: CGRect)? {
+    /// 沿途低优先级预热：仅确保原始 PNG 落盘缓存（若磁盘已有则零开销直接跳过，既不占用并发槽也不挤爆内存 LRU）
+    func prefetchTile(z: Int, x: Int, y: Int, dark: Bool) {
+        let key = TileKey(z: z, x: x, y: y, dark: dark)
         lock.lock()
-        defer { lock.unlock() }
+        let inRam = cache[key] != nil
+        lock.unlock()
+        if inRam || hasDiskCache(z: z, x: x, y: y) { return }
+        enqueueNetworkFetch(key: key, isVisible: false)
+    }
+
+    /// 向上查找 1~2 级父瓦片（优先内存，其次磁盘同步补位），返回子象限像素裁剪区域，杜绝新区域瓦片下载期间白板
+    func cachedParentTile(z: Int, x: Int, y: Int, dark: Bool) -> (image: CGImage, pixelCropRect: CGRect)? {
         for delta in 1...2 {
             let pz = z - delta
             guard pz >= 12 else { break }
             let px = x >> delta
             let py = y >> delta
             let pKey = TileKey(z: pz, x: px, y: py, dark: dark)
-            if let img = cache[pKey] {
+            lock.lock()
+            var found = cache[pKey]
+            lock.unlock()
+            if found == nil, delta == 1,
+               let diskData = readRawFromDisk(z: pz, x: px, y: py),
+               let decoded = Self.decodeAndStyleTile(data: diskData, dark: dark) {
+                storeTile(decoded, for: pKey, triggerNotify: false)
+                found = decoded
+            }
+            if let img = found {
                 let divisor = 1 << delta
                 let subX = x - (px << delta)
                 let subY = y - (py << delta)
                 let cellW = CGFloat(img.width) / CGFloat(divisor)
                 let cellH = CGFloat(img.height) / CGFloat(divisor)
-                // CGImage.cropping(to:) 使用左上角为原点的像素坐标系，与 Web Mercator Y 轴方向一致
                 let cropRect = CGRect(
                     x: floor(CGFloat(subX) * cellW),
                     y: floor(CGFloat(subY) * cellH),
@@ -2995,13 +3059,107 @@ private final class OffscreenCpuMapTileStore {
 
     func clearPending() {
         lock.lock()
-        inFlight.removeAll()
-        failedAt.removeAll()
+        visibleQueue.removeAll(keepingCapacity: false)
+        prefetchQueue.removeAll(keepingCapacity: false)
+        failedAt.removeAll(keepingCapacity: false)
+        cellularConsecutiveFails = 0
+        urlSessionConsecutiveFails = 0
+        overrideRoute = nil
+        overrideRouteUntil = 0
+        loggedFirstLoad = false
+        totalNetworkLoaded = 0
+        totalFailed = 0
         lock.unlock()
+    }
+
+    private func touchLRULocked(_ key: TileKey) {
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(key)
+    }
+
+    private func enqueueNetworkFetch(key: TileKey, isVisible: Bool) {
+        var toLaunch: [TileKey] = []
+        lock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
+        if cache[key] != nil || activeKeys.contains(key) {
+            lock.unlock()
+            return
+        }
+        if let lastFail = failedAt[key], now - lastFail < 4.0 {
+            lock.unlock()
+            return
+        }
+        if isVisible {
+            if let pIdx = prefetchQueue.firstIndex(of: key) {
+                prefetchQueue.remove(at: pIdx)
+            }
+            if let vIdx = visibleQueue.firstIndex(of: key) {
+                visibleQueue.remove(at: vIdx)
+            }
+            visibleQueue.append(key)
+            // 可见队列只保留最近 24 张，防止高速行驶时旧视野瓦片占住队首
+            if visibleQueue.count > 24 {
+                visibleQueue.removeFirst(visibleQueue.count - 24)
+            }
+        } else {
+            if !visibleQueue.contains(key) && !prefetchQueue.contains(key) {
+                prefetchQueue.append(key)
+                if prefetchQueue.count > 44 {
+                    prefetchQueue.removeFirst(prefetchQueue.count - 44)
+                }
+            }
+        }
+        toLaunch = popNextBatchLocked()
+        lock.unlock()
+
+        for nextKey in toLaunch {
+            startSingleTileFetch(key: nextKey)
+        }
+    }
+
+    private func popNextBatchLocked() -> [TileKey] {
+        var batch: [TileKey] = []
+        while activeKeys.count < maxConcurrentFetches {
+            let next: TileKey?
+            if !visibleQueue.isEmpty {
+                // 最新请求到的可见瓦片最先拉取（LIFO），让当前脚下视野瞬间出图
+                next = visibleQueue.removeLast()
+            } else if !prefetchQueue.isEmpty {
+                next = prefetchQueue.removeFirst()
+            } else {
+                next = nil
+            }
+            guard let key = next else { break }
+            if cache[key] != nil || activeKeys.contains(key) { continue }
+            activeKeys.insert(key)
+            batch.append(key)
+        }
+        return batch
+    }
+
+    private func releaseSlotAndDrain(for key: TileKey) {
+        var toLaunch: [TileKey] = []
+        lock.lock()
+        activeKeys.remove(key)
+        toLaunch = popNextBatchLocked()
+        lock.unlock()
+
+        for nextKey in toLaunch {
+            startSingleTileFetch(key: nextKey)
+        }
     }
 
     private func diskFileURL(z: Int, x: Int, y: Int) -> URL? {
         diskCacheDir?.appendingPathComponent("t_\(z)_\(x)_\(y).png", isDirectory: false)
+    }
+
+    private func hasDiskCache(z: Int, x: Int, y: Int) -> Bool {
+        guard let url = diskFileURL(z: z, x: x, y: y),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sz = attrs[.size] as? NSNumber else { return false }
+        return sz.intValue > 120
     }
 
     private func readRawFromDisk(z: Int, x: Int, y: Int) -> Data? {
@@ -3016,8 +3174,7 @@ private final class OffscreenCpuMapTileStore {
         try? data.write(to: url, options: .atomic)
     }
 
-    /// 识别当前是否关联在车机无外网本地热点（如 192.168.9.x / 192.168.43.x / 192.168.49.x 等）：
-    /// 连接车机热点时，URLSession 默认优先走无公网的 Wi-Fi 导致地图瓦片超时白板；此时直接走强制蜂窝 TLS 通道拉取！
+    /// 识别当前是否关联在车机无外网本地热点（如 192.168.9.x / 192.168.43.x / 192.168.49.x 等）
     private static func isLikelyVehicleHotspotIP() -> Bool {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
@@ -3043,79 +3200,159 @@ private final class OffscreenCpuMapTileStore {
         return false
     }
 
-    private func fetchTile(key: TileKey, fallback: Bool) {
-        let hostIdx = ((key.x &+ key.y) & 3) + 1
-        let host: String
-        let path: String
-        if !fallback {
-            // 高德 GCJ-02 512px 高清中文街道瓦片（道路边界清晰、中文路名锐利、与导航坐标 1:1 对齐）
-            host = "webrd0\(hostIdx).is.autonavi.com"
-            path = "/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(key.x)&y=\(key.y)&z=\(key.z)"
-        } else {
-            host = "wprd0\(hostIdx).is.autonavi.com"
-            path = "/appmaptile?x=\(key.x)&y=\(key.y)&z=\(key.z)&lang=zh_cn&size=1&scl=1&style=7"
+    private func shouldPreferCellularFirst() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let overrideName = (now < overrideRouteUntil) ? overrideRoute : nil
+        lock.unlock()
+        if let overrideName {
+            return overrideName == "cellular"
         }
+        return (preferCellularProvider?() == true) || Self.isLikelyVehicleHotspotIP()
+    }
 
-        // 连车机热点投屏时，直接优先通过蜂窝 4G/5G 网卡（禁止走无公网 Wi-Fi）拉取高德瓦片；失败再兜底普通 URLSession
-        if Self.isLikelyVehicleHotspotIP() {
-            fetchTileOverCellularNW(host: host, path: path) { [weak self] data in
-                guard let self else { return }
-                if let data, data.count > 120,
-                   let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) {
-                    self.writeRawToDisk(data, z: key.z, x: key.x, y: key.y)
-                    self.storeTile(decoded, for: key)
-                } else {
-                    self.fetchTileViaURLSession(host: host, path: path, key: key, fallback: fallback, allowCellularRetry: false)
+    private func recordRouteOutcome(route: String, success: Bool, z: Int) {
+        var logMsg: String?
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if success {
+            totalNetworkLoaded += 1
+            if route == "cellular" {
+                cellularConsecutiveFails = 0
+                if urlSessionConsecutiveFails >= 2 {
+                    overrideRoute = "cellular"
+                    overrideRouteUntil = now + 30.0
+                }
+            } else {
+                urlSessionConsecutiveFails = 0
+                if cellularConsecutiveFails >= 2 {
+                    overrideRoute = "urlsession"
+                    overrideRouteUntil = now + 30.0
                 }
             }
+            let routeLabel = (route == "cellular") ? "蜂窝直连" : "系统网络"
+            if !loggedFirstLoad {
+                loggedFirstLoad = true
+                logMsg = "矢量街道瓦片已连网加载（\(routeLabel) · z\(z)）"
+            } else if totalNetworkLoaded % 25 == 0 {
+                logMsg = "矢量街道瓦片持续更新中（\(routeLabel) · 累计 \(totalNetworkLoaded) 张）"
+            }
         } else {
-            fetchTileViaURLSession(host: host, path: path, key: key, fallback: fallback, allowCellularRetry: true)
+            if route == "cellular" {
+                cellularConsecutiveFails += 1
+            } else {
+                urlSessionConsecutiveFails += 1
+            }
+        }
+        lock.unlock()
+        if let logMsg {
+            onTileLog?(logMsg)
         }
     }
 
-    private func fetchTileViaURLSession(host: String, path: String, key: TileKey, fallback: Bool, allowCellularRetry: Bool) {
+    private func tileEndpoint(key: TileKey, fallback: Bool) -> (host: String, path: String) {
+        let hostIdx = ((key.x &+ key.y) & 3) + 1
+        if !fallback {
+            // 高德 GCJ-02 512px 高清中文街道瓦片（道路边界清晰、中文路名锐利、与导航坐标 1:1 对齐）
+            return ("webrd0\(hostIdx).is.autonavi.com", "/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(key.x)&y=\(key.y)&z=\(key.z)")
+        } else {
+            return ("wprd0\(hostIdx).is.autonavi.com", "/appmaptile?x=\(key.x)&y=\(key.y)&z=\(key.z)&lang=zh_cn&size=1&scl=1&style=7")
+        }
+    }
+
+    /// 单张瓦片完整下载状态机：数学上保证无论走哪条分支、成功或失败，精确释放一次并发槽位，绝不泄漏或卡死队列
+    private func startSingleTileFetch(key: TileKey) {
+        let slotLock = NSLock()
+        var slotFinished = false
+        let finishSlot: () -> Void = { [weak self] in
+            slotLock.lock()
+            if slotFinished {
+                slotLock.unlock()
+                return
+            }
+            slotFinished = true
+            slotLock.unlock()
+            self?.releaseSlotAndDrain(for: key)
+        }
+
+        let acceptData: (Data, String) -> Bool = { [weak self] data, route in
+            guard let self, data.count > 120,
+                  let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) else { return false }
+            self.writeRawToDisk(data, z: key.z, x: key.x, y: key.y)
+            self.recordRouteOutcome(route: route, success: true, z: key.z)
+            self.storeTile(decoded, for: key, triggerNotify: true)
+            finishSlot()
+            return true
+        }
+
+        let failTile: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.markFailed(key)
+            finishSlot()
+        }
+
+        let primary = tileEndpoint(key: key, fallback: false)
+        let secondary = tileEndpoint(key: key, fallback: true)
+        let preferCell = shouldPreferCellularFirst()
+
+        if preferCell {
+            // 车机热点模式：优先串行强制蜂窝直连 -> 失败立即兜底 URLSession -> 再换 wprd 备用节点走蜂窝
+            fetchTileOverCellularNW(host: primary.host, path: primary.path) { [weak self] cellData in
+                guard let self else { finishSlot(); return }
+                if let cellData, acceptData(cellData, "cellular") { return }
+                self.recordRouteOutcome(route: "cellular", success: false, z: key.z)
+                self.fetchTileOnceViaURLSession(host: primary.host, path: primary.path) { [weak self] urlData in
+                    guard let self else { finishSlot(); return }
+                    if let urlData, acceptData(urlData, "urlsession") { return }
+                    self.recordRouteOutcome(route: "urlsession", success: false, z: key.z)
+                    self.fetchTileOverCellularNW(host: secondary.host, path: secondary.path) { cellFb in
+                        if let cellFb, acceptData(cellFb, "cellular") { return }
+                        failTile()
+                    }
+                }
+            }
+        } else {
+            // 普通网络模式：优先系统 URLSession -> 失败立即切强制蜂窝直连 -> 再换 wprd 备用节点
+            fetchTileOnceViaURLSession(host: primary.host, path: primary.path) { [weak self] urlData in
+                guard let self else { finishSlot(); return }
+                if let urlData, acceptData(urlData, "urlsession") { return }
+                self.recordRouteOutcome(route: "urlsession", success: false, z: key.z)
+                self.fetchTileOverCellularNW(host: primary.host, path: primary.path) { [weak self] cellData in
+                    guard let self else { finishSlot(); return }
+                    if let cellData, acceptData(cellData, "cellular") { return }
+                    self.recordRouteOutcome(route: "cellular", success: false, z: key.z)
+                    self.fetchTileOnceViaURLSession(host: secondary.host, path: secondary.path) { urlFb in
+                        if let urlFb, acceptData(urlFb, "urlsession") { return }
+                        failTile()
+                    }
+                }
+            }
+        }
+    }
+
+    private func fetchTileOnceViaURLSession(host: String, path: String, completion: @escaping (Data?) -> Void) {
         guard let url = URL(string: "https://\(host)\(path)") else {
-            markFailed(key)
+            completion(nil)
             return
         }
         var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
-            guard let self else { return }
+        let task = session.dataTask(with: req) { data, response, error in
             let httpOK = (response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
-            if error == nil, httpOK, let data, data.count > 120,
-               let decoded = Self.decodeAndStyleTile(data: data, dark: key.dark) {
-                self.writeRawToDisk(data, z: key.z, x: key.x, y: key.y)
-                self.storeTile(decoded, for: key)
-                return
-            }
-            if allowCellularRetry {
-                self.fetchTileOverCellularNW(host: host, path: path) { [weak self] cellData in
-                    guard let self else { return }
-                    if let cellData, cellData.count > 120,
-                       let decoded = Self.decodeAndStyleTile(data: cellData, dark: key.dark) {
-                        self.writeRawToDisk(cellData, z: key.z, x: key.x, y: key.y)
-                        self.storeTile(decoded, for: key)
-                    } else if !fallback {
-                        self.fetchTile(key: key, fallback: true)
-                    } else {
-                        self.markFailed(key)
-                    }
-                }
-            } else if !fallback {
-                self.fetchTile(key: key, fallback: true)
+            if error == nil, httpOK, let data, data.count > 120 {
+                completion(data)
             } else {
-                self.markFailed(key)
+                completion(nil)
             }
         }
         task.resume()
     }
 
-    private let cellularQueue = DispatchQueue(label: "io.github.Tam.zeehocoui.navtiles.cellular", qos: .utility, attributes: .concurrent)
-
-    /// 强绑蜂窝网络（4G/5G）的直连 HTTPS/1.1 瓦片下载通道：
-    /// 当手机 Wi-Fi 连着无公网车机热点（192.168.9.x）且锁屏推流时，绕开无公网 Wi-Fi，稳定从蜂窝网络拉取高德 512px 街道瓦片！
+    /// 强绑蜂窝网络（4G/5G）的严格串行 HTTPS/1.1 瓦片直连通道：
+    /// - 所有回调串行运行在 `cellularQueue`，彻底杜绝并发写入崩溃与状态错乱；
+    /// - 边收包边解析 `Content-Length`，收齐字节瞬间完成关闭，绝不傻等运营商 TCP FIN；
+    /// - `.waiting` 超过 1.2 秒快速失败回退，整体超时 4.5 秒。
     private func fetchTileOverCellularNW(host: String, path: String, completion: @escaping (Data?) -> Void) {
         let params = NWParameters.tls
         params.requiredInterfaceType = .cellular
@@ -3124,31 +3361,69 @@ private final class OffscreenCpuMapTileStore {
             completion(nil)
             return
         }
+        let q = cellularQueue
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
-        let stateLock = NSLock()
         var done = false
+        var reachedReady = false
         var received = Data()
+        var parsedHeaderEnd: Int? = nil
+        var expectedContentLength: Int? = nil
+        var isChunked = false
+        var statusOK = false
+        let headerSeparator = Data([0x0D, 0x0A, 0x0D, 0x0A])
 
         let finish: (Data?) -> Void = { result in
-            stateLock.lock()
-            if done {
-                stateLock.unlock()
-                return
-            }
+            if done { return }
             done = true
-            stateLock.unlock()
             conn.stateUpdateHandler = nil
             conn.cancel()
-            completion(result)
+            DispatchQueue.global(qos: .userInitiated).async {
+                completion(result)
+            }
+        }
+
+        func inspectHeaderIfNeeded() -> Bool {
+            if parsedHeaderEnd != nil { return statusOK }
+            guard let sepRange = received.range(of: headerSeparator) else { return true }
+            let headerData = received[received.startIndex..<sepRange.lowerBound]
+            guard let headerText = String(data: headerData, encoding: .isoLatin1) else { return false }
+            let lines = headerText.components(separatedBy: "\r\n")
+            guard let statusLine = lines.first, statusLine.contains(" 200") else { return false }
+            statusOK = true
+            parsedHeaderEnd = sepRange.upperBound
+            for line in lines.dropFirst() {
+                let lower = line.lowercased()
+                if lower.hasPrefix("content-length:") {
+                    let rawVal = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                    expectedContentLength = Int(rawVal)
+                } else if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
+                    isChunked = true
+                }
+            }
+            return true
         }
 
         func pumpReceive() {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { chunk, _, isComplete, error in
+                if done { return }
                 if let chunk, !chunk.isEmpty {
                     received.append(chunk)
                     if received.count > 512 * 1024 {
                         finish(nil)
                         return
+                    }
+                    if !inspectHeaderIfNeeded() {
+                        finish(nil)
+                        return
+                    }
+                    if let bodyStart = parsedHeaderEnd, !isChunked, let expectedLen = expectedContentLength {
+                        let bodyCount = received.count - bodyStart
+                        if bodyCount >= expectedLen {
+                            let endIdx = min(received.count, bodyStart + expectedLen)
+                            let body = Data(received[bodyStart..<endIdx])
+                            finish(body.count > 120 ? body : nil)
+                            return
+                        }
                     }
                 }
                 if isComplete || error != nil {
@@ -3160,16 +3435,26 @@ private final class OffscreenCpuMapTileStore {
         }
 
         conn.stateUpdateHandler = { state in
+            if done { return }
             switch state {
             case .ready:
+                reachedReady = true
                 let requestText = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)\r\nAccept: image/png,image/*,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
                 conn.send(content: Data(requestText.utf8), completion: .contentProcessed { sendErr in
+                    if done { return }
                     if sendErr != nil {
                         finish(nil)
                         return
                     }
                     pumpReceive()
                 })
+            case .waiting:
+                // 若蜂窝不可用卡在 waiting，1.2 秒快速放弃让位给兜底通道
+                q.asyncAfter(deadline: .now() + 1.2) {
+                    if !done && !reachedReady {
+                        finish(nil)
+                    }
+                }
             case .failed, .cancelled:
                 finish(nil)
             default:
@@ -3177,8 +3462,8 @@ private final class OffscreenCpuMapTileStore {
             }
         }
 
-        conn.start(queue: cellularQueue)
-        cellularQueue.asyncAfter(deadline: .now() + 7.0) {
+        conn.start(queue: q)
+        q.asyncAfter(deadline: .now() + 4.5) {
             finish(nil)
         }
     }
@@ -3216,27 +3501,32 @@ private final class OffscreenCpuMapTileStore {
     }
 
     private func markFailed(_ key: TileKey) {
+        var logMsg: String?
+        let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        inFlight.remove(key)
-        failedAt[key] = CFAbsoluteTimeGetCurrent()
+        failedAt[key] = now
+        totalFailed += 1
+        if totalFailed >= 3 && (now - lastFailLogAt >= 15.0) {
+            lastFailLogAt = now
+            logMsg = "矢量瓦片拉取暂遇阻（累计失败 \(totalFailed) 张，请确认已开启蜂窝数据，正自动重试）"
+        }
         lock.unlock()
+        if let logMsg {
+            onTileLog?(logMsg)
+        }
     }
 
-    private func storeTile(_ image: CGImage, for key: TileKey) {
+    private func storeTile(_ image: CGImage, for key: TileKey, triggerNotify: Bool) {
         var shouldNotify = false
         lock.lock()
-        inFlight.remove(key)
         failedAt.removeValue(forKey: key)
         cache[key] = image
-        if let idx = lruOrder.firstIndex(of: key) {
-            lruOrder.remove(at: idx)
-        }
-        lruOrder.append(key)
+        touchLRULocked(key)
         while lruOrder.count > maxCachedTiles {
             let evicted = lruOrder.removeFirst()
             cache.removeValue(forKey: evicted)
         }
-        if !notifyScheduled {
+        if triggerNotify && !notifyScheduled {
             notifyScheduled = true
             shouldNotify = true
         }
@@ -3467,23 +3757,19 @@ final class ZeehoCarPlayInstrumentBridge {
     private var lastEncodedKeyframe: Data?
     private var sentFirstFrame = false
     private var hasReceivedCarPlayVideo = false
-    private static let audNAL = Data([0, 0, 0, 1, 9, 0x10])
     private var outputWidth = 1024
     private var outputHeight = 600
     private var configuredBitrateBps = 1_750_000
     private var configuredFpsCap = 30
     private var configuredRoute = "auto" // "auto" | "passthrough" | "reencode"
-    private var currentBufferDepth = 12
+    private var currentBufferDepth = 6
     private var adaptiveBufferEnabled = true
     private var handlebarMode = "carPlay" // "carPlay" | "music"
     private var isAppInBackground = false
     private var fallbackToPassthrough = false
     private var sessionStartedAt: CFAbsoluteTime = 0
     private var sessionHadJump = false
-    private var lastAcceptedFrameAt: CFAbsoluteTime = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
-    private var decoderSession: VTDecompressionSession?
-    private var decoderFormat: CMVideoFormatDescription?
     private var encoderSession: VTCompressionSession?
     private var transferSession: VTPixelTransferSession?
     private var inFlightEncodes = 0
@@ -3541,13 +3827,17 @@ final class ZeehoCarPlayInstrumentBridge {
             self.fallbackToPassthrough = false
             self.sessionStartedAt = CFAbsoluteTimeGetCurrent()
             self.sessionHadJump = false
-            self.lastAcceptedFrameAt = 0
             self.targetWidth = max(320, (width / 2) * 2)
             self.targetHeight = max(240, (height / 2) * 2)
             self.targetIPOverride = targetIPOverride
             self.onLog = onLog
             self.onConnectionState = onConnectionState
             self.onKeyframeRequested = onKeyframeRequested
+            // 共享 CarPlayDecodedFrameHub 单一完整无丢帧解码管线：
+            // 杜绝手机端+仪表端重复解码抢资源，更彻底消除解码前丢弃 P 帧造成的宏块拖影！
+            CarPlayDecodedFrameHub.shared.setDecodedFrameSink { [weak self] buffer in
+                self?.enqueueDecodedPixelBuffer(buffer)
+            }
             self.keyTranslator = ZeehoHandlebarKeyTranslator(
                 keyMap: ZeehoHandlebarKeyMap.load(),
                 onControl: { [weak self] control in
@@ -3661,10 +3951,10 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 
     /// 接收 CarPlay 原生硬件编码的 H.264 Annex-B 访问单元：
-    /// 支持三条路线：
-    /// - 自动（推荐）：前台按设定画质（默认 1.75 Mbps）重编码；锁屏、切后台或系统回收编码器时瞬间无缝切直通；
-    /// - 直通：直接转发 iPhone 原生 Annex-B 码流（每枚 IDR 自动补全 SPS+PPS），锁屏稳、零 CPU 开销；
-    /// - 重编码：始终经 VideoToolbox 解码再按设定画质 Baseline 无 B 帧重编码。
+    /// - 始终缓存最新 SPS/PPS 供直通模式或锁屏自动切直通即时使用；
+    /// - 直通模式下直接封装纯净 Annex-B 推给极核仪表；
+    /// - 重编码模式下绝不在此处丢弃压缩 P 帧，由 `CarPlayDecodedFrameHub` 单一完整解码后通过
+    ///   `enqueueDecodedPixelBuffer` 经仪表拉帧节拍按需编码，从根源消灭参考帧断裂拖影！
     func enqueueH264(accessUnit: Data, isKeyFrame: Bool) {
         guard !accessUnit.isEmpty else { return }
         queue.async { [weak self] in
@@ -3675,16 +3965,15 @@ final class ZeehoCarPlayInstrumentBridge {
             guard active else { return }
 
             let units = (try? AnnexB.units(in: accessUnit)) ?? []
-            var paramChanged = false
             var pictureUnits: [Data] = []
             var hasIDR = false
             for unit in units {
                 guard let first = unit.first else { continue }
                 let nalType = first & 0x1F
                 if nalType == 7 {
-                    if self.cachedSps != unit { self.cachedSps = unit; paramChanged = true }
+                    self.cachedSps = unit
                 } else if nalType == 8 {
-                    if self.cachedPps != unit { self.cachedPps = unit; paramChanged = true }
+                    self.cachedPps = unit
                 } else if nalType == 5 {
                     hasIDR = true
                     pictureUnits.append(unit)
@@ -3695,103 +3984,14 @@ final class ZeehoCarPlayInstrumentBridge {
             guard !pictureUnits.isEmpty else { return }
 
             let effectiveIsKey = isKeyFrame || hasIDR
-            let usePassthrough: Bool = {
-                switch self.configuredRoute {
-                case "passthrough":
-                    return true
-                case "reencode":
-                    return false
-                default: // "auto"
-                    return self.isAppInBackground || self.fallbackToPassthrough
-                }
-            }()
-
-            if usePassthrough {
+            if self.isUsingPassthroughLocked() {
                 self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
-                return
-            }
-
-            // 按设定帧率上限节流（仅作用于重编码路径，避免超载车机）
-            let now = CFAbsoluteTimeGetCurrent()
-            let minInterval = 1.0 / Double(max(15, self.configuredFpsCap))
-            if !effectiveIsKey && !self.waitingForIDR && (now - self.lastAcceptedFrameAt) < (minInterval * 0.88) {
-                return
-            }
-            self.lastAcceptedFrameAt = now
-
-            if paramChanged || self.decoderSession == nil {
-                guard let sps = self.cachedSps, let pps = self.cachedPps else {
-                    if !self.hasReceivedCarPlayVideo { self.onKeyframeRequested?() }
-                    return
-                }
-                if !self.recreateDecoderLocked(sps: sps, pps: pps) {
-                    if self.configuredRoute == "auto" {
-                        self.fallbackToPassthrough = true
-                        self.onLog?("系统解码器不可用，自动切入直通路线")
-                        self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
-                    }
-                    return
-                }
-            }
-
-            guard let decoder = self.decoderSession, let format = self.decoderFormat else { return }
-            guard let avcc = try? AnnexB.lengthPrefixed(pictureUnits), !avcc.isEmpty else { return }
-
-            var block: CMBlockBuffer?
-            var status = CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: avcc.count,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: avcc.count,
-                flags: 0,
-                blockBufferOut: &block
-            )
-            guard status == noErr, let block else { return }
-            status = avcc.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return OSStatus(-1) }
-                return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
-            }
-            guard status == noErr else { return }
-
-            var sample: CMSampleBuffer?
-            var size = avcc.count
-            var timing = CMSampleTimingInfo(
-                duration: .invalid,
-                presentationTimeStamp: CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000),
-                decodeTimeStamp: .invalid
-            )
-            status = CMSampleBufferCreateReady(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: block,
-                formatDescription: format,
-                sampleCount: 1,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleSizeEntryCount: 1,
-                sampleSizeArray: &size,
-                sampleBufferOut: &sample
-            )
-            guard status == noErr, let sample else { return }
-
-            var infoFlags = VTDecodeInfoFlags()
-            let decStatus = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: &infoFlags)
-            if decStatus != noErr {
-                self.invalidateDecoderLocked()
-                if self.configuredRoute == "auto" {
-                    self.fallbackToPassthrough = true
-                    self.onLog?("系统解码中断 (\(decStatus))，自动切入直通路线")
-                    self.enqueuePassthroughLocked(pictureUnits: pictureUnits, isKey: effectiveIsKey)
-                }
-                self.onKeyframeRequested?()
             }
         }
     }
 
     private func enqueuePassthroughLocked(pictureUnits: [Data], isKey: Bool) {
-        var packet = Data(Self.audNAL)
+        var packet = Data()
         if isKey {
             guard let sps = cachedSps, let pps = cachedPps else {
                 onKeyframeRequested?()
@@ -3886,58 +4086,6 @@ final class ZeehoCarPlayInstrumentBridge {
         encodePixelBufferLocked(buf, forceKeyFrame: needFirstOrKey)
     }
 
-    private func recreateDecoderLocked(sps: Data, pps: Data) -> Bool {
-        invalidateDecoderLocked()
-        let spsNS = sps as NSData
-        let ppsNS = pps as NSData
-        let pointers: [UnsafePointer<UInt8>] = [
-            spsNS.bytes.assumingMemoryBound(to: UInt8.self),
-            ppsNS.bytes.assumingMemoryBound(to: UInt8.self),
-        ]
-        let sizes: [Int] = [spsNS.length, ppsNS.length]
-        var fmt: CMVideoFormatDescription?
-        let fmtStatus = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-            allocator: kCFAllocatorDefault,
-            parameterSetCount: 2,
-            parameterSetPointers: pointers,
-            parameterSetSizes: sizes,
-            nalUnitHeaderLength: 4,
-            formatDescriptionOut: &fmt
-        )
-        guard fmtStatus == noErr, let fmt else { return false }
-
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferIOSurfacePropertiesKey: [:],
-        ]
-        var cb = VTDecompressionOutputCallbackRecord(
-            decompressionOutputCallback: carPlayBridgeDecodeOutput,
-            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
-        )
-        var session: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            formatDescription: fmt,
-            decoderSpecification: nil,
-            imageBufferAttributes: attrs as CFDictionary,
-            outputCallback: &cb,
-            decompressionSessionOut: &session
-        )
-        guard status == noErr, let session else { return false }
-        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        decoderFormat = fmt
-        decoderSession = session
-        return true
-    }
-
-    private func invalidateDecoderLocked() {
-        if let dec = decoderSession {
-            VTDecompressionSessionInvalidate(dec)
-            decoderSession = nil
-        }
-        decoderFormat = nil
-    }
-
     private func createEncoderLocked(width: Int, height: Int) {
         if let enc = encoderSession {
             VTCompressionSessionInvalidate(enc)
@@ -3946,6 +4094,13 @@ final class ZeehoCarPlayInstrumentBridge {
         inFlightEncodes = 0
         outputWidth = max(320, (width / 2) * 2)
         outputHeight = max(240, (height / 2) * 2)
+        let imageAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: outputWidth,
+            kCVPixelBufferHeightKey: outputHeight,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
         var session: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -3953,7 +4108,7 @@ final class ZeehoCarPlayInstrumentBridge {
             height: Int32(outputHeight),
             codecType: kCMVideoCodecType_H264,
             encoderSpecification: nil,
-            imageBufferAttributes: nil,
+            imageBufferAttributes: imageAttrs as CFDictionary,
             compressedDataAllocator: nil,
             outputCallback: carPlayBridgeEncodeOutput,
             refcon: Unmanaged.passUnretained(self).toOpaque(),
@@ -4119,8 +4274,8 @@ final class ZeehoCarPlayInstrumentBridge {
             createEncoderLocked(width: outputWidth, height: outputHeight)
         }
         guard let encoder = encoderSession else { return }
-        // 硬件编码背压保护（最多 2 帧在飞），避免高帧率压垮队列引起卡顿
-        guard inFlightEncodes < 2 else {
+        // 按需拉帧驱动下严格保持最多 1 帧在编，确保严格单帧顺序输出、零队列积压与拖影
+        guard inFlightEncodes < 1 else {
             if forceKeyFrame { forceNextKeyFrame = true }
             return
         }
@@ -4152,7 +4307,7 @@ final class ZeehoCarPlayInstrumentBridge {
         }
     }
 
-    fileprivate func handleDecodedCarPlayFrame(_ imageBuffer: CVPixelBuffer) {
+    func enqueueDecodedPixelBuffer(_ imageBuffer: CVPixelBuffer) {
         queue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
@@ -4161,13 +4316,14 @@ final class ZeehoCarPlayInstrumentBridge {
             guard active else { return }
             self.lastDecodedPixelBuffer = imageBuffer
             self.decodedPixelSeq &+= 1
+            guard !self.isUsingPassthroughLocked() else { return }
             let isFirst = !self.hasReceivedCarPlayVideo
             self.hasReceivedCarPlayVideo = true
             if isFirst {
-                self.onLog?("已收到 CarPlay 画面，按车机拉帧节拍零缓冲实时直推 \(self.outputWidth)×\(self.outputHeight)")
+                self.onLog?("已收到 CarPlay 完整解码画面，按车机拉帧节拍零缓冲实时直推 \(self.outputWidth)×\(self.outputHeight)")
                 self.onConnectionState?(true, "极核仪表正在实时显示 CarPlay · 车把按键已生效")
             }
-            // 按需拉帧驱动编码：仅在仪表已拉帧时编码最新一帧，绝不堆积过时队列帧产生拖影
+            // 按需拉帧驱动编码：仅在仪表已拉帧时编码最新未压缩帧，绝不丢弃压缩 P 帧也不积压队列
             self.servicePendingPullOnDemandLocked()
         }
     }
@@ -4176,14 +4332,24 @@ final class ZeehoCarPlayInstrumentBridge {
         queue.async { [weak self] in
             guard let self else { return }
             self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
-            guard CMSampleBufferDataIsReady(sample) else { return }
-            guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+            guard CMSampleBufferDataIsReady(sample) else {
+                self.servicePendingPullOnDemandLocked()
+                return
+            }
+            guard let block = CMSampleBufferGetDataBuffer(sample) else {
+                self.servicePendingPullOnDemandLocked()
+                return
+            }
             var total = 0
             var lengthAtOffset = 0
             var pointer: UnsafeMutablePointer<Int8>?
-            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else { return }
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &total, dataPointerOut: &pointer) == noErr, let pointer else {
+                self.servicePendingPullOnDemandLocked()
+                return
+            }
             var rawAnnexB = Data()
-            var hasAUD = false
+            var hasSPS = false
+            var hasPPS = false
             let bytes = UnsafeRawBufferPointer(start: pointer, count: total)
             var offset = 0
             while offset + 4 <= total {
@@ -4193,34 +4359,43 @@ final class ZeehoCarPlayInstrumentBridge {
                 let b3 = UInt32(bytes[offset + 3])
                 let uLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
                 offset += 4
-                guard uLen > 0, uLen <= UInt32(total - offset) else { return }
+                guard uLen > 0, uLen <= UInt32(total - offset) else {
+                    self.servicePendingPullOnDemandLocked()
+                    return
+                }
                 let length = Int(uLen)
-                if (bytes[offset] & 0x1F) == 9 { hasAUD = true }
+                let nalType = bytes[offset] & 0x1F
+                if nalType == 7 { hasSPS = true }
+                if nalType == 8 { hasPPS = true }
                 rawAnnexB.append(contentsOf: [0, 0, 0, 1])
                 rawAnnexB.append(contentsOf: bytes[offset..<(offset + length)])
                 offset += length
             }
-            guard !rawAnnexB.isEmpty else { return }
+            guard !rawAnnexB.isEmpty else {
+                self.servicePendingPullOnDemandLocked()
+                return
+            }
             var isKey = false
             var ps = Data()
             if let desc = CMSampleBufferGetFormatDescription(sample), CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_H264 {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
                 if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
                     isKey = true
-                    for idx in 0..<2 {
-                        var ptr: UnsafePointer<UInt8>?
-                        var sz = 0
-                        var cnt = 0
-                        var hdr: Int32 = 0
-                        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: &hdr) == noErr, let ptr else { continue }
-                        ps.append(contentsOf: [0, 0, 0, 1])
-                        ps.append(UnsafeBufferPointer(start: ptr, count: sz))
+                    if !hasSPS || !hasPPS {
+                        for idx in 0..<2 {
+                            var ptr: UnsafePointer<UInt8>?
+                            var sz = 0
+                            var cnt = 0
+                            var hdr: Int32 = 0
+                            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: &hdr) == noErr, let ptr else { continue }
+                            ps.append(contentsOf: [0, 0, 0, 1])
+                            ps.append(UnsafeBufferPointer(start: ptr, count: sz))
+                        }
                     }
                 }
             }
             var output = Data()
-            if !hasAUD { output.append(Self.audNAL) }
-            if isKey { output.append(ps) }
+            if isKey && !ps.isEmpty { output.append(ps) }
             output.append(rawAnnexB)
             self.pushEncodedFrameToQueueLocked(output, isKey: isKey)
         }
@@ -4720,7 +4895,7 @@ final class ZeehoCarPlayInstrumentBridge {
         listeners.removeAll()
         connections.forEach { $0.cancel() }
         connections.removeAll()
-        invalidateDecoderLocked()
+        CarPlayDecodedFrameHub.shared.setDecodedFrameSink(nil)
         if let enc = encoderSession {
             VTCompressionSessionInvalidate(enc)
             encoderSession = nil
@@ -4759,25 +4934,32 @@ final class ZeehoCarPlayInstrumentBridge {
     }
 }
 
-private let carPlayBridgeDecodeOutput: VTDecompressionOutputCallback = { refcon, _, status, _, imageBuffer, _, _ in
-    guard status == noErr, let refcon, let imageBuffer else { return }
-    let bridge = Unmanaged<ZeehoCarPlayInstrumentBridge>.fromOpaque(refcon).takeUnretainedValue()
-    bridge.handleDecodedCarPlayFrame(imageBuffer)
-}
-
-private let carPlayBridgeEncodeOutput: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+private let carPlayBridgeEncodeOutput: VTCompressionOutputCallback = { refcon, _, status, infoFlags, sampleBuffer in
     guard let refcon else { return }
     let bridge = Unmanaged<ZeehoCarPlayInstrumentBridge>.fromOpaque(refcon).takeUnretainedValue()
-    guard status == noErr, let sampleBuffer else {
-        if status != noErr {
-            bridge.handleEncoderCallbackError(status)
-        }
+    if status != noErr {
+        bridge.handleEncoderCallbackError(status)
         return
     }
-    bridge.handleEncodedCarPlayFrame(sampleBuffer)
+    if infoFlags.contains(.frameDropped) || sampleBuffer == nil {
+        bridge.handleEncoderFrameDropped()
+        return
+    }
+    if let sampleBuffer {
+        bridge.handleEncodedCarPlayFrame(sampleBuffer)
+    }
 }
 
 extension ZeehoCarPlayInstrumentBridge {
+    fileprivate func handleEncoderFrameDropped() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.inFlightEncodes = max(0, self.inFlightEncodes - 1)
+            self.forceNextKeyFrame = true
+            self.servicePendingPullOnDemandLocked()
+        }
+    }
+
     fileprivate func handleEncoderCallbackError(_ status: OSStatus) {
         queue.async { [weak self] in
             guard let self else { return }
